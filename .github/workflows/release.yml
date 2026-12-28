@@ -31,9 +31,11 @@ jobs:
       - name: Resolve release tag & version
         id: meta
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag }}"
+          TAG="${INPUT_TAG}"
           if [[ -z "${TAG}" ]]; then
             TAG="${GITHUB_REF_NAME}"
           fi
@@ -105,7 +107,6 @@ jobs:
           workspaces: desktop/hive-gpui -> target
 
       - name: Import Apple Developer signing certificate (optional)
-        if: ${{ secrets.MACOS_CERTIFICATE_P12 != '' && secrets.MACOS_CODESIGN_IDENTITY != '' }}
         shell: bash
         env:
           P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12 }}
@@ -113,6 +114,10 @@ jobs:
           SIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
         run: |
           set -euo pipefail
+          if [[ -z "${P12_BASE64}" || -z "${SIGN_IDENTITY}" ]]; then
+            echo "No Apple Developer signing secrets configured; proceeding with ad-hoc signing."
+            exit 0
+          fi
           KEYCHAIN="${RUNNER_TEMP}/hive-signing.keychain-db"
           KEYCHAIN_PASS="hive-ci-keychain"
           CERT_FILE="${RUNNER_TEMP}/cert.p12"
