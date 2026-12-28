@@ -1,0 +1,9 @@
+{
+  "name": "@wanyakun/hive-{{PLATFORM}}-{{ARCH}}",
+  "version": "{{VERSION}}",
+  "description": "Prebuilt native Go binary for @wanyakun/hive ({{PLATFORM}}/{{ARCH}})",
+  "license": "Apache-2.0",
+  "os": ["{{PLATFORM}}"],
+  "cpu": ["{{ARCH}}"],
+  "files": ["bin/hive"]
+}

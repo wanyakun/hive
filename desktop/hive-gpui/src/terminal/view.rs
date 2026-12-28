@@ -1,0 +1,1744 @@
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+use alacritty_terminal::index::Side;
+use alacritty_terminal::term::cell::Flags as CellFlags;
+use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor};
+use gpui::{
+    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontStyle, FontWeight,
+    GlobalElementId, Hsla, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, Rgba, ScrollDelta,
+    ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, div, fill, point, prelude::*, px, relative, size,
+};
+
+use crate::terminal::pty_session::{
+    TerminalDetectedLink, TerminalLinkTarget, TerminalSearchMatch, ViewportRowLinkInput,
+    detect_links_in_viewport_rows, encode_special_key,
+};
+use crate::terminal::TerminalSession;
+use crate::theme::ThemePalette;
+
+const DEFAULT_TERM_FONT_SIZE: f32 = 14.0;
+const DEFAULT_TERM_FONT_WEIGHT: u16 = 500;
+const DEFAULT_TERM_LINE_HEIGHT: f32 = 1.25;
+const TERM_PADDING_X: f32 = 10.0;
+const TERM_PADDING_Y: f32 = 8.0;
+
+#[derive(Debug, Clone)]
+pub enum TerminalViewEvent {
+    Focused,
+    RequestLinkPopover {
+        work_dir: String,
+        target: TerminalLinkTarget,
+        anchor: Point<Pixels>,
+    },
+    DirectOpenLink {
+        work_dir: String,
+        target: TerminalLinkTarget,
+        open_external: bool,
+    },
+    ImagePasted {
+        path: String,
+    },
+}
+
+/// Native GPU-rendered `alacritty_terminal` view in GPUI.
+///
+/// Features:
+/// - Zero subpixel vertical white seams (adjacent same-color cell backgrounds are merged into
+///   contiguous `PaintQuad` spans with 0.5px overlap).
+/// - Real macOS Chinese IME composition via `EntityInputHandler` with accurate cursor candidate-box
+///   positioning (`bounds_for_range`) and inline underlined preedit preview.
+/// - Pixel-smooth trackpad scrollback + Alternate Screen SGR 1006 mouse wheel forwarding.
+/// - Mouse drag text selection + `⌘C`/`⌘V` clipboard (Bracketed Paste aware).
+/// - Live theme hot-switching synchronized across bg/fg/cursor/selection/16-color ANSI palette.
+pub struct TerminalView {
+    session: Arc<TerminalSession>,
+    focus_handle: FocusHandle,
+    palette: ThemePalette,
+    font_family: String,
+    font_size: f32,
+    font_weight: u16,
+    line_height_ratio: f32,
+    search_query: String,
+    active_search_match: Option<TerminalSearchMatch>,
+    detected_links: Vec<TerminalDetectedLink>,
+    hovered_link_id: Option<usize>,
+    last_rendered_gen: u64,
+    marked_text: String,
+    is_selecting: bool,
+    forwarding_mouse_to_pty: bool,
+    pending_plain_link: Option<(usize, usize)>,
+    mouse_down_cell: Option<(usize, usize)>,
+    mouse_dragged: bool,
+    scroll_pixel_accum: f32,
+    cell_width: Pixels,
+    line_height: Pixels,
+    last_bounds: Option<Bounds<Pixels>>,
+    cursor_grid_pos: (usize, usize),
+    cols: usize,
+    rows: usize,
+    _poll_task: gpui::Task<()>,
+}
+
+impl EventEmitter<TerminalViewEvent> for TerminalView {}
+
+impl TerminalView {
+    pub fn new(
+        session: Arc<TerminalSession>,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        let initial_gen = session.dirty_generation();
+        let sess_for_poll = session.clone();
+
+        // Lightweight dirty-generation poller (~60Hz, zero redraw when idle).
+        let poll_task = cx.spawn(async move |this, cx| {
+            let mut last_gen = initial_gen;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let cur = sess_for_poll.dirty_generation();
+                if cur != last_gen {
+                    last_gen = cur;
+                    let updated = this.update(cx, |view, cx| {
+                        view.last_rendered_gen = cur;
+                        cx.notify();
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        Self {
+            session,
+            focus_handle,
+            palette,
+            font_family: "Menlo".to_string(),
+            font_size: DEFAULT_TERM_FONT_SIZE,
+            font_weight: DEFAULT_TERM_FONT_WEIGHT,
+            line_height_ratio: DEFAULT_TERM_LINE_HEIGHT,
+            search_query: String::new(),
+            active_search_match: None,
+            detected_links: Vec::new(),
+            hovered_link_id: None,
+            last_rendered_gen: initial_gen,
+            marked_text: String::new(),
+            is_selecting: false,
+            forwarding_mouse_to_pty: false,
+            pending_plain_link: None,
+            mouse_down_cell: None,
+            mouse_dragged: false,
+            scroll_pixel_accum: 0.0,
+            cell_width: px(8.4),
+            line_height: px(compute_term_line_height(
+                DEFAULT_TERM_FONT_SIZE,
+                DEFAULT_TERM_LINE_HEIGHT,
+            )),
+            last_bounds: None,
+            cursor_grid_pos: (0, 0),
+            cols: 100,
+            rows: 30,
+            _poll_task: poll_task,
+        }
+    }
+
+    pub fn session(&self) -> &Arc<TerminalSession> {
+        &self.session
+    }
+
+    pub fn set_palette(&mut self, palette: ThemePalette, cx: &mut Context<Self>) {
+        self.palette = palette;
+        cx.notify();
+    }
+
+    pub fn set_font_config(
+        &mut self,
+        family: String,
+        size: f32,
+        weight: u16,
+        line_height_ratio: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = size.clamp(10.0, 24.0);
+        let fam = if family.trim().is_empty() {
+            "SF Mono".to_string()
+        } else {
+            family.trim().to_string()
+        };
+        let norm_weight = match weight {
+            w if w < 450 => 400,
+            w if w >= 550 => 600,
+            _ => 500,
+        };
+        let norm_lh = line_height_ratio.clamp(1.10, 1.60);
+        if self.font_family != fam
+            || (self.font_size - clamped).abs() > 0.01
+            || self.font_weight != norm_weight
+            || (self.line_height_ratio - norm_lh).abs() > 0.005
+        {
+            self.font_family = fam;
+            self.font_size = clamped;
+            self.font_weight = norm_weight;
+            self.line_height_ratio = norm_lh;
+            self.line_height = px(compute_term_line_height(clamped, norm_lh));
+            cx.notify();
+        }
+    }
+
+    pub fn set_search_highlight(
+        &mut self,
+        query: String,
+        active: Option<TerminalSearchMatch>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_query != query || self.active_search_match != active {
+            self.search_query = query;
+            self.active_search_match = active;
+            cx.notify();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus_handle, cx);
+    }
+
+    fn grid_coords_from_point(&self, pos: Point<Pixels>) -> (usize, usize, Side) {
+        let Some(bounds) = self.last_bounds else {
+            return (0, 0, Side::Left);
+        };
+        let cw = f32::from(self.cell_width).max(4.0);
+        let lh = f32::from(self.line_height).max(10.0);
+        let rel_x = (f32::from(pos.x - bounds.origin.x) - TERM_PADDING_X).max(0.0);
+        let rel_y = (f32::from(pos.y - bounds.origin.y) - TERM_PADDING_Y).max(0.0);
+        let col = ((rel_x / cw) as usize).min(self.cols.saturating_sub(1));
+        let row = ((rel_y / lh) as usize).min(self.rows.saturating_sub(1));
+        let frac = (rel_x / cw) - (col as f32);
+        let side = if frac >= 0.5 { Side::Right } else { Side::Left };
+        (col, row, side)
+    }
+
+    fn link_at_cell(&self, col: usize, row: usize) -> Option<&TerminalDetectedLink> {
+        self.detected_links.iter().find(|link| {
+            link.segments
+                .iter()
+                .any(|seg| seg.display_row == row && col >= seg.col_start && col < seg.col_end)
+        })
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        cx.emit(TerminalViewEvent::Focused);
+        let (col, row, side) = self.grid_coords_from_point(event.position);
+        self.forwarding_mouse_to_pty = false;
+        self.pending_plain_link = None;
+
+        if event.modifiers.platform {
+            if let Some(link) = self.link_at_cell(col, row).cloned() {
+                cx.emit(TerminalViewEvent::DirectOpenLink {
+                    work_dir: self.session.work_dir.clone(),
+                    target: link.target,
+                    open_external: event.modifiers.shift,
+                });
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        let hit_link = self.link_at_cell(col, row).is_some();
+        if !hit_link
+            && !event.modifiers.shift
+            && !event.modifiers.platform
+            && self.session.should_forward_mouse()
+        {
+            self.forwarding_mouse_to_pty = true;
+            self.is_selecting = false;
+            self.mouse_down_cell = Some((col, row));
+            self.mouse_dragged = false;
+            self.session.clear_selection();
+            self.session.send_mouse_sgr(0, col, row, true, false);
+            cx.notify();
+            return;
+        }
+
+        if hit_link && !event.modifiers.shift && !event.modifiers.platform {
+            self.pending_plain_link = Some((col, row));
+        }
+
+        self.is_selecting = true;
+        self.mouse_down_cell = Some((col, row));
+        self.mouse_dragged = false;
+        self.session.start_selection(col, row, side);
+        cx.notify();
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (col, row, side) = self.grid_coords_from_point(event.position);
+        if self.forwarding_mouse_to_pty {
+            if self.mouse_down_cell != Some((col, row)) {
+                self.mouse_dragged = true;
+                self.session.send_mouse_sgr(32, col, row, true, true);
+            }
+            return;
+        }
+        if self.is_selecting {
+            if self.mouse_down_cell != Some((col, row)) {
+                self.mouse_dragged = true;
+                self.pending_plain_link = None;
+                self.session.update_selection(col, row, side);
+                cx.notify();
+            }
+            return;
+        }
+        let next_hover = self.link_at_cell(col, row).map(|l| l.id);
+        if self.hovered_link_id != next_hover {
+            self.hovered_link_id = next_hover;
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (col, row, _) = self.grid_coords_from_point(event.position);
+        if self.forwarding_mouse_to_pty {
+            self.forwarding_mouse_to_pty = false;
+            self.mouse_dragged = false;
+            self.mouse_down_cell = None;
+            self.session.send_mouse_sgr(0, col, row, false, false);
+            return;
+        }
+
+        let was_selecting = self.is_selecting;
+        let was_dragged = self.mouse_dragged;
+        let had_plain_link = self.pending_plain_link.take().is_some();
+        self.is_selecting = false;
+        self.mouse_dragged = false;
+        self.mouse_down_cell = None;
+
+        if was_selecting && !was_dragged && had_plain_link {
+            if let Some(link) = self.link_at_cell(col, row).cloned() {
+                self.session.clear_selection();
+                cx.emit(TerminalViewEvent::RequestLinkPopover {
+                    work_dir: self.session.work_dir.clone(),
+                    target: link.target,
+                    anchor: event.position,
+                });
+                cx.notify();
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    fn on_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lh = f32::from(self.line_height).max(12.0);
+        let delta_px: f32 = match event.delta {
+            ScrollDelta::Lines(pt) => pt.y * lh * 2.5,
+            ScrollDelta::Pixels(pt) => f32::from(pt.y),
+        };
+        self.scroll_pixel_accum += delta_px;
+        let step_lines = (self.scroll_pixel_accum / lh).trunc() as i32;
+        if step_lines != 0 {
+            self.scroll_pixel_accum -= (step_lines as f32) * lh;
+            let (col, row, _) = self.grid_coords_from_point(event.position);
+            self.session.scroll_lines(step_lines, col, row);
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
+    pub fn copy_selection_to_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(sel) = self.session.selected_text() {
+            if !sel.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                self.session.clear_selection();
+                cx.notify();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = read_clipboard_text_robust(cx) {
+            self.session.paste_text(&text);
+            if let Some(img_path) = extract_pasted_image_path(&text) {
+                cx.emit(TerminalViewEvent::ImagePasted { path: img_path });
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(saved) = try_save_clipboard_image_to_disk() {
+            let path_str = saved.to_string_lossy().to_string();
+            let escaped = shell_escape_path_for_terminal(&path_str);
+            self.session.paste_text(&format!("{escaped} "));
+            cx.emit(TerminalViewEvent::ImagePasted { path: path_str });
+            cx.notify();
+        }
+    }
+
+    fn on_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+
+        // If IME composition is active, let the OS IME handle Enter/Backspace/Arrows cleanly.
+        if !self.marked_text.is_empty() && ks.key != "escape" {
+            return;
+        }
+
+        // Clipboard shortcuts: Cmd+C copies selection (or does nothing if empty so Ctrl+C still works),
+        // Cmd+V pastes into PTY (respecting Bracketed Paste Mode).
+        if ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt {
+            match ks.key.as_str() {
+                "c" => {
+                    if self.copy_selection_to_clipboard(cx) {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                "v" => {
+                    self.paste_from_clipboard(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => return, // Let global shortcuts (Cmd+K, Cmd+B, Cmd+W, Cmd+1..9) bubble up!
+            }
+        }
+
+        let mode = *self.session.term().lock().mode();
+        if let Some(bytes) = encode_special_key(&ks.key, ks.modifiers, mode) {
+            self.session.clear_selection();
+            self.session.write_user_input(&bytes);
+            cx.stop_propagation();
+        }
+    }
+}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+/// Full macOS IME support for native Chinese / Japanese / Korean & normal text input directly into PTY.
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let len_utf16 = self.marked_text.encode_utf16().count();
+        let start = range_utf16.start.min(len_utf16);
+        let end = range_utf16.end.min(len_utf16).max(start);
+        adjusted_range.replace(start..end);
+        let utf16: Vec<u16> = self.marked_text.encode_utf16().collect();
+        Some(String::from_utf16_lossy(&utf16[start..end]))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self.marked_text.encode_utf16().count();
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        if self.marked_text.is_empty() {
+            None
+        } else {
+            Some(0..self.marked_text.encode_utf16().count())
+        }
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.marked_text.is_empty() {
+            self.marked_text.clear();
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text.clear();
+        if !text.is_empty() {
+            self.session.clear_selection();
+            self.session.write_user_input(text.as_bytes());
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text = new_text.to_string();
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let (col, row) = self.cursor_grid_pos;
+        let x = element_bounds.origin.x
+            + px(TERM_PADDING_X)
+            + px(col as f32 * f32::from(self.cell_width));
+        let y = element_bounds.origin.y
+            + px(TERM_PADDING_Y)
+            + px(row as f32 * f32::from(self.line_height));
+        Some(Bounds::new(
+            point(x, y),
+            size(self.cell_width, self.line_height),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.marked_text.encode_utf16().count())
+    }
+}
+
+fn resolve_ansi_color(
+    color: AnsiColor,
+    palette: &ThemePalette,
+    is_fg: bool,
+    dim: bool,
+) -> Hsla {
+    let base = match color {
+        AnsiColor::Spec(rgb) => Rgba {
+            r: rgb.r as f32 / 255.0,
+            g: rgb.g as f32 / 255.0,
+            b: rgb.b as f32 / 255.0,
+            a: 1.0,
+        }
+        .into(),
+        AnsiColor::Indexed(idx) => palette.ansi_256_color(idx),
+        AnsiColor::Named(named) => match named {
+            NamedColor::Black => palette.ansi[0],
+            NamedColor::Red => palette.ansi[1],
+            NamedColor::Green => palette.ansi[2],
+            NamedColor::Yellow => palette.ansi[3],
+            NamedColor::Blue => palette.ansi[4],
+            NamedColor::Magenta => palette.ansi[5],
+            NamedColor::Cyan => palette.ansi[6],
+            NamedColor::White => palette.ansi[7],
+            NamedColor::BrightBlack => palette.ansi[8],
+            NamedColor::BrightRed => palette.ansi[9],
+            NamedColor::BrightGreen => palette.ansi[10],
+            NamedColor::BrightYellow => palette.ansi[11],
+            NamedColor::BrightBlue => palette.ansi[12],
+            NamedColor::BrightMagenta => palette.ansi[13],
+            NamedColor::BrightCyan => palette.ansi[14],
+            NamedColor::BrightWhite => palette.ansi[15],
+            NamedColor::Foreground | NamedColor::BrightForeground => palette.term_fg,
+            NamedColor::DimForeground => ThemePalette::dim_color(palette.term_fg),
+            NamedColor::Background => palette.term_bg,
+            NamedColor::Cursor => palette.term_cursor,
+            NamedColor::DimBlack => ThemePalette::dim_color(palette.ansi[0]),
+            NamedColor::DimRed => ThemePalette::dim_color(palette.ansi[1]),
+            NamedColor::DimGreen => ThemePalette::dim_color(palette.ansi[2]),
+            NamedColor::DimYellow => ThemePalette::dim_color(palette.ansi[3]),
+            NamedColor::DimBlue => ThemePalette::dim_color(palette.ansi[4]),
+            NamedColor::DimMagenta => ThemePalette::dim_color(palette.ansi[5]),
+            NamedColor::DimCyan => ThemePalette::dim_color(palette.ansi[6]),
+            NamedColor::DimWhite => ThemePalette::dim_color(palette.ansi[7]),
+        },
+    };
+    if is_fg && dim {
+        ThemePalette::dim_color(base)
+    } else {
+        base
+    }
+}
+
+fn compute_term_line_height(font_size: f32, ratio: f32) -> f32 {
+    (font_size * ratio.clamp(1.10, 1.60) * 1.15)
+        .round()
+        .max(font_size + 4.0)
+}
+
+pub fn shell_escape_path_for_terminal(path: &str) -> String {
+    if path.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'@' | b':' | b'~')
+    }) {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+pub fn extract_pasted_image_path(text: &str) -> Option<String> {
+    let trimmed = text
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim();
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return None;
+    }
+    let unescaped = trimmed.replace("\\ ", " ");
+    let path = std::path::Path::new(&unescaped);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
+        return None;
+    }
+    if path.is_file() {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        Some(canon.to_string_lossy().to_string())
+    } else {
+        None
+    }
+}
+
+/// Reads text from clipboard robustly: first via GPUI's `read_from_clipboard()`, then falling
+/// back on macOS to native `NSPasteboard.stringForType:` (letting AppKit coerce legacy / rich
+/// text pasteboard representations into UTF-8 automatically).
+pub fn read_clipboard_text_robust(cx: &App) -> Option<String> {
+    if let Some(text) = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .filter(|t| !t.is_empty())
+    {
+        return Some(text);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{CStr, c_char, c_void};
+
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+            fn objc_autoreleasePoolPush() -> *mut c_void;
+            fn objc_autoreleasePoolPop(pool: *mut c_void);
+        }
+
+        let coerced: Option<String> = unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg1: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_cstr: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *const c_char,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+            let msg_utf8: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
+                std::mem::transmute(objc_msgSend as *const ());
+
+            let ns_string_cls = objc_getClass(c"NSString".as_ptr());
+            let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+            let mut result = None;
+
+            if !ns_string_cls.is_null() && !pb_cls.is_null() {
+                let sel_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
+                let sel_general = sel_registerName(c"generalPasteboard".as_ptr());
+                let sel_str_for_type = sel_registerName(c"stringForType:".as_ptr());
+                let sel_utf8_ptr = sel_registerName(c"UTF8String".as_ptr());
+                let pb = msg0(pb_cls, sel_general);
+                if !pb.is_null() {
+                    for ptype in [c"public.utf8-plain-text", c"NSStringPboardType"] {
+                        let ns_type = msg_cstr(ns_string_cls, sel_utf8, ptype.as_ptr());
+                        let ns_str = msg1(pb, sel_str_for_type, ns_type);
+                        if !ns_str.is_null() {
+                            let ptr = msg_utf8(ns_str, sel_utf8_ptr);
+                            if !ptr.is_null() {
+                                let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+                                if !s.is_empty() {
+                                    result = Some(s);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+            result
+        };
+        if coerced.is_some() {
+            return coerced;
+        }
+    }
+
+    None
+}
+
+/// Reads an image (PNG or TIFF converted to PNG) from the macOS system clipboard (`NSPasteboard`)
+/// and persists it under `~/.hive/pasted-images/` so CLI agents can reference it by file path.
+pub fn try_save_clipboard_image_to_disk() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_void};
+
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+            fn objc_autoreleasePoolPush() -> *mut c_void;
+            fn objc_autoreleasePoolPop(pool: *mut c_void);
+        }
+
+        let png_bytes: Option<Vec<u8>> = unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg1: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_cstr: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *const c_char,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+            let msg_len: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_rep: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                usize,
+                *mut c_void,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+
+            let ns_string_cls = objc_getClass(c"NSString".as_ptr());
+            let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+            let rep_cls = objc_getClass(c"NSBitmapImageRep".as_ptr());
+            let mut result: Option<Vec<u8>> = None;
+
+            if !ns_string_cls.is_null() && !pb_cls.is_null() {
+                let sel_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
+                let sel_general = sel_registerName(c"generalPasteboard".as_ptr());
+                let sel_data_for_type = sel_registerName(c"dataForType:".as_ptr());
+                let pb = msg0(pb_cls, sel_general);
+                if !pb.is_null() {
+                    let png_type = msg_cstr(ns_string_cls, sel_utf8, c"public.png".as_ptr());
+                    let mut ns_data = msg1(pb, sel_data_for_type, png_type);
+                    if ns_data.is_null() && !rep_cls.is_null() {
+                        let tiff_type = msg_cstr(ns_string_cls, sel_utf8, c"public.tiff".as_ptr());
+                        let tiff_data = msg1(pb, sel_data_for_type, tiff_type);
+                        if !tiff_data.is_null() {
+                            let sel_rep_with_data = sel_registerName(c"imageRepWithData:".as_ptr());
+                            let rep = msg1(rep_cls, sel_rep_with_data, tiff_data);
+                            if !rep.is_null() {
+                                // NSBitmapImageFileTypePNG == 4
+                                let sel_repr =
+                                    sel_registerName(c"representationUsingType:properties:".as_ptr());
+                                ns_data = msg_rep(rep, sel_repr, 4, std::ptr::null_mut());
+                            }
+                        }
+                    }
+                    if !ns_data.is_null() {
+                        let len = msg_len(ns_data, sel_registerName(c"length".as_ptr()));
+                        let ptr = msg0(ns_data, sel_registerName(c"bytes".as_ptr())) as *const u8;
+                        if len > 0 && len <= 40 * 1024 * 1024 && !ptr.is_null() {
+                            result = Some(std::slice::from_raw_parts(ptr, len).to_vec());
+                        }
+                    }
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+            result
+        };
+
+        let bytes = png_bytes?;
+        let home = std::env::var("HOME").ok()?;
+        let dir = std::path::PathBuf::from(home)
+            .join(".hive")
+            .join("pasted-images");
+        std::fs::create_dir_all(&dir).ok()?;
+        let ts_ms = chrono::Utc::now().timestamp_millis();
+        static PASTE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = PASTE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dest = dir.join(format!("paste_{ts_ms}_{seq}.png"));
+        std::fs::write(&dest, bytes).ok()?;
+        Some(dest)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn resolve_term_font_weight(weight: u16) -> FontWeight {
+    match weight {
+        w if w < 450 => FontWeight::NORMAL,
+        w if w >= 550 => FontWeight::SEMIBOLD,
+        _ => FontWeight::MEDIUM,
+    }
+}
+
+fn terminal_font(family: &str, weight: FontWeight, style: FontStyle) -> Font {
+    Font {
+        family: SharedString::from(family.to_string()),
+        features: Default::default(),
+        fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![
+            "Menlo".to_string(),
+            "PingFang SC".to_string(),
+            "Hiragino Sans GB".to_string(),
+            "Apple Symbols".to_string(),
+            "Apple Color Emoji".to_string(),
+        ])),
+        weight,
+        style,
+    }
+}
+
+/// True Monospace Metric Guard:
+/// Verifies that the requested font resolves to a real fixed-pitch typeface on this OS by
+/// comparing 8x `'M'` vs 8x `'i'` shaped advances. If the requested family is missing or private
+/// (e.g. `"SF Mono"` which CoreText silently maps to proportional `Helvetica`) or proportional,
+/// automatically falls back to guaranteed built-in monospace families (`Menlo` -> `Monaco` -> `Courier New`).
+fn resolve_verified_monospace_font(
+    window: &mut Window,
+    requested_family: &str,
+    font_size: Pixels,
+    weight: FontWeight,
+    color: Hsla,
+) -> (String, Font, f32) {
+    let mut candidates: Vec<&str> = Vec::with_capacity(4);
+    let trimmed = requested_family.trim();
+    if !trimmed.is_empty() {
+        candidates.push(trimmed);
+    }
+    for fb in ["Menlo", "Monaco", "Courier New"] {
+        if !candidates.iter().any(|c| c.eq_ignore_ascii_case(fb)) {
+            candidates.push(fb);
+        }
+    }
+
+    for fam in candidates {
+        let font = terminal_font(fam, weight, FontStyle::Normal);
+        let run_m = [TextRun {
+            len: 8,
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        let run_i = [TextRun {
+            len: 8,
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        let w_m = f32::from(
+            window
+                .text_system()
+                .shape_line(SharedString::from("MMMMMMMM"), font_size, &run_m, None)
+                .width,
+        );
+        let w_i = f32::from(
+            window
+                .text_system()
+                .shape_line(SharedString::from("iiiiiiii"), font_size, &run_i, None)
+                .width,
+        );
+        if w_m > 0.0 && (w_m - w_i).abs() <= 0.5 {
+            return (fam.to_string(), font, (w_m / 8.0).max(6.0));
+        }
+    }
+
+    let fallback = terminal_font("Menlo", weight, FontStyle::Normal);
+    let run = [TextRun {
+        len: 8,
+        font: fallback.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    let w = f32::from(
+        window
+            .text_system()
+            .shape_line(SharedString::from("MMMMMMMM"), font_size, &run, None)
+            .width,
+    );
+    ("Menlo".to_string(), fallback, (w / 8.0).max(6.0))
+}
+
+struct TerminalCanvasElement {
+    view: Entity<TerminalView>,
+}
+
+struct PaintedSegment {
+    x: Pixels,
+    y: Pixels,
+    shaped: ShapedLine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentKind {
+    AsciiNarrow,
+    WideChar,
+    UnicodeNarrow,
+}
+
+#[derive(Debug, Clone)]
+struct RawTermSegment {
+    start_col: usize,
+    next_col: usize,
+    kind: SegmentKind,
+    text: String,
+    runs: Vec<TextRun>,
+}
+
+fn is_box_drawing_char(ch: char) -> bool {
+    ('\u{2500}'..='\u{259F}').contains(&ch)
+}
+
+fn flush_active_ascii(active: &mut Option<RawTermSegment>, out: &mut Vec<RawTermSegment>) {
+    if let Some(seg) = active.take() {
+        if !seg.text.is_empty() && !seg.runs.is_empty() {
+            out.push(seg);
+        }
+    }
+}
+
+/// Pushes a single terminal cell into column-exact segments so:
+/// - 1-cell ASCII runs batch together with exact `cell_width` spacing,
+/// - 2-cell CJK/Emoji `WIDE_CHAR` glyphs shape independently and center inside `2 * cell_width`,
+/// - 1-cell non-ASCII symbols shape independently at exact `col * cell_width` (avoiding fallback width drift).
+#[allow(clippy::too_many_arguments)]
+fn push_cell_to_segments(
+    col: usize,
+    ch: char,
+    zerowidth: Option<&[char]>,
+    is_wide: bool,
+    run_template: TextRun,
+    active_ascii: &mut Option<RawTermSegment>,
+    out: &mut Vec<RawTermSegment>,
+) {
+    let has_decor = run_template.underline.is_some() || run_template.strikethrough.is_some();
+    if ch == ' ' && !is_wide && zerowidth.is_none() && !has_decor {
+        flush_active_ascii(active_ascii, out);
+        return;
+    }
+
+    if is_wide || !ch.is_ascii() || zerowidth.is_some() {
+        flush_active_ascii(active_ascii, out);
+        let mut s = String::with_capacity(8);
+        s.push(ch);
+        if let Some(zw) = zerowidth {
+            for &zc in zw {
+                s.push(zc);
+            }
+        }
+        let mut single_run = run_template;
+        single_run.len = s.len();
+        out.push(RawTermSegment {
+            start_col: col,
+            next_col: col + if is_wide { 2 } else { 1 },
+            kind: if is_wide {
+                SegmentKind::WideChar
+            } else {
+                SegmentKind::UnicodeNarrow
+            },
+            text: s,
+            runs: vec![single_run],
+        });
+        return;
+    }
+
+    let byte_len = ch.len_utf8();
+    if let Some(seg) = active_ascii.as_mut() {
+        if seg.next_col == col {
+            seg.text.push(ch);
+            seg.next_col = col + 1;
+            if let Some(prev) = seg.runs.last_mut() {
+                if prev.color == run_template.color
+                    && prev.font.weight == run_template.font.weight
+                    && prev.font.style == run_template.font.style
+                    && prev.underline == run_template.underline
+                    && prev.strikethrough == run_template.strikethrough
+                {
+                    prev.len += byte_len;
+                    return;
+                }
+            }
+            let mut next_run = run_template;
+            next_run.len = byte_len;
+            seg.runs.push(next_run);
+            return;
+        }
+    }
+
+    flush_active_ascii(active_ascii, out);
+    let mut first_run = run_template;
+    first_run.len = byte_len;
+    *active_ascii = Some(RawTermSegment {
+        start_col: col,
+        next_col: col + 1,
+        kind: SegmentKind::AsciiNarrow,
+        text: ch.to_string(),
+        runs: vec![first_run],
+    });
+}
+
+struct TerminalPrepaint {
+    bg_quads: Vec<PaintQuad>,
+    segments: Vec<PaintedSegment>,
+    cursor_quad: Option<PaintQuad>,
+    ime_quad: Option<PaintQuad>,
+    ime_line: Option<(Point<Pixels>, ShapedLine)>,
+    scroll_indicator: Option<(Point<Pixels>, ShapedLine, PaintQuad)>,
+    detected_links: Vec<TerminalDetectedLink>,
+    cell_width: Pixels,
+    line_height: Pixels,
+    cols: usize,
+    rows_count: usize,
+    cursor_pos: (usize, usize),
+}
+
+impl Element for TerminalCanvasElement {
+    type RequestLayoutState = ();
+    type PrepaintState = TerminalPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = relative(1.0).into();
+        style.size.height = relative(1.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let view_ref = self.view.read(cx);
+        let session = view_ref.session.clone();
+        let palette = view_ref.palette;
+        let marked_text = view_ref.marked_text.clone();
+        let focused = view_ref.focus_handle.is_focused(window);
+        let font_family = view_ref.font_family.clone();
+        let font_size_f = view_ref.font_size.clamp(10.0, 24.0);
+        let base_weight = resolve_term_font_weight(view_ref.font_weight);
+        let line_height_f = compute_term_line_height(font_size_f, view_ref.line_height_ratio);
+        let search_query = view_ref.search_query.trim().to_lowercase();
+        let active_search_match = view_ref.active_search_match.clone();
+        let hovered_link_id = view_ref.hovered_link_id;
+
+        let font_size = px(font_size_f);
+        let line_height = px(line_height_f);
+
+        // Verify true fixed-pitch advance width via CoreText glyph metrics (guards against
+        // uninstalled/private names like "SF Mono" falling back to proportional Helvetica).
+        let (effective_family, base_font, cell_width_f) = resolve_verified_monospace_font(
+            window,
+            &font_family,
+            font_size,
+            base_weight,
+            palette.term_fg,
+        );
+        let cell_width = px(cell_width_f);
+
+        let inner_w = (f32::from(bounds.size.width) - TERM_PADDING_X * 2.0).max(cell_width_f * 20.0);
+        let inner_h = (f32::from(bounds.size.height) - TERM_PADDING_Y * 2.0).max(line_height_f * 6.0);
+        let cols = ((inner_w / cell_width_f).floor() as usize).clamp(20, 360);
+        let rows_count = ((inner_h / line_height_f).floor() as usize).clamp(6, 160);
+
+        session.resize(cols, rows_count);
+
+        let mut bg_quads: Vec<PaintQuad> = Vec::with_capacity(rows_count * 2);
+        let mut row_texts: Vec<String> = vec![String::with_capacity(cols); rows_count];
+        let mut row_char_cols: Vec<Vec<(usize, usize)>> = vec![Vec::new(); rows_count];
+        let mut row_link_inputs: Vec<ViewportRowLinkInput> =
+            vec![ViewportRowLinkInput::default(); rows_count];
+        let mut row_raw_segments: Vec<Vec<RawTermSegment>> = vec![Vec::new(); rows_count];
+        let mut row_active_ascii: Vec<Option<RawTermSegment>> = vec![None; rows_count];
+        let mut row_bg_spans: Vec<Vec<(usize, usize, Hsla)>> = vec![Vec::new(); rows_count];
+
+        let cursor_pos;
+        let cursor_shape;
+        let display_offset;
+
+        {
+            let term = session.term().lock();
+            let content = term.renderable_content();
+            display_offset = content.display_offset;
+            let selection = content.selection;
+            let cursor = content.cursor;
+            let cur_row_i = cursor.point.line.0 + display_offset as i32;
+            cursor_pos = (
+                cursor.point.column.0.min(cols.saturating_sub(1)),
+                cur_row_i.clamp(0, rows_count.saturating_sub(1) as i32) as usize,
+            );
+            cursor_shape = cursor.shape;
+
+            for indexed in content.display_iter {
+                let row_i = indexed.point.line.0 + display_offset as i32;
+                if row_i < 0 || row_i >= rows_count as i32 {
+                    continue;
+                }
+                let r = row_i as usize;
+                let c = indexed.point.column.0;
+                if c >= cols {
+                    continue;
+                }
+                let cell = indexed.cell;
+                let flags = cell.flags;
+
+                let is_selected = selection.is_some_and(|sel| sel.contains(indexed.point));
+
+                let mut fg = resolve_ansi_color(cell.fg, &palette, true, flags.contains(CellFlags::DIM));
+                let mut bg = resolve_ansi_color(cell.bg, &palette, false, false);
+                if flags.contains(CellFlags::INVERSE) {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if is_selected {
+                    bg = palette.term_selection;
+                }
+
+                // Coalesce contiguous identical non-default background cells into a single PaintQuad.
+                if bg != palette.term_bg {
+                    let spans = &mut row_bg_spans[r];
+                    if let Some(last) = spans.last_mut() {
+                        if last.1 == c && last.2 == bg {
+                            last.1 = c + 1;
+                        } else {
+                            spans.push((c, c + 1, bg));
+                        }
+                    } else {
+                        spans.push((c, c + 1, bg));
+                    }
+                }
+
+                // Skip spacer trailing cell of CJK / emoji wide characters so glyph metrics stay aligned.
+                if flags.contains(CellFlags::WIDE_CHAR_SPACER)
+                    || flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+
+                let ch = if flags.contains(CellFlags::HIDDEN) || cell.c == '\0' {
+                    ' '
+                } else {
+                    cell.c
+                };
+                let is_wide = flags.contains(CellFlags::WIDE_CHAR);
+                row_texts[r].push(ch);
+                let cell_span = if is_wide { 2 } else { 1 };
+                for _ in ch.to_lowercase() {
+                    row_char_cols[r].push((c, cell_span));
+                }
+                row_link_inputs[r].text.push(ch);
+                row_link_inputs[r].char_cols.push((c, cell_span));
+                if c + cell_span >= cols && flags.contains(CellFlags::WRAPLINE) {
+                    row_link_inputs[r].wrapped_to_next = true;
+                }
+                if let Some(hl) = cell.hyperlink() {
+                    let uri = hl.uri();
+                    let spans = &mut row_link_inputs[r].osc8_spans;
+                    if let Some(last) = spans.last_mut() {
+                        if last.1 == c && last.2 == uri {
+                            last.1 = c + cell_span;
+                        } else {
+                            spans.push((c, c + cell_span, uri.to_string()));
+                        }
+                    } else {
+                        spans.push((c, c + cell_span, uri.to_string()));
+                    }
+                }
+
+                let weight = if flags.contains(CellFlags::BOLD) {
+                    FontWeight::BOLD
+                } else {
+                    base_weight
+                };
+                let style = if flags.contains(CellFlags::ITALIC) {
+                    FontStyle::Italic
+                } else {
+                    FontStyle::Normal
+                };
+                let underline = if flags.intersects(CellFlags::ALL_UNDERLINES) {
+                    Some(UnderlineStyle {
+                        color: Some(fg),
+                        thickness: px(1.0),
+                        wavy: flags.contains(CellFlags::UNDERCURL),
+                    })
+                } else {
+                    None
+                };
+                let strikethrough = if flags.contains(CellFlags::STRIKEOUT) {
+                    Some(StrikethroughStyle {
+                        color: Some(fg),
+                        thickness: px(1.0),
+                    })
+                } else {
+                    None
+                };
+
+                let font = if weight == base_weight && style == FontStyle::Normal {
+                    base_font.clone()
+                } else {
+                    terminal_font(&effective_family, weight, style)
+                };
+
+                let run_template = TextRun {
+                    len: 0,
+                    font,
+                    color: fg,
+                    background_color: None,
+                    underline,
+                    strikethrough,
+                };
+                let zw = if flags.contains(CellFlags::HIDDEN) {
+                    None
+                } else {
+                    cell.zerowidth()
+                };
+                push_cell_to_segments(
+                    c,
+                    ch,
+                    zw,
+                    is_wide,
+                    run_template,
+                    &mut row_active_ascii[r],
+                    &mut row_raw_segments[r],
+                );
+            }
+        }
+
+        for r in 0..rows_count {
+            flush_active_ascii(&mut row_active_ascii[r], &mut row_raw_segments[r]);
+        }
+
+        let origin_x = bounds.origin.x + px(TERM_PADDING_X);
+        let origin_y = bounds.origin.y + px(TERM_PADDING_Y);
+
+        for (r, spans) in row_bg_spans.into_iter().enumerate() {
+            let y = origin_y + px(r as f32 * line_height_f);
+            for (start_col, end_col, color) in spans {
+                let x = origin_x + px(start_col as f32 * cell_width_f);
+                // Add 0.5px horizontal overlap to guarantee zero subpixel hairline seams on Retina displays.
+                let w = px((end_col - start_col) as f32 * cell_width_f + 0.5);
+                bg_quads.push(fill(Bounds::new(point(x, y), size(w, line_height)), color));
+            }
+        }
+
+        // Paint live Cmd+F search match highlights directly on visible rows (CJK wide-char aligned).
+        if !search_query.is_empty() {
+            let needle_chars = search_query.chars().count().max(1);
+            for (r, text) in row_texts.iter().enumerate() {
+                let lower = text.to_lowercase();
+                let mut offset = 0usize;
+                let y = origin_y + px(r as f32 * line_height_f);
+                let grid_line = r as i32 - display_offset as i32;
+                let char_cols = &row_char_cols[r];
+                while let Some(pos) = lower[offset..].find(&search_query) {
+                    let abs_b = offset + pos;
+                    let char_start = lower[..abs_b].chars().count();
+                    let col_start = char_cols
+                        .get(char_start)
+                        .map(|(c, _)| *c)
+                        .unwrap_or(char_start);
+                    let col_end = char_cols
+                        .get((char_start + needle_chars).saturating_sub(1))
+                        .map(|(c, span)| c + span)
+                        .unwrap_or(col_start + needle_chars);
+                    let is_active = active_search_match.as_ref().is_some_and(|m| {
+                        m.grid_line == grid_line && m.col_start == col_start
+                    });
+                    let hl_color = if is_active {
+                        palette.warning.opacity(0.42)
+                    } else {
+                        palette.warning_bg
+                    };
+                    let x = origin_x + px(col_start as f32 * cell_width_f);
+                    let w = px((col_end.saturating_sub(col_start).max(1)) as f32 * cell_width_f + 0.5);
+                    bg_quads.push(fill(Bounds::new(point(x, y), size(w, line_height)), hl_color));
+                    offset = abs_b + search_query.len();
+                    if offset >= lower.len() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Detect clickable links (OSC 8 hyperlinks, URLs, file:// URIs, local paths across wrapped lines)
+        // and paint subtle persistent underlines + bright hover highlight pills.
+        let detected_links = detect_links_in_viewport_rows(&row_link_inputs, &session.work_dir);
+        for link in &detected_links {
+            let is_hovered = hovered_link_id == Some(link.id);
+            for seg in &link.segments {
+                if seg.display_row >= rows_count || seg.col_end <= seg.col_start {
+                    continue;
+                }
+                let x = origin_x + px(seg.col_start as f32 * cell_width_f);
+                let w = px((seg.col_end - seg.col_start) as f32 * cell_width_f);
+                let row_y = origin_y + px(seg.display_row as f32 * line_height_f);
+                let ul_y = origin_y + px((seg.display_row as f32 + 1.0) * line_height_f - 2.0);
+                if is_hovered {
+                    bg_quads.push(fill(
+                        Bounds::new(point(x, row_y), size(w, line_height)),
+                        palette.accent.opacity(0.14),
+                    ));
+                    bg_quads.push(fill(
+                        Bounds::new(point(x, ul_y), size(w, px(1.5))),
+                        palette.accent,
+                    ));
+                } else {
+                    bg_quads.push(fill(
+                        Bounds::new(point(x, ul_y), size(w, px(1.0))),
+                        palette.info.opacity(0.45),
+                    ));
+                }
+            }
+        }
+
+        let mut painted_segments = Vec::with_capacity(rows_count * 4);
+        for (r, segs) in row_raw_segments.into_iter().enumerate() {
+            if segs.is_empty() {
+                continue;
+            }
+            let y = origin_y + px(r as f32 * line_height_f);
+            for seg in segs {
+                let base_x = origin_x + px(seg.start_col as f32 * cell_width_f);
+                match seg.kind {
+                    SegmentKind::AsciiNarrow => {
+                        let shaped = window.text_system().shape_line(
+                            SharedString::from(seg.text),
+                            font_size,
+                            &seg.runs,
+                            Some(cell_width),
+                        );
+                        painted_segments.push(PaintedSegment {
+                            x: base_x,
+                            y,
+                            shaped,
+                        });
+                    }
+                    SegmentKind::WideChar => {
+                        let shaped = window.text_system().shape_line(
+                            SharedString::from(seg.text),
+                            font_size,
+                            &seg.runs,
+                            None,
+                        );
+                        // Center 2-cell CJK/Emoji glyph cleanly inside its exact 2*cell_width box.
+                        let x_pad = ((2.0 * cell_width_f - f32::from(shaped.width)).max(0.0)) * 0.5;
+                        painted_segments.push(PaintedSegment {
+                            x: base_x + px(x_pad),
+                            y,
+                            shaped,
+                        });
+                    }
+                    SegmentKind::UnicodeNarrow => {
+                        let first_ch = seg.text.chars().next().unwrap_or(' ');
+                        let shaped = window.text_system().shape_line(
+                            SharedString::from(seg.text),
+                            font_size,
+                            &seg.runs,
+                            None,
+                        );
+                        let x_pad = if is_box_drawing_char(first_ch) {
+                            0.0
+                        } else {
+                            ((cell_width_f - f32::from(shaped.width)).max(0.0)) * 0.5
+                        };
+                        painted_segments.push(PaintedSegment {
+                            x: base_x + px(x_pad),
+                            y,
+                            shaped,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Cursor rendering (hidden when scrolled back or CursorShape::Hidden).
+        let cursor_quad = if display_offset == 0 && cursor_shape != CursorShape::Hidden {
+            let cx_px = origin_x + px(cursor_pos.0 as f32 * cell_width_f);
+            let cy_px = origin_y + px(cursor_pos.1 as f32 * line_height_f);
+            let cursor_color = if focused {
+                palette.term_cursor
+            } else {
+                palette.term_cursor.opacity(0.45)
+            };
+            let rect = match cursor_shape {
+                CursorShape::Beam => Bounds::new(point(cx_px, cy_px + px(1.0)), size(px(2.0), line_height - px(2.0))),
+                CursorShape::Underline => Bounds::new(
+                    point(cx_px, cy_px + line_height - px(2.5)),
+                    size(cell_width, px(2.0)),
+                ),
+                _ => Bounds::new(point(cx_px, cy_px + px(1.0)), size(cell_width, line_height - px(2.0))),
+            };
+            Some(fill(rect, cursor_color.opacity(if focused { 0.8 } else { 0.35 })))
+        } else {
+            None
+        };
+
+        // Inline IME preedit badge anchored cleanly at cursor position!
+        let (ime_quad, ime_line) = if !marked_text.is_empty() {
+            let cx_px = origin_x + px(cursor_pos.0 as f32 * cell_width_f);
+            let cy_px = origin_y + px(cursor_pos.1 as f32 * line_height_f);
+            let ime_run = [TextRun {
+                len: marked_text.len(),
+                font: base_font.clone(),
+                color: palette.text_primary,
+                background_color: None,
+                underline: Some(UnderlineStyle {
+                    color: Some(palette.accent),
+                    thickness: px(1.5),
+                    wavy: false,
+                }),
+                strikethrough: None,
+            }];
+            let shaped = window.text_system().shape_line(
+                SharedString::from(marked_text),
+                font_size,
+                &ime_run,
+                None,
+            );
+            let quad = fill(
+                Bounds::new(
+                    point(cx_px - px(2.0), cy_px),
+                    size(shaped.width + px(6.0), line_height),
+                ),
+                palette.bg_elevated,
+            );
+            (Some(quad), Some((point(cx_px + px(1.0), cy_px), shaped)))
+        } else {
+            (None, None)
+        };
+
+        // Subtle scrollback indicator chip when user has scrolled up into terminal history.
+        let scroll_indicator = if display_offset > 0 {
+            let label = format!(" ↑ +{display_offset} 行历史 ");
+            let run = [TextRun {
+                len: label.len(),
+                font: base_font,
+                color: palette.bg_canvas,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }];
+            let shaped = window.text_system().shape_line(
+                SharedString::from(label),
+                px(11.0),
+                &run,
+                None,
+            );
+            let w = shaped.width + px(8.0);
+            let x = bounds.right() - w - px(12.0);
+            let y = bounds.top() + px(8.0);
+            let quad = fill(Bounds::new(point(x, y), size(w, px(18.0))), palette.accent);
+            Some((point(x + px(4.0), y + px(1.0)), shaped, quad))
+        } else {
+            None
+        };
+
+        TerminalPrepaint {
+            bg_quads,
+            segments: painted_segments,
+            cursor_quad,
+            ime_quad,
+            ime_line,
+            scroll_indicator,
+            detected_links,
+            cell_width,
+            line_height,
+            cols,
+            rows_count,
+            cursor_pos,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (focus_handle, palette) = {
+            let v = self.view.read(cx);
+            (v.focus_handle.clone(), v.palette)
+        };
+
+        // Register macOS/OS IME text input handler whenever terminal has focus.
+        window.handle_input(
+            &focus_handle,
+            ElementInputHandler::new(bounds, self.view.clone()),
+            cx,
+        );
+
+        // Paint seamless full-canvas terminal background first.
+        window.paint_quad(fill(bounds, palette.term_bg));
+
+        // Paint merged non-default cell background spans (zero white vertical seams).
+        for quad in prepaint.bg_quads.drain(..) {
+            window.paint_quad(quad);
+        }
+
+        // Paint terminal cursor.
+        if let Some(cursor) = prepaint.cursor_quad.take() {
+            window.paint_quad(cursor);
+        }
+
+        // Paint column-exact shaped text segments on GPU (zero CJK wide-char overlap).
+        let paint_lh = prepaint.line_height;
+        for seg in prepaint.segments.drain(..) {
+            let _ = seg.shaped.paint(
+                point(seg.x, seg.y),
+                paint_lh,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+
+        // Paint inline IME composition text if active.
+        if let Some(quad) = prepaint.ime_quad.take() {
+            window.paint_quad(quad);
+        }
+        if let Some((pt, line)) = prepaint.ime_line.take() {
+            let _ = line.paint(pt, paint_lh, TextAlign::Left, None, window, cx);
+        }
+
+        if let Some((pt, line, quad)) = prepaint.scroll_indicator.take() {
+            window.paint_quad(quad);
+            let _ = line.paint(pt, px(16.0), TextAlign::Left, None, window, cx);
+        }
+
+        self.view.update(cx, |v, _| {
+            v.detected_links = std::mem::take(&mut prepaint.detected_links);
+            v.cell_width = prepaint.cell_width;
+            v.line_height = prepaint.line_height;
+            v.cols = prepaint.cols;
+            v.rows = prepaint.rows_count;
+            v.cursor_grid_pos = prepaint.cursor_pos;
+            v.last_bounds = Some(bounds);
+        });
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let cursor = if self.hovered_link_id.is_some() && !self.mouse_dragged {
+            CursorStyle::PointingHand
+        } else {
+            CursorStyle::IBeam
+        };
+        div()
+            .size_full()
+            .bg(self.palette.term_bg)
+            .cursor(cursor)
+            .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &crate::EditCopy, _window, cx| {
+                this.copy_selection_to_clipboard(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::EditPaste, _window, cx| {
+                this.paste_from_clipboard(cx);
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(TerminalCanvasElement {
+                view: cx.entity().clone(),
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cjk_wide_and_mixed_ascii_column_exact_segmentation() {
+        let font = terminal_font("Menlo", FontWeight::NORMAL, FontStyle::Normal);
+        let tpl = TextRun {
+            len: 0,
+            font,
+            color: gpui::white(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+
+        // Simulate row: "• 代码基线 master == origin/master 且已"
+        // Columns:
+        // 0:'•'(1), 1:' '(1), 2:'代'(2), 4:'码'(2), 6:'基'(2), 8:'线'(2), 10:' '(1),
+        // 11..17:"master"(6), 17:' '(1), 18..20:"=="(2), 20:' '(1), 21..34:"origin/master"(13),
+        // 34:' '(1), 35:'且'(2), 37:'已'(2)
+        let cells: Vec<(usize, char, bool)> = vec![
+            (0, '•', false),
+            (1, ' ', false),
+            (2, '代', true),
+            (4, '码', true),
+            (6, '基', true),
+            (8, '线', true),
+            (10, ' ', false),
+            (11, 'm', false),
+            (12, 'a', false),
+            (13, 's', false),
+            (14, 't', false),
+            (15, 'e', false),
+            (16, 'r', false),
+            (17, ' ', false),
+            (18, '=', false),
+            (19, '=', false),
+            (20, ' ', false),
+            (21, 'o', false),
+            (22, 'r', false),
+            (23, 'i', false),
+            (24, 'g', false),
+            (25, 'i', false),
+            (26, 'n', false),
+            (27, '/', false),
+            (28, 'm', false),
+            (29, 'a', false),
+            (30, 's', false),
+            (31, 't', false),
+            (32, 'e', false),
+            (33, 'r', false),
+            (34, ' ', false),
+            (35, '且', true),
+            (37, '已', true),
+        ];
+
+        let mut active = None;
+        let mut out = Vec::new();
+        for (col, ch, is_wide) in cells {
+            push_cell_to_segments(col, ch, None, is_wide, tpl.clone(), &mut active, &mut out);
+        }
+        flush_active_ascii(&mut active, &mut out);
+
+        // Verify exact column placement and zero overlap across every segment
+        assert_eq!(out[0].text, "•");
+        assert_eq!(out[0].start_col, 0);
+        assert_eq!(out[0].kind, SegmentKind::UnicodeNarrow);
+
+        assert_eq!(out[1].text, "代");
+        assert_eq!(out[1].start_col, 2);
+        assert_eq!(out[1].next_col, 4);
+        assert_eq!(out[1].kind, SegmentKind::WideChar);
+
+        assert_eq!(out[2].text, "码");
+        assert_eq!(out[2].start_col, 4);
+        assert_eq!(out[2].next_col, 6);
+
+        assert_eq!(out[3].text, "基");
+        assert_eq!(out[3].start_col, 6);
+
+        assert_eq!(out[4].text, "线");
+        assert_eq!(out[4].start_col, 8);
+        assert_eq!(out[4].next_col, 10);
+
+        assert_eq!(out[5].text, "master");
+        assert_eq!(out[5].start_col, 11);
+        assert_eq!(out[5].next_col, 17);
+        assert_eq!(out[5].kind, SegmentKind::AsciiNarrow);
+
+        assert_eq!(out[6].text, "==");
+        assert_eq!(out[6].start_col, 18);
+
+        assert_eq!(out[7].text, "origin/master");
+        assert_eq!(out[7].start_col, 21);
+
+        assert_eq!(out[8].text, "且");
+        assert_eq!(out[8].start_col, 35);
+        assert_eq!(out[9].text, "已");
+        assert_eq!(out[9].start_col, 37);
+
+        // Monotonic non-overlapping invariant across all segments
+        for pair in out.windows(2) {
+            assert!(
+                pair[0].next_col <= pair[1].start_col,
+                "overlapping segments: {:?} vs {:?}",
+                pair[0].text,
+                pair[1].text
+            );
+        }
+    }
+}

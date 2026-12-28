@@ -1,0 +1,711 @@
+package mcpserver
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/wanyakun/hive/internal/daemon"
+	"github.com/wanyakun/hive/internal/store"
+)
+
+const ServerVersion = "0.1.0"
+
+// Options controls anti-cross-talk session/agent pinning for an MCP stdio server instance.
+type Options struct {
+	LockedSessionID string
+	LockedAgent     string
+	DefaultWorkDir  string
+	NativeSessionID string
+}
+
+// DefaultOptions reads isolation environment variables from the current process.
+func DefaultOptions() Options {
+	cwd, _ := os.Getwd()
+	lockedAgent := strings.TrimSpace(os.Getenv("HIVE_AGENT_NAME"))
+	if lockedAgent == "" {
+		lockedAgent = strings.TrimSpace(os.Getenv("HIVE_AGENT"))
+	}
+	nativeID := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
+	if nativeID == "" {
+		nativeID = strings.TrimSpace(os.Getenv("CODEX_THREAD_ID"))
+	}
+	return Options{
+		LockedSessionID: strings.TrimSpace(os.Getenv("HIVE_SESSION_ID")),
+		LockedAgent:     strings.TrimPrefix(lockedAgent, "@"),
+		DefaultWorkDir:  cwd,
+		NativeSessionID: nativeID,
+	}
+}
+
+type Server struct {
+	client    *daemon.Client
+	opts      Options
+	boundOnce sync.Once
+}
+
+func New(client *daemon.Client, opts Options) *Server {
+	return &Server{client: client, opts: opts}
+}
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type toolCallParams struct {
+	Name      string         `json:"name"`
+	Arguments map[string]any `json:"arguments"`
+}
+
+// Serve runs the MCP JSON-RPC 2.0 loop on r/w until EOF or ctx cancellation.
+// Supports both standard newline-delimited JSON-RPC and Content-Length framing seamlessly.
+func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
+	br := bufio.NewReaderSize(r, 256*1024)
+	bw := bufio.NewWriter(w)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		payload, useContentLength, err := readFrame(br)
+		if err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+		if len(payload) == 0 {
+			continue
+		}
+
+		var req rpcRequest
+		if err := json.Unmarshal(payload, &req); err != nil {
+			_ = writeFrame(bw, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
+			}, useContentLength)
+			continue
+		}
+
+		// JSON-RPC notifications have no id and require no response.
+		if len(req.ID) == 0 || string(req.ID) == "null" {
+			continue
+		}
+
+		resp := s.handleRequest(ctx, req)
+		if err := writeFrame(bw, resp, useContentLength); err != nil {
+			return err
+		}
+	}
+}
+
+func readFrame(br *bufio.Reader) ([]byte, bool, error) {
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			if err == io.EOF && strings.TrimSpace(line) != "" {
+				return []byte(strings.TrimSpace(line)), false, nil
+			}
+			return nil, false, err
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(trimmed), "content-length:") {
+			lenStr := strings.TrimSpace(trimmed[len("content-length:"):])
+			n, perr := strconv.Atoi(lenStr)
+			if perr != nil || n < 0 {
+				return nil, true, fmt.Errorf("invalid Content-Length %q", lenStr)
+			}
+			// Drain remaining headers until empty line.
+			for {
+				hdr, herr := br.ReadString('\n')
+				if herr != nil {
+					return nil, true, herr
+				}
+				if strings.TrimSpace(hdr) == "" {
+					break
+				}
+			}
+			buf := make([]byte, n)
+			if _, rerr := io.ReadFull(br, buf); rerr != nil {
+				return nil, true, rerr
+			}
+			return buf, true, nil
+		}
+		return []byte(trimmed), false, nil
+	}
+}
+
+func writeFrame(bw *bufio.Writer, resp rpcResponse, useContentLength bool) error {
+	data, err := json.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	if useContentLength {
+		if _, err := fmt.Fprintf(bw, "Content-Length: %d\r\n\r\n", len(data)); err != nil {
+			return err
+		}
+		if _, err := bw.Write(data); err != nil {
+			return err
+		}
+	} else {
+		if _, err := bw.Write(data); err != nil {
+			return err
+		}
+		if err := bw.WriteByte('\n'); err != nil {
+			return err
+		}
+	}
+	return bw.Flush()
+}
+
+func (s *Server) handleRequest(ctx context.Context, req rpcRequest) rpcResponse {
+	switch req.Method {
+	case "initialize":
+		protoVersion := "2024-11-05"
+		var p struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		if len(req.Params) > 0 && json.Unmarshal(req.Params, &p) == nil && p.ProtocolVersion != "" {
+			protoVersion = p.ProtocolVersion
+		}
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"protocolVersion": protoVersion,
+				"capabilities": map[string]any{
+					"tools": map[string]any{},
+				},
+				"serverInfo": map[string]any{
+					"name":    "hive",
+					"version": ServerVersion,
+				},
+			},
+		}
+
+	case "ping":
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
+
+	case "tools/list":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"tools": toolDefinitions(),
+			},
+		}
+
+	case "tools/call":
+		var params toolCallParams
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32602, Message: "invalid tools/call params: " + err.Error()},
+			}
+		}
+		if params.Arguments == nil {
+			params.Arguments = map[string]any{}
+		}
+		out, err := s.callTool(ctx, params.Name, params.Arguments)
+		if err != nil {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result: map[string]any{
+					"content": []map[string]any{{"type": "text", "text": err.Error()}},
+					"isError": true,
+				},
+			}
+		}
+		pretty, _ := json.MarshalIndent(out, "", "  ")
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"content": []map[string]any{{"type": "text", "text": string(pretty)}},
+				"isError": false,
+			},
+		}
+
+	default:
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &rpcError{Code: -32601, Message: fmt.Sprintf("method %q not found", req.Method)},
+		}
+	}
+}
+
+func (s *Server) resolveIdentity(ctx context.Context, args map[string]any) (string, string, error) {
+	reqSession := strings.TrimSpace(argString(args, "session_id"))
+	reqAgent := strings.TrimPrefix(strings.TrimSpace(argString(args, "agent", "author")), "@")
+
+	// Guardrail #1: Headless process pinned via HIVE_SESSION_ID / HIVE_AGENT_NAME.
+	if s.opts.LockedSessionID != "" {
+		if reqSession != "" && reqSession != s.opts.LockedSessionID {
+			return "", "", fmt.Errorf("[PERMISSION_DENIED] 当前无头进程已硬绑定至 Hive Session %s，严禁跨会话访问 %s",
+				s.opts.LockedSessionID, reqSession)
+		}
+		reqSession = s.opts.LockedSessionID
+	}
+	if s.opts.LockedAgent != "" {
+		if reqAgent != "" && reqAgent != s.opts.LockedAgent {
+			return "", "", fmt.Errorf("[PERMISSION_DENIED] 当前无头进程身份锁死为 @%s，严禁冒用 @%s",
+				s.opts.LockedAgent, reqAgent)
+		}
+		reqAgent = s.opts.LockedAgent
+	}
+
+	// Guardrail #2: Shared interactive server (e.g. agy server) resolves via explicit session_id
+	// or 1:1 native_session_id mapping; never guesses among multiple active sessions.
+	if reqSession == "" {
+		nativeID := strings.TrimSpace(argString(args, "native_session_id"))
+		if nativeID == "" {
+			nativeID = s.opts.NativeSessionID
+		}
+		if nativeID != "" {
+			var m store.Member
+			if err := s.client.Call(ctx, "session.lookup_native", daemon.LookupNativeParams{
+				NativeSessionID: nativeID,
+			}, &m); err == nil {
+				reqSession = m.SessionID
+				if reqAgent == "" {
+					reqAgent = m.Name
+				}
+			}
+		}
+	}
+
+	var sess store.Session
+	if err := s.client.Call(ctx, "session.resolve", daemon.ResolveSessionParams{
+		Selector: reqSession,
+		RepoRoot: s.opts.DefaultWorkDir,
+	}, &sess); err != nil {
+		return "", "", err
+	}
+	return sess.ID, reqAgent, nil
+}
+
+func (s *Server) callTool(ctx context.Context, name string, args map[string]any) (any, error) {
+	if err := s.client.EnsureRunning(ctx); err != nil {
+		return nil, err
+	}
+
+	// Auto-bind native session ID once when process environment already pins session/agent/native ID.
+	if name != "hive_checkin" && s.opts.LockedSessionID != "" && s.opts.LockedAgent != "" && s.opts.NativeSessionID != "" {
+		s.boundOnce.Do(func() {
+			var res map[string]any
+			_ = s.client.Call(ctx, "worker.checkin", daemon.CheckinParams{
+				SessionID:       s.opts.LockedSessionID,
+				Agent:           s.opts.LockedAgent,
+				NativeSessionID: s.opts.NativeSessionID,
+			}, &res)
+		})
+	}
+
+	switch name {
+	case "hive_checkin":
+		sid := strings.TrimSpace(argString(args, "session_id"))
+		if s.opts.LockedSessionID != "" && sid != "" && sid != s.opts.LockedSessionID {
+			return nil, fmt.Errorf("[PERMISSION_DENIED] 严禁跨会话签到")
+		}
+		if sid == "" {
+			sid = s.opts.LockedSessionID
+		}
+		if sid == "" {
+			return nil, fmt.Errorf("hive_checkin 需要显式提供 session_id")
+		}
+		agent := strings.TrimPrefix(strings.TrimSpace(argString(args, "agent")), "@")
+		if agent == "" {
+			agent = "coord"
+		}
+		if s.opts.LockedAgent != "" && agent != s.opts.LockedAgent {
+			return nil, fmt.Errorf("[PERMISSION_DENIED] 禁止冒用其他成员签到")
+		}
+		nativeID := strings.TrimSpace(argString(args, "native_session_id"))
+		if nativeID == "" {
+			nativeID = s.opts.NativeSessionID
+		}
+		var res map[string]any
+		err := s.client.Call(ctx, "worker.checkin", daemon.CheckinParams{
+			SessionID:       sid,
+			Agent:           agent,
+			CheckinToken:    strings.TrimSpace(argString(args, "checkin_token")),
+			NativeSessionID: nativeID,
+		}, &res)
+		return res, err
+
+	case "hive_status":
+		sid, _, err := s.resolveIdentity(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		var st store.SessionStatus
+		err = s.client.Call(ctx, "session.status", daemon.SessionIDParams{SessionID: sid}, &st)
+		return st, err
+
+	case "hive_read":
+		sid, agent, err := s.resolveIdentity(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		since := -1
+		if v, ok := argInt(args, "since_seq"); ok {
+			since = v
+		}
+		limit := 20
+		if v, ok := argInt(args, "limit"); ok && v > 0 {
+			limit = v
+		}
+		markRead := argBool(args, "mark_read", false)
+		fullBody := argBool(args, "full_body", false)
+		var posts []store.BoardPost
+		err = s.client.Call(ctx, "board.read", daemon.ReadParams{
+			SessionID: sid,
+			Agent:     agent,
+			SinceSeq:  since,
+			Limit:     limit,
+			MarkRead:  markRead,
+			FullBody:  fullBody,
+		}, &posts)
+		return posts, err
+
+	case "hive_post":
+		sid, agent, err := s.resolveIdentity(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		if agent == "" {
+			agent = "coord"
+		}
+		var res daemon.PostResult
+		err = s.client.Call(ctx, "board.post", daemon.PostParams{
+			SessionID: sid,
+			Author:    agent,
+			Mentions:  argStringSlice(args, "mentions"),
+			Type:      strings.ToUpper(strings.TrimSpace(argString(args, "type"))),
+			Title:     argString(args, "title"),
+			Body:      argString(args, "body"),
+			LockTo:    strings.TrimPrefix(strings.TrimSpace(argString(args, "lock_to")), "@"),
+			Phase:     argString(args, "phase"),
+			Verdict:   argString(args, "verdict"),
+			CommitSHA: argString(args, "commit_sha"),
+		}, &res)
+		return res, err
+
+	case "hive_plan_update":
+		sid, agent, err := s.resolveIdentity(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		if agent == "" {
+			agent = "coord"
+		}
+		tasks := map[string]string{}
+		if rawTasks, ok := args["tasks"].(map[string]any); ok {
+			for k, v := range rawTasks {
+				tasks[k] = fmt.Sprint(v)
+			}
+		}
+		var threads []store.PlanThread
+		if rawThreads, ok := args["threads"]; ok {
+			b, _ := json.Marshal(rawThreads)
+			_ = json.Unmarshal(b, &threads)
+		}
+		var sess store.Session
+		err = s.client.Call(ctx, "session.plan_update", daemon.PlanUpdateParams{
+			SessionID: sid,
+			Actor:     agent,
+			GoalTitle: argString(args, "goal_title"),
+			GoalLine:  argString(args, "goal_line"),
+			Tasks:     tasks,
+			Threads:   threads,
+		}, &sess)
+		return sess, err
+
+	case "hive_lock_transfer":
+		sid, agent, err := s.resolveIdentity(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		if agent == "" {
+			agent = "coord"
+		}
+		var lease store.WriteLease
+		err = s.client.Call(ctx, "lock.transfer", daemon.TransferLockParams{
+			SessionID: sid,
+			Actor:     agent,
+			ToMember:  strings.TrimPrefix(strings.TrimSpace(argString(args, "to_member")), "@"),
+			Reason:    argString(args, "reason"),
+		}, &lease)
+		return lease, err
+
+	case "hive_worker_spawn":
+		sid, agent, err := s.resolveIdentity(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		if agent == "" {
+			agent = "coord"
+		}
+		var res daemon.SpawnWorkerResult
+		err = s.client.Call(ctx, "worker.spawn", daemon.SpawnWorkerParams{
+			SessionID:     sid,
+			Actor:         agent,
+			Name:          strings.TrimPrefix(strings.TrimSpace(argString(args, "name")), "@"),
+			Role:          argString(args, "role"),
+			Driver:        argString(args, "driver"),
+			Model:         argString(args, "model"),
+			WorkspaceMode: argString(args, "workspace"),
+			Brief:         argString(args, "brief"),
+			TTL:           argString(args, "ttl"),
+		}, &res)
+		return res, err
+
+	case "hive_worker_retire":
+		sid, agent, err := s.resolveIdentity(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		if agent == "" {
+			agent = "coord"
+		}
+		var m store.Member
+		err = s.client.Call(ctx, "worker.retire", daemon.RetireWorkerParams{
+			SessionID:     sid,
+			Actor:         agent,
+			Name:          strings.TrimPrefix(strings.TrimSpace(argString(args, "name")), "@"),
+			CleanWorktree: argBool(args, "clean_worktree", true),
+			Force:         argBool(args, "force", false),
+		}, &m)
+		return m, err
+
+	default:
+		return nil, fmt.Errorf("unknown tool %q", name)
+	}
+}
+
+func toolDefinitions() []map[string]any {
+	return []map[string]any{
+		{
+			"name":        "hive_checkin",
+			"description": "校验一次性 checkin_token，将当前原生 agy/codex 会话 ID 与指定 Hive Session 成员建立 1:1 强绑定。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id":        map[string]any{"type": "string", "description": "目标 Hive Session ID"},
+					"agent":             map[string]any{"type": "string", "description": "成员名称（通常为 coord）"},
+					"checkin_token":     map[string]any{"type": "string", "description": "创建 Session 时生成的一次性签到令牌"},
+					"native_session_id": map[string]any{"type": "string", "description": "原生 conversation_id / thread_id"},
+				},
+				"required": []string{"session_id", "agent", "checkin_token"},
+			},
+		},
+		{
+			"name":        "hive_status",
+			"description": "查看当前 Hive Session 的全局态势、写锁归属、成员状态与最近 5 条留言板动态。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "可选：显式指定 Hive Session ID 或别名"},
+				},
+			},
+		},
+		{
+			"name":        "hive_read",
+			"description": "按游标增量读取当前 Hive Session 留言板帖子（默认截断超 4000 字长文）。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string"},
+					"agent":      map[string]any{"type": "string", "description": "按该成员 last_read_seq 增量读"},
+					"since_seq":  map[string]any{"type": "integer", "description": "从该楼层之后读取（不传按 agent 游标读，0 表示从头读）"},
+					"limit":      map[string]any{"type": "integer", "description": "最多返回条数，默认 20"},
+					"mark_read":  map[string]any{"type": "boolean", "description": "是否推进 agent 的 last_read_seq 游标"},
+					"full_body":  map[string]any{"type": "boolean", "description": "是否返回未截断全文"},
+				},
+			},
+		},
+		{
+			"name":        "hive_post",
+			"description": "向当前 Hive Session 留言板发帖并原子同步写锁、门控校验（PATCH 需洁净提交与 SHA）与下游事件唤醒。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string"},
+					"agent":      map[string]any{"type": "string", "description": "发帖者名称"},
+					"type":       map[string]any{"type": "string", "enum": []string{"BRIEF", "PATCH", "REVIEW", "TELEMETRY", "DECISION", "QUESTION", "HUMAN_STEER", "SYSTEM_ALERT"}},
+					"mentions":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"title":      map[string]any{"type": "string"},
+					"body":       map[string]any{"type": "string"},
+					"lock_to":    map[string]any{"type": "string", "description": "写锁移交目标成员，或 keep"},
+					"verdict":    map[string]any{"type": "string"},
+					"commit_sha": map[string]any{"type": "string"},
+					"phase":      map[string]any{"type": "string"},
+				},
+				"required": []string{"type", "title", "body"},
+			},
+		},
+		{
+			"name":        "hive_plan_update",
+			"description": "（仅 @coord）更新当前 Hive Session 的结构化全局计划 plan_json，实时同步至 hive board 看板。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string"},
+					"agent":      map[string]any{"type": "string"},
+					"goal_title": map[string]any{"type": "string"},
+					"goal_line":  map[string]any{"type": "string"},
+					"tasks":      map[string]any{"type": "object"},
+					"threads":    map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+				},
+				"required": []string{"goal_title"},
+			},
+		},
+		{
+			"name":        "hive_lock_transfer",
+			"description": "（@coord 或当前持锁人）在 worker 与 verifier 之间防死锁调拨代码写锁，严禁将锁赋予 coord 或 monitor。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string"},
+					"agent":      map[string]any{"type": "string"},
+					"to_member":  map[string]any{"type": "string"},
+					"reason":     map[string]any{"type": "string"},
+				},
+				"required": []string{"to_member"},
+			},
+		},
+		{
+			"name":        "hive_worker_spawn",
+			"description": "（仅 @coord）在护栏内按需动态创建新角色（推荐 worktree 隔离分支；若主工作树空闲也支持 inherit；自动建工作树、发首条 BRIEF 并唤醒执行）。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string"},
+					"agent":      map[string]any{"type": "string"},
+					"name":       map[string]any{"type": "string"},
+					"role":       map[string]any{"type": "string", "enum": []string{"worker", "verifier", "monitor"}},
+					"driver":     map[string]any{"type": "string", "enum": []string{"agy", "codex"}},
+					"model":      map[string]any{"type": "string"},
+					"workspace":  map[string]any{"type": "string", "enum": []string{"worktree", "inherit", "readonly"}},
+					"brief":      map[string]any{"type": "string"},
+					"ttl":        map[string]any{"type": "string", "description": "自动回收 TTL，如 2h / 30m"},
+				},
+				"required": []string{"name", "role", "driver", "workspace", "brief"},
+			},
+		},
+		{
+			"name":        "hive_worker_retire",
+			"description": "（仅 @coord）安全退役指定非 coord 成员，校验无未合并提交后清理其隔离 Worktree 并标为 killed。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id":     map[string]any{"type": "string"},
+					"agent":          map[string]any{"type": "string"},
+					"name":           map[string]any{"type": "string"},
+					"clean_worktree": map[string]any{"type": "boolean"},
+					"force":          map[string]any{"type": "boolean"},
+				},
+				"required": []string{"name"},
+			},
+		},
+	}
+}
+
+func argString(args map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := args[k]; ok && v != nil {
+			if s, ok := v.(string); ok && s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func argInt(args map[string]any, key string) (int, bool) {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case float64:
+		return int(n), true
+	case int:
+		return n, true
+	case string:
+		if i, err := strconv.Atoi(n); err == nil {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func argBool(args map[string]any, key string, def bool) bool {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return def
+	}
+	if b, ok := v.(bool); ok {
+		return b
+	}
+	return def
+}
+
+func argStringSlice(args map[string]any, key string) []string {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return nil
+	}
+	switch arr := v.(type) {
+	case []any:
+		var out []string
+		for _, item := range arr {
+			if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []string:
+		return arr
+	case string:
+		var out []string
+		for _, part := range strings.Split(arr, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}

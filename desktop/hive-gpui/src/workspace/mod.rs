@@ -1,0 +1,9615 @@
+pub mod app_rail;
+pub mod center_stage;
+pub mod left_sidebar;
+pub mod modals;
+pub mod right_inspector;
+pub mod settings_view;
+pub mod statusbar;
+pub mod titlebar;
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
+    MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Render, ScrollHandle,
+    SharedString, Window, div, point, prelude::*, px,
+};
+
+use crate::agent_catalog::{agent_display_name, discover_all_agents, drivers_match};
+use crate::agent_history::{
+    AgentHistoryEntry, HistoryGroupBy, HistoryScope, SessionDetailPreview, history_entry_key,
+    load_session_detail_preview, path_is_within_root, paths_refer_same_dir,
+    scan_agent_history_local,
+};
+use crate::code_editor::{CodeEditorEvent, CodeEditorView};
+use crate::daemon_client::{
+    DaemonClient, inspect_commit_diff, inspect_file_diff, inspect_git_context_local,
+    run_git_remote_command,
+};
+use crate::fs_browser::{
+    DiffLine, FilePreviewContent, FsTreeEntry, MarkdownViewMode, load_file_preview,
+    parse_diff_lines, parse_markdown_document, rehighlight_preview, scan_file_tree_for_search,
+    scan_file_tree_with_expanded,
+};
+use crate::llm_quota::{LlmQuotaSnapshot, fetch_all_llm_quotas};
+use crate::models::{
+    BoardPost, DiffViewMode, GitContext, ListeningPort, Member, NavRailMode, ProjectGroup,
+    QuickCommand, SavedSessionTabs, SavedTabDescriptor, Session, SessionStatus, SettingsCategory,
+    StreamEvent, SubRepoSpec, TurnEvent, sort_members_for_display,
+};
+use crate::terminal::{TerminalLinkTarget, TerminalSession, TerminalView, TerminalViewEvent};
+use crate::text_input::{TextField, TextFieldEvent};
+use crate::theme::{DesktopPrefs, ThemeId, ThemePalette};
+use crate::webview_host::{
+    ChildWebViewHost, file_path_to_url, normalize_web_url, open_external_url,
+    restore_gpui_first_responder,
+};
+
+pub const TITLEBAR_HEIGHT: f32 = 36.0;
+#[allow(dead_code)]
+pub const TABBAR_HEIGHT: f32 = 32.0;
+pub const APP_RAIL_WIDTH: f32 = 38.0;
+pub const STATUSBAR_HEIGHT: f32 = 24.0;
+pub const HUMAN_TAKEOVER_REASON: &str = "human_takeover";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RightInspectorTab {
+    #[default]
+    Explorer,
+    SourceControl,
+    AgentHistory,
+    BoardPlan,
+    PortsLive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragSplitter {
+    Left,
+    Right,
+    CenterSplit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActivityCategory {
+    #[default]
+    All,
+    NeedsAttention,
+    SessionCompleted,
+    BoardDynamic,
+}
+
+impl ActivityCategory {
+    pub const ALL: &'static [ActivityCategory] = &[
+        Self::All,
+        Self::NeedsAttention,
+        Self::SessionCompleted,
+        Self::BoardDynamic,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::NeedsAttention => "待处理",
+            Self::SessionCompleted => "会话完成",
+            Self::BoardDynamic => "协作动态",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivityItem {
+    pub id: String,
+    pub category: ActivityCategory,
+    pub session_id: String,
+    pub session_name: String,
+    pub project_name: String,
+    pub member_name: String,
+    pub driver: String,
+    pub status_badge: String,
+    pub title: String,
+    pub summary: String,
+    pub timestamp: i64,
+    pub unread: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextMenuKind {
+    Member {
+        session_id: String,
+        member_name: String,
+    },
+    Session {
+        session_id: String,
+        session_name: String,
+    },
+    Project {
+        repo_root: String,
+    },
+    ProjectGroup {
+        group_id: String,
+    },
+    File {
+        root_dir: String,
+        rel_path: String,
+        is_dir: bool,
+    },
+    Tab {
+        tab_index: usize,
+        tab_id: u64,
+    },
+    MountedAgentTab {
+        session_id: String,
+        tab_id: Option<u64>,
+        saved_idx: usize,
+        title: String,
+        work_dir: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub kind: ContextMenuKind,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct TerminalLinkPopoverState {
+    pub source_term_tab_id: Option<u64>,
+    pub work_dir: String,
+    pub target: TerminalLinkTarget,
+    pub x: f32,
+    pub y: f32,
+}
+
+pub enum TabKind {
+    AgentCli {
+        member_name: String,
+        terminal: Option<Entity<TerminalView>>,
+        native_session_id: Option<String>,
+        started_at: i64,
+    },
+    Shell {
+        work_dir: String,
+        terminal: Entity<TerminalView>,
+        agent_driver: Option<String>,
+        native_session_id: Option<String>,
+        started_at: i64,
+    },
+    FilePreview {
+        root_dir: String,
+        rel_path: String,
+        ext: String,
+        content: FilePreviewContent,
+        editor: Option<Entity<CodeEditorView>>,
+        is_dirty: bool,
+        image_zoom: f32,
+        markdown_raw: bool,
+        markdown_mode: MarkdownViewMode,
+        markdown_toc_open: bool,
+    },
+    Diff {
+        work_dir: String,
+        rel_path: String,
+        raw_diff: String,
+        lines: Vec<DiffLine>,
+    },
+    Web {
+        url: String,
+        is_pdf: bool,
+        url_input: Entity<TextField>,
+    },
+}
+
+pub struct WorkspaceTab {
+    pub id: u64,
+    pub title: String,
+    pub kind: TabKind,
+}
+
+impl WorkspaceTab {
+    pub fn to_saved_descriptor(&self, pty_id: Option<String>) -> SavedTabDescriptor {
+        match &self.kind {
+            TabKind::AgentCli {
+                member_name,
+                terminal,
+                native_session_id,
+                ..
+            } => SavedTabDescriptor::Agent {
+                member_name: member_name.clone(),
+                was_live: terminal.is_some(),
+                native_session_id: native_session_id.clone(),
+                pty_id,
+            },
+            TabKind::Shell {
+                work_dir,
+                agent_driver,
+                native_session_id,
+                ..
+            } => SavedTabDescriptor::Shell {
+                title: self.title.clone(),
+                work_dir: work_dir.clone(),
+                agent_driver: agent_driver.clone(),
+                native_session_id: native_session_id.clone(),
+                pty_id,
+            },
+            TabKind::FilePreview {
+                root_dir, rel_path, ..
+            } => SavedTabDescriptor::File {
+                root_dir: root_dir.clone(),
+                rel_path: rel_path.clone(),
+            },
+            TabKind::Diff {
+                work_dir, rel_path, ..
+            } => SavedTabDescriptor::Diff {
+                work_dir: work_dir.clone(),
+                rel_path: rel_path.clone(),
+            },
+            TabKind::Web { url, is_pdf, .. } => SavedTabDescriptor::Web {
+                title: self.title.clone(),
+                url: url.clone(),
+                is_pdf: *is_pdf,
+            },
+        }
+    }
+}
+
+pub struct SessionTabSet {
+    pub tabs: Vec<WorkspaceTab>,
+    pub active_index: usize,
+    pub split_right_tab_id: Option<u64>,
+    pub secondary_tab_ids: HashSet<u64>,
+    pub primary_active_tab_id: Option<u64>,
+    pub focused_pane_is_secondary: bool,
+    pub split_ratio: f32,
+}
+
+impl Default for SessionTabSet {
+    fn default() -> Self {
+        Self {
+            tabs: Vec::new(),
+            active_index: 0,
+            split_right_tab_id: None,
+            secondary_tab_ids: HashSet::new(),
+            primary_active_tab_id: None,
+            focused_pane_is_secondary: false,
+            split_ratio: 0.5,
+        }
+    }
+}
+
+impl SessionTabSet {
+    pub fn active_tab(&self) -> Option<&WorkspaceTab> {
+        self.tabs.get(self.active_index)
+    }
+
+    #[allow(dead_code)]
+    pub fn active_tab_mut(&mut self) -> Option<&mut WorkspaceTab> {
+        self.tabs.get_mut(self.active_index)
+    }
+
+    pub fn clamp_active(&mut self) {
+        if self.tabs.is_empty() {
+            self.active_index = 0;
+        } else if self.active_index >= self.tabs.len() {
+            self.active_index = self.tabs.len() - 1;
+        }
+    }
+
+    /// Returns indices of tabs belonging to the LEFT primary pane group.
+    pub fn primary_tab_indices(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            if !self.secondary_tab_ids.contains(&t.id) {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// Returns indices of tabs belonging to the RIGHT secondary split pane group.
+    pub fn secondary_tab_indices(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            if self.secondary_tab_ids.contains(&t.id) {
+                out.push(i);
+            }
+        }
+        if out.is_empty() {
+            if let Some(tid) = self.split_right_tab_id {
+                if let Some(pos) = self.tabs.iter().position(|t| t.id == tid) {
+                    if self.tabs.len() >= 2 && pos != self.active_index {
+                        out.push(pos);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Rebalances primary / secondary pane membership after tab insertion, move, or close:
+    /// - Prunes stale IDs
+    /// - If primary becomes empty while secondary has tabs, promotes remaining tabs to primary
+    /// - If secondary becomes empty, auto-collapses the right split pane
+    /// - Keeps `primary_active_tab_id` and `split_right_tab_id` pointing to live tabs in their groups.
+    pub fn rebalance_pane_groups(&mut self) {
+        self.clamp_active();
+        let live_ids: HashSet<u64> = self.tabs.iter().map(|t| t.id).collect();
+        self.secondary_tab_ids.retain(|id| live_ids.contains(id));
+
+        if let Some(tid) = self.split_right_tab_id {
+            if !live_ids.contains(&tid) {
+                self.split_right_tab_id = None;
+            } else if !self.secondary_tab_ids.contains(&tid) && self.tabs.len() >= 2 {
+                self.secondary_tab_ids.insert(tid);
+            }
+        }
+
+        let has_primary = self
+            .tabs
+            .iter()
+            .any(|t| !self.secondary_tab_ids.contains(&t.id));
+        if !has_primary {
+            self.secondary_tab_ids.clear();
+            self.split_right_tab_id = None;
+            self.focused_pane_is_secondary = false;
+        }
+
+        if self.secondary_tab_ids.is_empty() {
+            self.split_right_tab_id = None;
+            self.focused_pane_is_secondary = false;
+        } else {
+            let valid_sec = self
+                .split_right_tab_id
+                .filter(|id| self.secondary_tab_ids.contains(id));
+            self.split_right_tab_id = valid_sec.or_else(|| {
+                self.tabs
+                    .iter()
+                    .rev()
+                    .find(|t| self.secondary_tab_ids.contains(&t.id))
+                    .map(|t| t.id)
+            });
+        }
+
+        let valid_prim = self
+            .primary_active_tab_id
+            .filter(|id| live_ids.contains(id) && !self.secondary_tab_ids.contains(id));
+        self.primary_active_tab_id = valid_prim.or_else(|| {
+            self.tabs
+                .get(self.active_index)
+                .filter(|t| !self.secondary_tab_ids.contains(&t.id))
+                .map(|t| t.id)
+                .or_else(|| {
+                    self.tabs
+                        .iter()
+                        .find(|t| !self.secondary_tab_ids.contains(&t.id))
+                        .map(|t| t.id)
+                })
+        });
+
+        // Synchronize `active_index` with whichever pane currently owns focus.
+        let focus_tid = if self.focused_pane_is_secondary {
+            self.split_right_tab_id.or(self.primary_active_tab_id)
+        } else {
+            self.primary_active_tab_id.or(self.split_right_tab_id)
+        };
+        if let Some(tid) = focus_tid {
+            if let Some(pos) = self.tabs.iter().position(|t| t.id == tid) {
+                self.active_index = pos;
+            }
+        }
+    }
+
+    pub fn resolved_primary_index(&self) -> Option<usize> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        if let Some(pid) = self.primary_active_tab_id {
+            if let Some(pos) = self
+                .tabs
+                .iter()
+                .position(|t| t.id == pid && !self.secondary_tab_ids.contains(&t.id))
+            {
+                return Some(pos);
+            }
+        }
+        if let Some(cur) = self.tabs.get(self.active_index) {
+            if !self.secondary_tab_ids.contains(&cur.id) {
+                return Some(self.active_index);
+            }
+        }
+        self.tabs
+            .iter()
+            .position(|t| !self.secondary_tab_ids.contains(&t.id))
+            .or(Some(self.active_index.min(self.tabs.len() - 1)))
+    }
+
+    /// Strictly resolves the session-local right split pane index WITHOUT any fallback:
+    /// returns `Some(pos)` only when `split_right_tab_id` exists in `self.tabs` and differs
+    /// from the primary active tab. Closing all right-split tabs immediately collapses the split.
+    pub fn resolved_split_right_index(&self) -> Option<usize> {
+        let tid = self.split_right_tab_id?;
+        let pos = self.tabs.iter().position(|t| t.id == tid)?;
+        let prim = self.resolved_primary_index();
+        (Some(pos) != prim).then_some(pos)
+    }
+
+    pub fn assign_tab_to_secondary(&mut self, tab_id: u64, focus_secondary: bool) {
+        if !self.tabs.iter().any(|t| t.id == tab_id) {
+            return;
+        }
+        // Only place in secondary when at least one other tab remains in primary.
+        let other_primary = self
+            .tabs
+            .iter()
+            .any(|t| t.id != tab_id && !self.secondary_tab_ids.contains(&t.id));
+        if !other_primary {
+            return;
+        }
+        self.secondary_tab_ids.insert(tab_id);
+        self.split_right_tab_id = Some(tab_id);
+        self.focused_pane_is_secondary = focus_secondary;
+        self.rebalance_pane_groups();
+    }
+
+    pub fn close_secondary_pane(&mut self) {
+        self.secondary_tab_ids.clear();
+        self.split_right_tab_id = None;
+        self.focused_pane_is_secondary = false;
+        self.rebalance_pane_groups();
+    }
+
+    /// Resolves which tab `⌘W` should close in the current session:
+    /// - Single-pane mode: closes `active_index`
+    /// - Dual-pane mode:
+    ///   1) If right pane is focused (or an inner right-pane widget owns keyboard focus), closes right tab;
+    ///   2) If right pane shows a preview (`FilePreview | Diff | Web`) while left pane hosts a live
+    ///      terminal (`AgentCli | Shell`), prefers closing the right preview tab so `⌘W` never kills
+    ///      an active terminal while a link preview is open beside it;
+    ///   3) Otherwise closes the left primary tab.
+    pub fn resolve_cmd_w_target_index(&self, right_widget_focused: bool) -> Option<usize> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        if let Some(sec_idx) = self.resolved_split_right_index() {
+            if self.focused_pane_is_secondary || right_widget_focused {
+                return Some(sec_idx);
+            }
+            let right_is_preview = self.tabs.get(sec_idx).is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    TabKind::FilePreview { .. } | TabKind::Diff { .. } | TabKind::Web { .. }
+                )
+            });
+            let left_is_terminal = self
+                .resolved_primary_index()
+                .and_then(|i| self.tabs.get(i))
+                .is_some_and(|t| matches!(t.kind, TabKind::AgentCli { .. } | TabKind::Shell { .. }));
+            if right_is_preview && left_is_terminal {
+                return Some(sec_idx);
+            }
+            return self
+                .resolved_primary_index()
+                .or_else(|| (self.active_index < self.tabs.len()).then_some(self.active_index));
+        }
+        (self.active_index < self.tabs.len()).then_some(self.active_index)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SubRepoSelection {
+    pub spec: SubRepoSpec,
+    pub selected: bool,
+    pub isolate_write: bool,
+}
+
+pub enum ModalState {
+    CommandPalette {
+        query: Entity<TextField>,
+        selected_idx: usize,
+        files_only: bool,
+    },
+    CreateProject {
+        import_dir: Option<String>,
+        name_input: Entity<TextField>,
+        parent_dir_input: Entity<TextField>,
+        init_git: bool,
+        scanned_dir: String,
+        sub_entries: Vec<SubRepoSelection>,
+        sub_filter_input: Entity<TextField>,
+    },
+    NewSession {
+        repo_root: String,
+        name_input: Entity<TextField>,
+        mode: String,
+        driver: String,
+        model_input: Entity<TextField>,
+        sub_repos: Vec<SubRepoSelection>,
+        enable_isolation: bool,
+        isolation_kind: String,
+        target_branch_input: Entity<TextField>,
+    },
+    RenameProject {
+        repo_root: String,
+        name_input: Entity<TextField>,
+    },
+    RenameProjectGroup {
+        group_id: String,
+        name_input: Entity<TextField>,
+    },
+    ConfirmDeleteProject {
+        repo_root: String,
+    },
+    ConfirmDeleteProjectGroup {
+        group_id: String,
+        group_name: String,
+    },
+    AddWorker {
+        name_input: Entity<TextField>,
+        role: String,
+        driver: String,
+        model_input: Entity<TextField>,
+        workspace_mode: String,
+        ext_path_input: Entity<TextField>,
+    },
+    RenameWorker {
+        old_name: String,
+        new_name_input: Entity<TextField>,
+    },
+    SwitchModel {
+        member_name: String,
+        model_input: Entity<TextField>,
+    },
+    #[allow(dead_code)]
+    ThemePicker,
+    OpenWebUrl {
+        url_input: Entity<TextField>,
+    },
+    ConfirmDeleteSession {
+        session_id: String,
+        session_name: String,
+    },
+    ConfirmQuitCompletely,
+    #[allow(dead_code)]
+    AddQuickCommand {
+        label_input: Entity<TextField>,
+        cmd_input: Entity<TextField>,
+    },
+    CreateFsEntry {
+        root_dir: String,
+        parent_rel: String,
+        is_dir: bool,
+        name_input: Entity<TextField>,
+    },
+    RenameFsEntry {
+        root_dir: String,
+        rel_path: String,
+        name_input: Entity<TextField>,
+    },
+}
+
+pub struct WorkspaceApp {
+    pub daemon: DaemonClient,
+    pub prefs: DesktopPrefs,
+    pub palette: ThemePalette,
+    pub focus_handle: FocusHandle,
+
+    // Layout & navigation rail state
+    pub left_width: f32,
+    pub right_width: f32,
+    pub left_collapsed: bool,
+    pub right_collapsed: bool,
+    pub dragging_splitter: Option<DragSplitter>,
+    pub quick_commands_open: bool,
+    pub nav_rail: NavRailMode,
+    pub settings_open: bool,
+    pub settings_category: SettingsCategory,
+    pub settings_search_input: Entity<TextField>,
+    pub sidebar_search_input: Entity<TextField>,
+    pub new_tab_search_input: Entity<TextField>,
+    pub new_tab_menu_open: bool,
+    pub new_tab_target_secondary: bool,
+    pub project_add_menu_open: bool,
+    pub show_hidden_projects: bool,
+    pub context_menu: Option<ContextMenuState>,
+    pub terminal_link_popover: Option<TerminalLinkPopoverState>,
+    pub pasted_terminal_images: HashMap<u64, Vec<String>>,
+    pub pasted_images_popover_tab: Option<u64>,
+
+    // Daemon & collaboration state
+    pub daemon_online: bool,
+    pub sessions: Vec<Session>,
+    pub collapsed_home_group: bool,
+    pub collapsed_projects: HashSet<String>,
+    pub collapsed_sessions: HashSet<String>,
+    pub collapsed_abnormal_groups: HashSet<String>,
+    pub expanded_retired_groups: HashSet<String>,
+    pub active_session_id: String,
+    pub active_member_name: String,
+    pub selected_project_root: String,
+    pub left_focus_is_project: bool,
+    pub active_sub_repo_dir: Option<String>,
+    pub plan_focused: bool,
+    pub session_status: Option<SessionStatus>,
+    pub cached_session_members: HashMap<String, Vec<Member>>,
+    pub session_resumed_native_ids: HashMap<String, HashSet<String>>,
+    pub board_posts: Vec<BoardPost>,
+    pub turn_events: Vec<TurnEvent>,
+    pub git_context: GitContext,
+    pub git_remote_busy: Option<String>,
+    pub commits_collapsed: bool,
+    pub fs_entries: Vec<FsTreeEntry>,
+    pub fs_search_entries: Vec<FsTreeEntry>,
+    pub fs_root_dir: String,
+    pub expanded_dirs: HashSet<String>,
+    pub explorer_search_open: bool,
+    pub plan_card_collapsed: bool,
+    pub show_hidden_files: bool,
+    pub file_filter_input: Entity<TextField>,
+    pub commit_msg_input: Entity<TextField>,
+    pub pending_discard_path: Option<String>,
+    pub listening_ports: Vec<ListeningPort>,
+
+    // Activity & Notifications inbox + state transition tracking
+    pub activity_filter: ActivityCategory,
+    pub activity_show_read: bool,
+    pub activity_search_input: Entity<TextField>,
+    pub activity_items: Vec<ActivityItem>,
+    pub read_activity_ids: HashSet<String>,
+    pub dismissed_activity_ids: HashSet<String>,
+    pub last_member_states: HashMap<(String, String), String>,
+    pub last_pty_alive: HashMap<(String, String), bool>,
+    pub last_notified_post_seq: HashMap<String, i32>,
+    pub member_states_seeded: bool,
+
+    // Right inspector: Agent History & LLM Quotas
+    pub agent_history: Vec<AgentHistoryEntry>,
+    pub agent_history_loading: bool,
+    pub history_scope: HistoryScope,
+    pub history_selected_drivers: BTreeSet<String>,
+    pub history_starred_only: bool,
+    pub history_hide_empty: bool,
+    pub history_filter_dropdown_open: bool,
+    pub expanded_history_key: Option<String>,
+    pub history_detail_cache: HashMap<String, SessionDetailPreview>,
+    pub history_group_by: HistoryGroupBy,
+    pub history_search_input: Entity<TextField>,
+    pub llm_quota: LlmQuotaSnapshot,
+    pub quota_popover_open: bool,
+
+    // Agent settings expansion state
+    pub expanded_agent_setting: Option<String>,
+    pub show_uninstalled_agents: bool,
+
+    // Right inspector & composer inputs
+    pub right_tab: RightInspectorTab,
+    pub post_type: String,
+    pub post_mentions_input: Entity<TextField>,
+    pub post_lock_input: Entity<TextField>,
+    pub post_title_input: Entity<TextField>,
+    pub post_body_input: Entity<TextField>,
+    pub plan_title_input: Entity<TextField>,
+    pub plan_line_input: Entity<TextField>,
+
+    // Center multi-tab workspace (remembered per session!)
+    pub session_tabs: HashMap<String, SessionTabSet>,
+    pub pinned_tab_ids: HashSet<u64>,
+    pub next_tab_id: u64,
+    pub pending_takeovers: HashSet<String>,
+    pub find_bar_open: bool,
+    pub find_query_input: Entity<TextField>,
+    pub find_match_index: usize,
+    pub diff_view_mode: DiffViewMode,
+    pub last_tab_activity: HashMap<u64, Instant>,
+    pub hibernated_tabs: HashSet<u64>,
+    pub hibernated_snapshots: HashMap<u64, String>,
+    pub highlighted_file_line: Option<(String, usize)>,
+    pub pending_focus_active_pane: bool,
+    code_scroll_handle: ScrollHandle,
+    diff_scroll_handle: ScrollHandle,
+    pub md_scroll_handle: ScrollHandle,
+
+    // On-demand local wry Child WebView host (0 instances when no web/PDF tab open!)
+    pub webview_host: Rc<RefCell<ChildWebViewHost>>,
+    pub last_web_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+
+    // Active top-level modal (automatically hides wry Child WebView when Some!)
+    pub modal: Option<ModalState>,
+    pub toast: Option<(String, bool)>,
+    pub pending_auto_launch: Option<(String, String)>,
+    pub pending_project_target_group_id: Option<String>,
+    pub tab_pty_ids: HashMap<u64, String>,
+
+    // Lossless in-app updater (backed by hive-pty-host + stable code signing identity)
+    pub available_update: Option<crate::updater::AvailableUpdate>,
+    pub update_busy: bool,
+    pub update_dismissed_tag: Option<String>,
+
+    // Background subscribe & periodic sync handles
+    pub sub_stop: Option<Arc<AtomicBool>>,
+    pub pending_stream_events: Arc<parking_lot::Mutex<Vec<StreamEvent>>>,
+    _sync_task: gpui::Task<()>,
+    _appearance_sub: gpui::Subscription,
+}
+
+impl WorkspaceApp {
+    pub fn new(
+        daemon: DaemonClient,
+        initial_session: Option<String>,
+        initial_member: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let prefs = DesktopPrefs::load(daemon.hive_home());
+        let palette = prefs.theme.resolve(window.appearance());
+        let focus_handle = cx.focus_handle();
+
+        let file_filter_input =
+            cx.new(|cx| TextField::new("过滤文件名...", palette, cx).with_borderless());
+        let history_search_input = cx.new(|cx| {
+            TextField::new("搜索会话标题 / 项目 / ID...", palette, cx).with_borderless()
+        });
+        let sidebar_search_input =
+            cx.new(|cx| TextField::new("搜索", palette, cx).with_borderless());
+        let activity_search_input =
+            cx.new(|cx| TextField::new("搜索通知 / 角色 / 项目...", palette, cx).with_borderless());
+        let settings_search_input =
+            cx.new(|cx| TextField::new("搜索设置项...", palette, cx).with_borderless());
+        let new_tab_search_input = cx.new(|cx| {
+            TextField::new("搜索打开的标签页、历史记录、文件、URL 和智能体...", palette, cx)
+                .with_borderless()
+        });
+        let commit_msg_input = cx.new(|cx| TextField::new("输入提交说明 (Commit)...", palette, cx));
+        let find_query_input =
+            cx.new(|cx| TextField::new("页内查找...", palette, cx).with_borderless());
+        let post_mentions_input =
+            cx.new(|cx| TextField::new("@对象 (如 coord,agy)", palette, cx));
+        let post_lock_input = cx.new(|cx| TextField::new("可选交锁 (如 agy)", palette, cx));
+        let post_title_input = cx.new(|cx| TextField::new("帖子标题 (可选)", palette, cx));
+        let post_body_input =
+            cx.new(|cx| TextField::new("以 @human 插话发言，Enter 直接发送...", palette, cx));
+        let plan_title_input = cx.new(|cx| TextField::new("输入全局主目标标题", palette, cx));
+        let plan_line_input = cx.new(|cx| TextField::new("输入阶段目标与当前策略说明", palette, cx));
+
+        // Pressing Enter in post_body_input immediately sends @human board message!
+        cx.subscribe(&post_body_input, |this, _, ev: &TextFieldEvent, cx| {
+            if matches!(ev, TextFieldEvent::Submit(_)) {
+                this.submit_board_post(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&file_filter_input, |this, _, ev: &TextFieldEvent, cx| {
+            if matches!(ev, TextFieldEvent::Changed(_)) {
+                this.rescan_explorer_entries(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&history_search_input, |_, _, ev: &TextFieldEvent, cx| {
+            if matches!(ev, TextFieldEvent::Changed(_)) {
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe(&sidebar_search_input, |_, _, ev: &TextFieldEvent, cx| {
+            if matches!(ev, TextFieldEvent::Changed(_)) {
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe(&activity_search_input, |_, _, ev: &TextFieldEvent, cx| {
+            if matches!(ev, TextFieldEvent::Changed(_)) {
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe(&settings_search_input, |_, _, ev: &TextFieldEvent, cx| {
+            if matches!(ev, TextFieldEvent::Changed(_)) {
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe_in(
+            &new_tab_search_input,
+            window,
+            |this, _, ev: &TextFieldEvent, window, cx| match ev {
+                TextFieldEvent::Changed(_) => {
+                    cx.notify();
+                }
+                TextFieldEvent::Submit(_) => {
+                    this.execute_new_tab_search_first_match(window, cx);
+                }
+                TextFieldEvent::Escape => {
+                    this.new_tab_menu_open = false;
+                    this.focus_active_center_pane(window, cx);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe(&find_query_input, |this, _, ev: &TextFieldEvent, cx| match ev {
+            TextFieldEvent::Changed(_) => {
+                this.find_match_index = 0;
+                this.sync_active_find_view(cx);
+                cx.notify();
+            }
+            TextFieldEvent::Submit(_) => {
+                this.step_find_match(1, cx);
+            }
+            TextFieldEvent::Escape => {
+                this.close_find_bar(cx);
+            }
+        })
+        .detach();
+
+        // Automatically follow macOS Dark/Light appearance changes when ThemeId::System is active.
+        let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.prefs.theme == ThemeId::System {
+                let next = this.prefs.theme.resolve(window.appearance());
+                this.apply_palette_everywhere(next, cx);
+            }
+        });
+
+        let pending_events: Arc<parking_lot::Mutex<Vec<StreamEvent>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+        let pending_for_loop = pending_events.clone();
+        let sync_task = cx.spawn(async move |this, cx| {
+            let mut ticks: u64 = 0;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                ticks = ticks.wrapping_add(1);
+
+                let drained: Vec<StreamEvent> = {
+                    let mut q = pending_for_loop.lock();
+                    if q.is_empty() {
+                        Vec::new()
+                    } else {
+                        std::mem::take(&mut *q)
+                    }
+                };
+
+                let has_events = !drained.is_empty();
+                let is_periodic = ticks % 12 == 0; // Every 3s guaranteed reconciliation sync
+                let is_daemon_heal_tick = ticks % 36 == 0; // Every 9s auto-heal offline hived
+                let is_identity_tick = ticks % 60 == 0; // Every 15s bind newly created native session IDs & persist snapshots
+                let is_quota_tick = ticks % 720 == 0; // Every 180s background LLM quota refresh
+
+                if has_events || is_periodic || is_identity_tick || is_quota_tick {
+                    let keep_going = this.update(cx, |app, cx| {
+                        if has_events {
+                            app.handle_stream_events(drained, cx);
+                        }
+                        if is_periodic {
+                            if !app.daemon_online && is_daemon_heal_tick {
+                                app.refresh_all(cx);
+                            } else {
+                                app.refresh_active_data(false, cx);
+                            }
+                            app.sweep_idle_terminals(cx);
+                        }
+                        if is_identity_tick {
+                            app.persist_live_tab_snapshots(cx);
+                            if app.has_unbound_live_agent_tabs(cx) {
+                                app.refresh_agent_history_async(cx);
+                            }
+                        }
+                        if is_quota_tick {
+                            app.refresh_llm_quotas_async(cx);
+                        }
+                    });
+                    if keep_going.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let left_width = prefs.left_width;
+        let right_width = prefs.right_width;
+        let right_collapsed = prefs.right_collapsed;
+
+        let initial_collapsed_projects: HashSet<String> =
+            prefs.collapsed_projects.iter().cloned().collect();
+        let mut app = Self {
+            daemon,
+            prefs,
+            palette,
+            focus_handle,
+            left_width,
+            right_width,
+            left_collapsed: false,
+            right_collapsed,
+            dragging_splitter: None,
+            quick_commands_open: false,
+            nav_rail: NavRailMode::Workspace,
+            settings_open: false,
+            settings_category: SettingsCategory::Appearance,
+            settings_search_input,
+            sidebar_search_input,
+            new_tab_search_input,
+            new_tab_menu_open: false,
+            new_tab_target_secondary: false,
+            project_add_menu_open: false,
+            show_hidden_projects: false,
+            context_menu: None,
+            terminal_link_popover: None,
+            pasted_terminal_images: HashMap::new(),
+            pasted_images_popover_tab: None,
+            daemon_online: false,
+            sessions: Vec::new(),
+            collapsed_home_group: false,
+            collapsed_projects: initial_collapsed_projects,
+            collapsed_sessions: HashSet::new(),
+            collapsed_abnormal_groups: HashSet::new(),
+            expanded_retired_groups: HashSet::new(),
+            active_session_id: initial_session.unwrap_or_default(),
+            active_member_name: initial_member.unwrap_or_default(),
+            selected_project_root: String::new(),
+            left_focus_is_project: false,
+            active_sub_repo_dir: None,
+            plan_focused: false,
+            session_status: None,
+            cached_session_members: HashMap::new(),
+            session_resumed_native_ids: HashMap::new(),
+            board_posts: Vec::new(),
+            turn_events: Vec::new(),
+            git_context: GitContext::default(),
+            git_remote_busy: None,
+            commits_collapsed: false,
+            fs_entries: Vec::new(),
+            fs_search_entries: Vec::new(),
+            fs_root_dir: String::new(),
+            expanded_dirs: HashSet::new(),
+            explorer_search_open: false,
+            plan_card_collapsed: false,
+            show_hidden_files: false,
+            file_filter_input,
+            commit_msg_input,
+            pending_discard_path: None,
+            listening_ports: Vec::new(),
+            activity_filter: ActivityCategory::All,
+            activity_show_read: true,
+            activity_search_input,
+            activity_items: Vec::new(),
+            read_activity_ids: HashSet::new(),
+            dismissed_activity_ids: HashSet::new(),
+            last_member_states: HashMap::new(),
+            last_pty_alive: HashMap::new(),
+            last_notified_post_seq: HashMap::new(),
+            member_states_seeded: false,
+            agent_history: Vec::new(),
+            agent_history_loading: false,
+            history_scope: HistoryScope::Session,
+            history_selected_drivers: BTreeSet::new(),
+            history_starred_only: false,
+            history_hide_empty: false,
+            history_filter_dropdown_open: false,
+            expanded_history_key: None,
+            history_detail_cache: HashMap::new(),
+            history_group_by: HistoryGroupBy::Time,
+            history_search_input,
+            llm_quota: LlmQuotaSnapshot::default(),
+            quota_popover_open: false,
+            expanded_agent_setting: None,
+            show_uninstalled_agents: false,
+            right_tab: RightInspectorTab::Explorer,
+            post_type: "HUMAN_STEER".to_string(),
+            post_mentions_input,
+            post_lock_input,
+            post_title_input,
+            post_body_input,
+            plan_title_input,
+            plan_line_input,
+            session_tabs: HashMap::new(),
+            pinned_tab_ids: HashSet::new(),
+            next_tab_id: 1,
+            pending_takeovers: HashSet::new(),
+            find_bar_open: false,
+            find_query_input,
+            find_match_index: 0,
+            diff_view_mode: DiffViewMode::Unified,
+            last_tab_activity: HashMap::new(),
+            hibernated_tabs: HashSet::new(),
+            hibernated_snapshots: HashMap::new(),
+            highlighted_file_line: None,
+            pending_focus_active_pane: false,
+            code_scroll_handle: ScrollHandle::new(),
+            diff_scroll_handle: ScrollHandle::new(),
+            md_scroll_handle: ScrollHandle::new(),
+            webview_host: Rc::new(RefCell::new(ChildWebViewHost::default())),
+            last_web_bounds: Rc::new(RefCell::new(None)),
+            modal: None,
+            toast: None,
+            pending_auto_launch: None,
+            pending_project_target_group_id: None,
+            tab_pty_ids: HashMap::new(),
+            available_update: None,
+            update_busy: false,
+            update_dismissed_tag: None,
+            sub_stop: None,
+            pending_stream_events: pending_events,
+            _sync_task: sync_task,
+            _appearance_sub: appearance_sub,
+        };
+
+        app.refresh_all(cx);
+        app.refresh_llm_quotas_async(cx);
+        app.refresh_agent_history_async(cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.trigger_check_for_updates(false, cx);
+            });
+        })
+        .detach();
+        if app.prefs.enable_os_notifications {
+            ensure_macos_notification_delegate();
+        }
+        window.focus(&app.focus_handle, cx);
+        app
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        self.toast = Some((msg.into(), is_error));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.toast = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn save_prefs(&mut self) {
+        self.prefs.left_width = self.left_width;
+        self.prefs.right_width = self.right_width;
+        self.prefs.right_collapsed = self.right_collapsed;
+        self.prefs.last_session_id = self.active_session_id.clone();
+        let mut collapsed_sorted: Vec<String> = self.collapsed_projects.iter().cloned().collect();
+        collapsed_sorted.sort();
+        self.prefs.collapsed_projects = collapsed_sorted;
+
+        // Persist open tab descriptors per session!
+        for (sid, tab_set) in &self.session_tabs {
+            let saved = SavedSessionTabs {
+                tabs: tab_set
+                    .tabs
+                    .iter()
+                    .map(|t| t.to_saved_descriptor(self.tab_pty_ids.get(&t.id).cloned()))
+                    .collect(),
+                active_index: tab_set.active_index,
+            };
+            self.prefs.session_tabs.insert(sid.clone(), saved);
+        }
+        self.prefs.save(self.daemon.hive_home());
+    }
+
+    pub fn set_theme(&mut self, theme_id: ThemeId, window: &Window, cx: &mut Context<Self>) {
+        self.prefs.theme = theme_id;
+        let palette = theme_id.resolve(window.appearance());
+        self.apply_palette_everywhere(palette, cx);
+        self.save_prefs();
+        self.set_toast(format!("已切换主题: {}", theme_id.display_name()), false, cx);
+    }
+
+    pub fn apply_palette_everywhere(&mut self, palette: ThemePalette, cx: &mut Context<Self>) {
+        self.palette = palette;
+        // Propagate theme to all reusable TextFields
+        for field in [
+            &self.file_filter_input,
+            &self.history_search_input,
+            &self.sidebar_search_input,
+            &self.activity_search_input,
+            &self.settings_search_input,
+            &self.new_tab_search_input,
+            &self.commit_msg_input,
+            &self.find_query_input,
+            &self.post_mentions_input,
+            &self.post_lock_input,
+            &self.post_title_input,
+            &self.post_body_input,
+            &self.plan_title_input,
+            &self.plan_line_input,
+        ] {
+            field.update(cx, |f, cx| {
+                f.set_palette(palette);
+                cx.notify();
+            });
+        }
+        // Hot-sync ALL open terminals (16-color ANSI palette + bg/fg/cursor) AND syntect code/Markdown tabs!
+        for tab_set in self.session_tabs.values_mut() {
+            for tab in &mut tab_set.tabs {
+                match &mut tab.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    }
+                    | TabKind::Shell { terminal: tv, .. } => {
+                        tv.update(cx, |t, cx| t.set_palette(palette, cx));
+                    }
+                    TabKind::FilePreview {
+                        ext,
+                        content,
+                        editor,
+                        ..
+                    } => {
+                        rehighlight_preview(content, ext, &palette);
+                        if let Some(ed) = editor {
+                            ed.update(cx, |e, cx| e.set_palette(palette, cx));
+                        }
+                    }
+                    TabKind::Web { url_input, .. } => {
+                        url_input.update(cx, |f, cx| {
+                            f.set_palette(palette);
+                            cx.notify();
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Computes deduplicated L1 project directories (merging pinned projects + all sessions' repo_roots,
+    /// canonicalizing macOS `/tmp` -> `/private/tmp` symlinks so identical directories never appear twice).
+    pub fn project_groups(&self) -> Vec<(String, Vec<Session>)> {
+        let canonical_key = |raw: &str| -> String {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return "(未指定目录)".to_string();
+            }
+            std::fs::canonicalize(trimmed)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| trimmed.to_string())
+        };
+        let mut by_root: BTreeMap<String, Vec<Session>> = BTreeMap::new();
+        for p in &self.prefs.pinned_projects {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                by_root.entry(canonical_key(trimmed)).or_default();
+            }
+        }
+        for s in &self.sessions {
+            by_root
+                .entry(canonical_key(&s.repo_root))
+                .or_default()
+                .push(s.clone());
+        }
+        for list in by_root.values_mut() {
+            list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+        }
+        by_root.into_iter().collect()
+    }
+
+    pub fn active_session(&self) -> Option<&Session> {
+        self.session_status
+            .as_ref()
+            .map(|s| &s.session)
+            .or_else(|| self.sessions.iter().find(|s| s.id == self.active_session_id))
+    }
+
+    pub fn active_member(&self) -> Option<&Member> {
+        let st = self.session_status.as_ref()?;
+        st.members
+            .iter()
+            .find(|m| m.name == self.active_member_name)
+            .or_else(|| st.members.first())
+    }
+
+    pub fn project_display_name(&self, repo_root: &str) -> String {
+        if let Some(alias) = self.prefs.project_aliases.get(repo_root) {
+            let trimmed = alias.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        Path::new(repo_root)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| repo_root.to_string())
+    }
+
+    pub fn current_work_dir(&self) -> String {
+        if let Some(sub) = &self.active_sub_repo_dir {
+            if !sub.trim().is_empty() && Path::new(sub).is_dir() {
+                return sub.clone();
+            }
+        }
+        if let Some(st) = &self.session_status {
+            if let Some(m) = st.members.iter().find(|m| m.name == self.active_member_name) {
+                return m.effective_work_dir(&st.session.repo_root);
+            }
+            if !st.session.repo_root.is_empty() {
+                return st.session.repo_root.clone();
+            }
+        }
+        if !self.selected_project_root.trim().is_empty() {
+            return self.selected_project_root.clone();
+        }
+        if let Some(first_proj) = self.prefs.pinned_projects.first() {
+            return first_proj.clone();
+        }
+        std::env::current_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "/tmp".to_string())
+    }
+
+    #[allow(dead_code)]
+    pub fn select_active_sub_repo(&mut self, dir: Option<String>, cx: &mut Context<Self>) {
+        self.active_sub_repo_dir = dir;
+        let work_dir = self.current_work_dir();
+        self.git_context = self.daemon.git_context("", "", &work_dir, true);
+        self.rescan_explorer_entries(cx);
+        cx.notify();
+    }
+
+    pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        self.daemon_online = self.daemon.ensure_running();
+        if let Ok(list) = self.daemon.list_sessions() {
+            self.sessions = list;
+        }
+        // Pick active session if empty or deleted.
+        let active_exists = self
+            .sessions
+            .iter()
+            .any(|s| s.id == self.active_session_id);
+        if !active_exists {
+            if !self.prefs.last_session_id.is_empty()
+                && self
+                    .sessions
+                    .iter()
+                    .any(|s| s.id == self.prefs.last_session_id)
+            {
+                self.active_session_id = self.prefs.last_session_id.clone();
+            } else if let Some(first) = self.sessions.first() {
+                self.active_session_id = first.id.clone();
+            } else {
+                self.active_session_id.clear();
+            }
+        }
+        self.restart_subscription();
+        self.refresh_active_data(true, cx);
+        if self.selected_project_root.is_empty() {
+            if let Some(s) = self.active_session() {
+                self.selected_project_root = s.repo_root.clone();
+            } else if let Some(first_p) = self.prefs.pinned_projects.first() {
+                self.selected_project_root = first_p.clone();
+            }
+        }
+    }
+
+    pub fn restart_subscription(&mut self) {
+        if let Some(prev) = self.sub_stop.take() {
+            prev.store(true, Ordering::Release);
+        }
+        if self.active_session_id.is_empty() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let queue = self.pending_stream_events.clone();
+        self.daemon
+            .spawn_subscribe_loop(self.active_session_id.clone(), stop.clone(), move |ev| {
+                queue.lock().push(ev);
+            });
+        self.sub_stop = Some(stop);
+    }
+
+    pub fn handle_stream_events(&mut self, events: Vec<StreamEvent>, cx: &mut Context<Self>) {
+        let mut need_status = false;
+        let mut need_board = false;
+        let mut need_turns = false;
+
+        for ev in events {
+            match ev.kind.as_str() {
+                "resync" | "session" | "lock" | "member" | "plan" => {
+                    need_status = true;
+                }
+                "post" => {
+                    need_status = true;
+                    need_board = true;
+                }
+                "turn_event" => {
+                    need_turns = true;
+                }
+                _ => {
+                    need_status = true;
+                }
+            }
+        }
+
+        if need_status {
+            self.refresh_active_data(false, cx);
+        } else {
+            if need_board && !self.active_session_id.is_empty() {
+                if let Ok(posts) = self.daemon.read_board(&self.active_session_id, 200) {
+                    self.board_posts = posts;
+                }
+            }
+            if need_turns && !self.active_session_id.is_empty() {
+                if let Ok(evs) =
+                    self.daemon
+                        .turn_events(&self.active_session_id, &self.active_member_name, 120)
+                {
+                    self.turn_events = evs;
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn refresh_active_data(&mut self, sync_plan_inputs: bool, cx: &mut Context<Self>) {
+        self.daemon_online = self.daemon.ping();
+        if let Ok(list) = self.daemon.list_sessions() {
+            self.sessions = list;
+        }
+        if self.active_session_id.is_empty() {
+            self.session_status = None;
+            self.board_posts.clear();
+            self.turn_events.clear();
+            let dir = self.current_work_dir();
+            self.git_context = inspect_git_context_local(&dir, true);
+            self.rescan_explorer_entries(cx);
+            return;
+        }
+
+        if let Ok(mut st) = self.daemon.session_status(&self.active_session_id) {
+            sort_members_for_display(&mut st.members);
+            let member_exists = st
+                .members
+                .iter()
+                .any(|m| m.name == self.active_member_name);
+            if !member_exists {
+                self.active_member_name = st
+                    .members
+                    .first()
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default();
+            }
+            if sync_plan_inputs {
+                let plan = st.session.parsed_plan();
+                self.plan_title_input
+                    .update(cx, |f, cx| f.set_text(plan.goal_title, cx));
+                self.plan_line_input
+                    .update(cx, |f, cx| f.set_text(plan.goal_line, cx));
+            }
+            self.cached_session_members
+                .insert(st.session.id.clone(), st.members.clone());
+            self.session_status = Some(st);
+            self.ensure_session_tabs_restored(cx);
+        }
+
+        if let Ok(posts) = self.daemon.read_board(&self.active_session_id, 200) {
+            self.board_posts = posts;
+        }
+        if let Ok(evs) = self
+            .daemon
+            .turn_events(&self.active_session_id, &self.active_member_name, 120)
+        {
+            self.turn_events = evs;
+        }
+
+        let work_dir = self.current_work_dir();
+        self.git_context = self.daemon.git_context(
+            &self.active_session_id,
+            &self.active_member_name,
+            &work_dir,
+            true,
+        );
+        self.reconcile_activity_and_notifications(cx);
+        self.rescan_explorer_entries(cx);
+    }
+
+    /// Reconciles member state transitions, local interactive PTY completions, and new board posts
+    /// into structured categorized Activity & Notification items, firing macOS native notifications
+    /// when an agent finishes a turn or requires human attention.
+    pub fn reconcile_activity_and_notifications(&mut self, cx: &mut Context<Self>) {
+        let now_ts = chrono::Utc::now().timestamp();
+        let Some(st) = self.session_status.clone() else {
+            return;
+        };
+        let sid = st.session.id.clone();
+        let sname = if st.session.name.trim().is_empty() {
+            sid.clone()
+        } else {
+            st.session.name.clone()
+        };
+        let project_name = Path::new(&st.session.repo_root)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| st.session.repo_root.clone());
+
+        let member_driver = |name: &str| -> String {
+            st.members
+                .iter()
+                .find(|m| m.name == name)
+                .map(|m| m.driver.clone())
+                .unwrap_or_default()
+        };
+
+        let push_unique = |items: &mut Vec<ActivityItem>, dismissed: &HashSet<String>, read_ids: &HashSet<String>, mut item: ActivityItem| {
+            if dismissed.contains(&item.id) {
+                return;
+            }
+            if read_ids.contains(&item.id) {
+                item.unread = false;
+            }
+            if let Some(existing) = items.iter_mut().find(|x| x.id == item.id) {
+                existing.summary = item.summary;
+                existing.status_badge = item.status_badge;
+                existing.timestamp = item.timestamp.max(existing.timestamp);
+                return;
+            }
+            items.insert(0, item);
+            if items.len() > 120 {
+                items.truncate(120);
+            }
+        };
+
+        if !self.member_states_seeded {
+            for m in &st.members {
+                let norm = m.state.trim().to_ascii_lowercase();
+                self.last_member_states
+                    .insert((sid.clone(), m.name.clone()), norm);
+                if m.is_abnormal() {
+                    let reason = if m.state_reason.trim().is_empty() {
+                        m.state.clone()
+                    } else {
+                        m.state_reason.clone()
+                    };
+                    let item = ActivityItem {
+                        id: format!("abn:{sid}:{}:{}", m.name, m.state),
+                        category: ActivityCategory::NeedsAttention,
+                        session_id: sid.clone(),
+                        session_name: sname.clone(),
+                        project_name: project_name.clone(),
+                        member_name: m.name.clone(),
+                        driver: m.driver.clone(),
+                        status_badge: "待处理".to_string(),
+                        title: format!("@{} 需要人工关注 ({})", m.name, m.state),
+                        summary: reason,
+                        timestamp: m.last_heartbeat_at.max(m.created_at).max(now_ts),
+                        unread: true,
+                    };
+                    push_unique(
+                        &mut self.activity_items,
+                        &self.dismissed_activity_ids,
+                        &self.read_activity_ids,
+                        item,
+                    );
+                }
+            }
+            for post in self.board_posts.iter().rev().take(24) {
+                if post.author.eq_ignore_ascii_case("human") {
+                    continue;
+                }
+                let cat = classify_board_post_category(&post.post_type);
+                let title = if !post.title.trim().is_empty() {
+                    post.title.trim().to_string()
+                } else {
+                    post.body.lines().next().unwrap_or("").trim().to_string()
+                };
+                let summary = post
+                    .body
+                    .lines()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .trim()
+                    .to_string();
+                let item = ActivityItem {
+                    id: format!("post:{sid}:{}", post.seq),
+                    category: cat,
+                    session_id: sid.clone(),
+                    session_name: sname.clone(),
+                    project_name: project_name.clone(),
+                    member_name: post.author.clone(),
+                    driver: member_driver(&post.author),
+                    status_badge: match cat {
+                        ActivityCategory::NeedsAttention => "待处理",
+                        ActivityCategory::SessionCompleted => "会话完成",
+                        _ => "协作动态",
+                    }
+                    .to_string(),
+                    title: if title.is_empty() {
+                        format!("#{} @{} 更新了动态", post.seq, post.author)
+                    } else {
+                        title
+                    },
+                    summary,
+                    timestamp: post.created_at,
+                    unread: false,
+                };
+                push_unique(
+                    &mut self.activity_items,
+                    &self.dismissed_activity_ids,
+                    &self.read_activity_ids,
+                    item,
+                );
+            }
+            let max_seq = self
+                .board_posts
+                .iter()
+                .map(|p| p.seq)
+                .max()
+                .unwrap_or(st.session.latest_seq);
+            self.last_notified_post_seq.insert(sid.clone(), max_seq);
+
+            // Seed current PTY alive states
+            for (tab_sid, set) in &self.session_tabs {
+                for tab in &set.tabs {
+                    if let TabKind::AgentCli {
+                        member_name,
+                        terminal: Some(tv),
+                        ..
+                    } = &tab.kind
+                    {
+                        self.last_pty_alive.insert(
+                            (tab_sid.clone(), member_name.clone()),
+                            tv.read(cx).session().is_alive(),
+                        );
+                    }
+                }
+            }
+            self.activity_items
+                .sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+            self.member_states_seeded = true;
+            return;
+        }
+
+        let mut notified_members_this_tick: HashSet<String> = HashSet::new();
+
+        // 1. Detect daemon member state transitions (working -> waiting/idle/done OR -> abnormal)
+        for m in &st.members {
+            let key = (sid.clone(), m.name.clone());
+            let new_state = m.state.trim().to_ascii_lowercase();
+            let prev_state = self
+                .last_member_states
+                .insert(key, new_state.clone())
+                .unwrap_or_default();
+
+            let was_working = matches!(prev_state.as_str(), "working" | "running");
+            let is_completed = matches!(new_state.as_str(), "waiting" | "idle" | "done");
+            if was_working && is_completed {
+                let latest_post_summary = self
+                    .board_posts
+                    .iter()
+                    .rev()
+                    .find(|p| p.author == m.name)
+                    .map(|p| {
+                        if !p.title.trim().is_empty() {
+                            p.title.trim().to_string()
+                        } else {
+                            p.body.lines().next().unwrap_or("").trim().to_string()
+                        }
+                    })
+                    .filter(|s| !s.is_empty());
+                let latest_turn_summary = self
+                    .turn_events
+                    .iter()
+                    .rev()
+                    .find(|e| e.member_name == m.name && !e.summary.trim().is_empty())
+                    .map(|e| e.summary.trim().to_string());
+                let summary = latest_post_summary
+                    .or(latest_turn_summary)
+                    .unwrap_or_else(|| "已完成当前会话轮次，点击打开原生会话查看结果".to_string());
+                let item = ActivityItem {
+                    id: format!("done:{sid}:{}:{now_ts}", m.name),
+                    category: ActivityCategory::SessionCompleted,
+                    session_id: sid.clone(),
+                    session_name: sname.clone(),
+                    project_name: project_name.clone(),
+                    member_name: m.name.clone(),
+                    driver: m.driver.clone(),
+                    status_badge: "会话完成".to_string(),
+                    title: format!("@{} 完成了一轮会话", m.name),
+                    summary: summary.clone(),
+                    timestamp: now_ts,
+                    unread: true,
+                };
+                push_unique(
+                    &mut self.activity_items,
+                    &self.dismissed_activity_ids,
+                    &self.read_activity_ids,
+                    item,
+                );
+                notified_members_this_tick.insert(m.name.clone());
+                if self.prefs.enable_os_notifications {
+                    send_macos_notification(
+                        "Hive · 智能体会话完成",
+                        &format!("@{} · {}", m.name, project_name),
+                        &summary,
+                        self.prefs.enable_notification_sound,
+                    );
+                }
+            } else if m.is_abnormal()
+                && !matches!(
+                    prev_state.as_str(),
+                    "failed" | "error" | "blocked" | "needs_human"
+                )
+            {
+                let reason = if m.state_reason.trim().is_empty() {
+                    m.state.clone()
+                } else {
+                    m.state_reason.clone()
+                };
+                let item = ActivityItem {
+                    id: format!("abn:{sid}:{}:{}:{now_ts}", m.name, m.state),
+                    category: ActivityCategory::NeedsAttention,
+                    session_id: sid.clone(),
+                    session_name: sname.clone(),
+                    project_name: project_name.clone(),
+                    member_name: m.name.clone(),
+                    driver: m.driver.clone(),
+                    status_badge: "待处理".to_string(),
+                    title: format!("@{} 进入异常态 ({})", m.name, m.state),
+                    summary: reason.clone(),
+                    timestamp: now_ts,
+                    unread: true,
+                };
+                push_unique(
+                    &mut self.activity_items,
+                    &self.dismissed_activity_ids,
+                    &self.read_activity_ids,
+                    item,
+                );
+                notified_members_this_tick.insert(m.name.clone());
+                if self.prefs.enable_os_notifications {
+                    send_macos_notification(
+                        "Hive · 待处理提醒",
+                        &format!("@{} · {}", m.name, project_name),
+                        &reason,
+                        self.prefs.enable_notification_sound,
+                    );
+                }
+            }
+        }
+
+        // 2. Detect natural completion of local interactive AgentCli PTY tabs
+        for (tab_sid, set) in &self.session_tabs {
+            for tab in &set.tabs {
+                if let TabKind::AgentCli {
+                    member_name,
+                    terminal: Some(tv),
+                    ..
+                } = &tab.kind
+                {
+                    if self.hibernated_tabs.contains(&tab.id) {
+                        continue;
+                    }
+                    let alive = tv.read(cx).session().is_alive();
+                    let pkey = (tab_sid.clone(), member_name.clone());
+                    let was_alive = self.last_pty_alive.insert(pkey, alive).unwrap_or(alive);
+                    if was_alive && !alive && !notified_members_this_tick.contains(member_name) {
+                        let summary = "交互式原生 CLI 进程已结束，点击可重新唤醒会话".to_string();
+                        let item = ActivityItem {
+                            id: format!("pty:{tab_sid}:{member_name}:{now_ts}"),
+                            category: ActivityCategory::SessionCompleted,
+                            session_id: tab_sid.clone(),
+                            session_name: sname.clone(),
+                            project_name: project_name.clone(),
+                            member_name: member_name.clone(),
+                            driver: member_driver(member_name),
+                            status_badge: "会话完成".to_string(),
+                            title: format!("@{} 原生终端会话已结束", member_name),
+                            summary: summary.clone(),
+                            timestamp: now_ts,
+                            unread: true,
+                        };
+                        push_unique(
+                            &mut self.activity_items,
+                            &self.dismissed_activity_ids,
+                            &self.read_activity_ids,
+                            item,
+                        );
+                        if self.prefs.enable_os_notifications {
+                            send_macos_notification(
+                                "Hive · 智能体会话完成",
+                                &format!("@{} · {}", member_name, project_name),
+                                &summary,
+                                self.prefs.enable_notification_sound,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Detect newly arrived board posts for this session
+        let prev_seq = self.last_notified_post_seq.get(&sid).copied().unwrap_or(0);
+        let mut max_seen = prev_seq;
+        for post in &self.board_posts {
+            if post.seq <= prev_seq {
+                continue;
+            }
+            max_seen = max_seen.max(post.seq);
+            if post.author.eq_ignore_ascii_case("human") {
+                continue;
+            }
+            let cat = classify_board_post_category(&post.post_type);
+            let title = if !post.title.trim().is_empty() {
+                post.title.trim().to_string()
+            } else {
+                post.body.lines().next().unwrap_or("").trim().to_string()
+            };
+            let summary = post
+                .body
+                .lines()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .trim()
+                .to_string();
+            let item = ActivityItem {
+                id: format!("post:{sid}:{}", post.seq),
+                category: cat,
+                session_id: sid.clone(),
+                session_name: sname.clone(),
+                project_name: project_name.clone(),
+                member_name: post.author.clone(),
+                driver: member_driver(&post.author),
+                status_badge: match cat {
+                    ActivityCategory::NeedsAttention => "待处理",
+                    ActivityCategory::SessionCompleted => "会话完成",
+                    _ => "协作动态",
+                }
+                .to_string(),
+                title: if title.is_empty() {
+                    format!("#{} @{} 发布了新消息", post.seq, post.author)
+                } else {
+                    title.clone()
+                },
+                summary: summary.clone(),
+                timestamp: post.created_at.max(now_ts),
+                unread: true,
+            };
+            push_unique(
+                &mut self.activity_items,
+                &self.dismissed_activity_ids,
+                &self.read_activity_ids,
+                item,
+            );
+            if self.prefs.enable_os_notifications
+                && !notified_members_this_tick.contains(&post.author)
+                && matches!(
+                    cat,
+                    ActivityCategory::NeedsAttention | ActivityCategory::SessionCompleted
+                )
+            {
+                let notif_title = if cat == ActivityCategory::NeedsAttention {
+                    "Hive · 待处理提醒"
+                } else {
+                    "Hive · 智能体完成回报"
+                };
+                send_macos_notification(
+                    notif_title,
+                    &format!("@{} · {}", post.author, project_name),
+                    if summary.is_empty() { &title } else { &summary },
+                    self.prefs.enable_notification_sound,
+                );
+            }
+        }
+        self.last_notified_post_seq.insert(sid, max_seen);
+        self.activity_items
+            .sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    }
+
+    pub fn mark_all_activities_read(&mut self, cx: &mut Context<Self>) {
+        for item in &mut self.activity_items {
+            item.unread = false;
+            self.read_activity_ids.insert(item.id.clone());
+        }
+        cx.notify();
+    }
+
+    pub fn clear_completed_activities(&mut self, cx: &mut Context<Self>) {
+        let mut removed = 0usize;
+        self.activity_items.retain(|it| {
+            let should_remove = !it.unread || it.category == ActivityCategory::SessionCompleted;
+            if should_remove {
+                self.dismissed_activity_ids.insert(it.id.clone());
+                removed += 1;
+            }
+            !should_remove
+        });
+        if removed > 0 {
+            self.set_toast(format!("已清理 {removed} 条已完成/已读通知"), false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn dismiss_activity(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.dismissed_activity_ids.insert(id.to_string());
+        self.activity_items.retain(|it| it.id != id);
+        cx.notify();
+    }
+
+    pub fn activate_activity_item(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.activity_items.iter_mut().find(|it| it.id == id) else {
+            return;
+        };
+        item.unread = false;
+        self.read_activity_ids.insert(item.id.clone());
+        let sid = item.session_id.clone();
+        let member = item.member_name.clone();
+
+        if !sid.is_empty() && sid != self.active_session_id {
+            self.select_session(sid.clone(), cx);
+        }
+        let member_exists = self
+            .session_status
+            .as_ref()
+            .map(|st| st.members.iter().any(|m| m.name == member))
+            .unwrap_or(false);
+        if !member.is_empty()
+            && !member.eq_ignore_ascii_case("human")
+            && !member.eq_ignore_ascii_case("system")
+            && member_exists
+        {
+            self.open_or_launch_member_terminal(sid, member, window, cx);
+        } else {
+            self.right_collapsed = false;
+            self.right_tab = RightInspectorTab::BoardPlan;
+            self.save_prefs();
+            cx.notify();
+        }
+    }
+
+    pub fn select_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        self.left_focus_is_project = false;
+        self.history_scope = HistoryScope::Session;
+        self.terminal_link_popover = None;
+        if self.active_session_id != session_id {
+            self.active_session_id = session_id.clone();
+            self.active_member_name.clear();
+            self.active_sub_repo_dir = None;
+            self.plan_focused = false;
+            if let Some(s) = self.sessions.iter().find(|x| x.id == session_id) {
+                self.selected_project_root = s.repo_root.clone();
+            }
+            self.restart_subscription();
+            self.refresh_active_data(true, cx);
+            self.refresh_agent_history_async(cx);
+            self.pending_focus_active_pane = true;
+            self.save_prefs();
+        } else {
+            self.pending_focus_active_pane = true;
+            cx.notify();
+        }
+    }
+
+    pub fn select_project_root(&mut self, root: String, cx: &mut Context<Self>) {
+        let norm = std::fs::canonicalize(&root)
+            .unwrap_or_else(|_| PathBuf::from(&root))
+            .to_string_lossy()
+            .to_string();
+        self.selected_project_root = norm.clone();
+        self.left_focus_is_project = true;
+        self.history_scope = HistoryScope::Project;
+        self.active_sub_repo_dir = None;
+        self.collapsed_projects
+            .retain(|p| !paths_refer_same_dir(p, &norm));
+        // If current session does not belong to this project, switch to this project's active session
+        // if one exists, or clear stale session state from the previously selected project.
+        let current_belongs = self
+            .active_session()
+            .map(|s| paths_refer_same_dir(&s.repo_root, &norm))
+            .unwrap_or(false);
+        if !current_belongs {
+            let matching_sid = self
+                .sessions
+                .iter()
+                .find(|s| paths_refer_same_dir(&s.repo_root, &norm))
+                .map(|s| s.id.clone());
+            if let Some(sid) = matching_sid {
+                self.select_session(sid, cx);
+                // Preserve project-level focus & history scope after selecting the project header.
+                self.left_focus_is_project = true;
+                self.history_scope = HistoryScope::Project;
+                cx.notify();
+                return;
+            }
+            // No Hive Session under this project yet: clear stale session state so views stay scoped here.
+            if let Some(prev) = self.sub_stop.take() {
+                prev.store(true, Ordering::Release);
+            }
+            self.active_session_id.clear();
+            self.active_member_name.clear();
+            self.plan_focused = false;
+            self.session_status = None;
+            self.board_posts.clear();
+            self.turn_events.clear();
+            self.git_context = self.daemon.git_context("", "", &norm, true);
+            self.rescan_explorer_entries(cx);
+        }
+        self.refresh_agent_history_async(cx);
+        cx.notify();
+    }
+
+    /// Selects the target session & member for right-inspector / statusbar / context-menu targeting
+    /// WITHOUT switching or inserting any center tab (used by right-click context menus).
+    pub fn select_member_only(
+        &mut self,
+        session_id: String,
+        member_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.left_focus_is_project = false;
+        self.history_scope = HistoryScope::Session;
+        let switched_session = self.active_session_id != session_id;
+        if switched_session {
+            self.active_session_id = session_id.clone();
+            if let Some(s) = self.sessions.iter().find(|x| x.id == session_id) {
+                self.selected_project_root = s.repo_root.clone();
+            }
+            self.restart_subscription();
+        }
+        self.active_member_name = member_name;
+        self.plan_focused = false;
+        self.refresh_active_data(switched_session, cx);
+        self.save_prefs();
+        cx.notify();
+    }
+
+    /// Single-click member selection: updates `active_member_name`, `plan_focused = false`, and
+    /// right/bottom panels, while preserving active center previews (`FilePreview`/`Diff`/`Web`/`Shell`
+    /// or other live terminals). Only switches the center tab when the member already has a live/hibernated
+    /// `AgentCli` tab, or opens a live-follow view if the session has zero open tabs and the member is `working`.
+    pub fn select_member(
+        &mut self,
+        session_id: String,
+        member_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_member_only(session_id.clone(), member_name.clone(), cx);
+
+        let is_working = self
+            .session_status
+            .as_ref()
+            .and_then(|st| st.members.iter().find(|m| m.name == member_name))
+            .is_some_and(|m| m.state.trim().eq_ignore_ascii_case("working"));
+
+        let key = if session_id.is_empty() {
+            "__default__".to_string()
+        } else {
+            session_id.clone()
+        };
+
+        let tabs_snapshot: Vec<TabSnapshotForMemberSelect> = self
+            .session_tabs
+            .get(&key)
+            .map(|set| {
+                set.tabs
+                    .iter()
+                    .map(|t| match &t.kind {
+                        TabKind::AgentCli {
+                            member_name: m,
+                            terminal,
+                            ..
+                        } => TabSnapshotForMemberSelect {
+                            agent_member: Some(m.clone()),
+                            has_live_or_attached_pty: terminal.is_some(),
+                            is_hibernated: self.hibernated_tabs.contains(&t.id),
+                        },
+                        _ => TabSnapshotForMemberSelect {
+                            agent_member: None,
+                            has_live_or_attached_pty: false,
+                            is_hibernated: false,
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        match resolve_member_select_tab_action(&tabs_snapshot, &member_name, is_working) {
+            MemberSelectTabAction::ActivateExisting(pos) => {
+                let mut activated_tid = None;
+                if let Some(set) = self.session_tabs.get_mut(&key) {
+                    if pos < set.tabs.len() {
+                        set.active_index = pos;
+                        activated_tid = Some(set.tabs[pos].id);
+                        if let TabKind::AgentCli {
+                            terminal: Some(tv), ..
+                        } = &set.tabs[pos].kind
+                        {
+                            tv.read(cx).session().touch_activity();
+                        }
+                    }
+                }
+                if let Some(tid) = activated_tid {
+                    self.touch_tab_activity(tid);
+                }
+                if self.find_bar_open {
+                    self.find_match_index = 0;
+                    self.sync_active_find_view(cx);
+                }
+                self.pending_focus_active_pane = true;
+                self.save_prefs();
+                cx.notify();
+            }
+            MemberSelectTabAction::OpenWorkingStream => {
+                self.focus_or_open_agent_tab(&session_id, &member_name, cx);
+                self.save_prefs();
+            }
+            MemberSelectTabAction::KeepCurrent => {}
+        }
+    }
+
+    /// Double-click / `Enter` on a member card: activates an existing live PTY, wakes a hibernated
+    /// PTY, opens the live-follow view if the member is currently `working` headlessly, or directly
+    /// spawns and focuses the member's real native CLI PTY.
+    pub fn open_or_launch_member_terminal(
+        &mut self,
+        session_id: String,
+        member_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_member_only(session_id.clone(), member_name.clone(), cx);
+        let key = self.active_tab_key();
+
+        // 1. If the member already has a live local PTY, activate and focus it (never stop it).
+        if let Some(tv) = self.find_live_agent_terminal(&key, &member_name, cx) {
+            self.focus_or_open_agent_tab(&key, &member_name, cx);
+            tv.read(cx).session().touch_activity();
+            let fh = tv.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            self.save_prefs();
+            cx.notify();
+            return;
+        }
+
+        // 2. If the member has a hibernated AgentCli tab, wake it directly.
+        let hibernated_tid = self.session_tabs.get(&key).and_then(|set| {
+            set.tabs.iter().find_map(|t| match &t.kind {
+                TabKind::AgentCli {
+                    member_name: m, ..
+                } if m == &member_name && self.hibernated_tabs.contains(&t.id) => Some(t.id),
+                _ => None,
+            })
+        });
+        if let Some(tid) = hibernated_tid {
+            self.focus_or_open_agent_tab(&key, &member_name, cx);
+            self.wake_hibernated_tab(tid, window, cx);
+            return;
+        }
+
+        // 3. If the member is currently executing a background headless turn (`working`),
+        //    open its live-follow stream view (with direct-open & interrupt-takeover controls).
+        let is_working = self
+            .session_status
+            .as_ref()
+            .and_then(|st| st.members.iter().find(|m| m.name == member_name))
+            .is_some_and(|m| m.state.trim().eq_ignore_ascii_case("working"));
+        if is_working {
+            self.focus_or_open_agent_tab(&key, &member_name, cx);
+            self.save_prefs();
+            cx.notify();
+            return;
+        }
+
+        // 4. Otherwise directly launch and focus the member's real native CLI PTY.
+        self.launch_or_stop_agent_terminal(&member_name, window, cx);
+    }
+
+    pub fn select_plan_node(&mut self, session_id: String, cx: &mut Context<Self>) {
+        self.left_focus_is_project = false;
+        self.history_scope = HistoryScope::Session;
+        if self.active_session_id != session_id {
+            self.active_session_id = session_id;
+            self.restart_subscription();
+            self.refresh_active_data(true, cx);
+        }
+        self.plan_focused = true;
+        self.right_collapsed = false;
+        self.right_tab = RightInspectorTab::BoardPlan;
+        self.plan_card_collapsed = false;
+        cx.notify();
+    }
+
+    pub fn open_settings(
+        &mut self,
+        category: Option<SettingsCategory>,
+        cx: &mut Context<Self>,
+    ) {
+        self.webview_host.borrow_mut().hide();
+        self.new_tab_menu_open = false;
+        self.project_add_menu_open = false;
+        self.context_menu = None;
+        self.terminal_link_popover = None;
+        self.quick_commands_open = false;
+        self.settings_open = true;
+        self.nav_rail = NavRailMode::Settings;
+        if let Some(cat) = category {
+            self.settings_category = cat;
+        }
+        cx.notify();
+    }
+
+    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        if self.nav_rail == NavRailMode::Settings {
+            self.nav_rail = NavRailMode::Workspace;
+        }
+        self.pending_focus_active_pane = true;
+        cx.notify();
+    }
+
+    pub fn set_nav_rail(&mut self, mode: NavRailMode, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.terminal_link_popover = None;
+        self.new_tab_menu_open = false;
+        self.project_add_menu_open = false;
+        match mode {
+            NavRailMode::Settings => {
+                self.open_settings(None, cx);
+            }
+            NavRailMode::QuickCommands => {
+                self.settings_open = false;
+                self.nav_rail = NavRailMode::QuickCommands;
+                self.quick_commands_open = !self.quick_commands_open;
+                if self.quick_commands_open {
+                    self.webview_host.borrow_mut().hide();
+                }
+                cx.notify();
+            }
+            other => {
+                self.settings_open = false;
+                self.quick_commands_open = false;
+                self.nav_rail = other;
+                self.left_collapsed = false;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn set_right_inspector_tab(&mut self, tab: RightInspectorTab, cx: &mut Context<Self>) {
+        if !self.right_collapsed && self.right_tab == tab {
+            self.right_collapsed = true;
+        } else {
+            self.right_collapsed = false;
+            self.right_tab = tab;
+            if tab == RightInspectorTab::PortsLive {
+                self.refresh_listening_ports(cx);
+            } else if tab == RightInspectorTab::SourceControl {
+                self.refresh_git_context_now(cx);
+            } else if tab == RightInspectorTab::AgentHistory {
+                self.refresh_agent_history_async(cx);
+            }
+        }
+        self.save_prefs();
+        cx.notify();
+    }
+
+    /// Restores macOS AppKit `firstResponder` back to GPUI's root view (if a child `WKWebView`
+    /// is mounted) and focuses the active center terminal or code editor so keyboard input works
+    /// immediately without extra clicks.
+    pub fn focus_active_center_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.webview_host.borrow().yield_focus_to_parent();
+        restore_gpui_first_responder(window);
+        if self.modal.is_some()
+            || self.settings_open
+            || self.new_tab_menu_open
+            || self.find_bar_open
+        {
+            return;
+        }
+        let key = self.active_tab_key();
+        if let Some(tab) = self.session_tabs.get(&key).and_then(|s| s.active_tab()) {
+            if !self.hibernated_tabs.contains(&tab.id) {
+                match &tab.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    }
+                    | TabKind::Shell { terminal: tv, .. } => {
+                        let fh = tv.read(cx).focus_handle(cx);
+                        window.focus(&fh, cx);
+                        return;
+                    }
+                    TabKind::FilePreview {
+                        editor: Some(ed),
+                        content,
+                        markdown_mode,
+                        ..
+                    } => {
+                        let editable_visible = match content {
+                            FilePreviewContent::Markdown { .. } => {
+                                *markdown_mode != MarkdownViewMode::Reading
+                            }
+                            _ => true,
+                        };
+                        if editable_visible {
+                            let fh = ed.read(cx).focus_handle(cx);
+                            window.focus(&fh, cx);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        window.focus(&self.focus_handle, cx);
+    }
+
+    pub fn is_current_split_open(&self) -> bool {
+        let key = self.active_tab_key();
+        self.session_tabs
+            .get(&key)
+            .and_then(|s| s.resolved_split_right_index())
+            .is_some()
+    }
+
+    pub fn is_project_collapsed(&self, root_path: &str) -> bool {
+        self.collapsed_projects
+            .iter()
+            .any(|p| paths_refer_same_dir(p, root_path))
+    }
+
+    pub fn toggle_project_collapsed(&mut self, root_path: &str, cx: &mut Context<Self>) {
+        let norm = std::fs::canonicalize(root_path)
+            .unwrap_or_else(|_| PathBuf::from(root_path))
+            .to_string_lossy()
+            .to_string();
+        if self.is_project_collapsed(&norm) {
+            self.collapsed_projects
+                .retain(|p| !paths_refer_same_dir(p, &norm));
+        } else {
+            self.collapsed_projects.insert(norm);
+        }
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub fn toggle_split_pane(&mut self, cx: &mut Context<Self>) {
+        let key = self.active_tab_key();
+        if self.is_current_split_open() {
+            self.close_split_pane(cx);
+            return;
+        }
+        if let Some(set) = self.session_tabs.get_mut(&key) {
+            if set.tabs.len() >= 2 {
+                let prim = set.resolved_primary_index().unwrap_or(0);
+                let sec_idx = if prim + 1 < set.tabs.len() {
+                    prim + 1
+                } else {
+                    0
+                };
+                if let Some(tid) = set.tabs.get(sec_idx).map(|t| t.id) {
+                    set.assign_tab_to_secondary(tid, false);
+                }
+                cx.notify();
+                return;
+            }
+        }
+        self.set_toast("请至少打开 2 个标签页后再开启左右分屏 (⌘D)", false, cx);
+    }
+
+    pub fn close_split_pane(&mut self, cx: &mut Context<Self>) {
+        let key = self.active_tab_key();
+        if let Some(set) = self.session_tabs.get_mut(&key) {
+            set.close_secondary_pane();
+        }
+        self.pending_focus_active_pane = true;
+        cx.notify();
+    }
+
+    /// Clicking `×` on the right split pane header: closes the right-side preview/file/web tab
+    /// (which automatically closes the split pane when empty) when safe, or collapses the split
+    /// without killing a live terminal / pinned / unsaved file, then returns focus to the left pane.
+    pub fn close_split_right_pane_or_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.active_tab_key();
+        let right_action = self.session_tabs.get(&key).and_then(|set| {
+            let idx = set.resolved_split_right_index()?;
+            let tab = set.tabs.get(idx)?;
+            let is_pinned = self.pinned_tab_ids.contains(&tab.id);
+            let close_tab = !is_pinned
+                && match &tab.kind {
+                    TabKind::FilePreview { is_dirty, .. } => !*is_dirty,
+                    TabKind::Diff { .. } | TabKind::Web { .. } => true,
+                    TabKind::AgentCli { .. } | TabKind::Shell { .. } => false,
+                };
+            Some((idx, close_tab))
+        });
+
+        match right_action {
+            Some((idx, true)) => {
+                self.force_close_tab_at(idx, cx);
+            }
+            _ => {
+                if let Some(set) = self.session_tabs.get_mut(&key) {
+                    set.close_secondary_pane();
+                }
+                cx.notify();
+            }
+        }
+        self.pending_focus_active_pane = false;
+        self.focus_active_center_pane(window, cx);
+    }
+
+    pub fn toggle_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_bar_open = !self.find_bar_open;
+        self.find_match_index = 0;
+        if self.find_bar_open {
+            self.webview_host.borrow_mut().hide();
+            let fh = self.find_query_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            self.sync_active_find_view(cx);
+        } else {
+            self.clear_all_terminal_search_highlights(cx);
+            self.focus_active_center_pane(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_find_bar(&mut self, cx: &mut Context<Self>) {
+        self.find_bar_open = false;
+        self.clear_all_terminal_search_highlights(cx);
+        self.pending_focus_active_pane = true;
+        cx.notify();
+    }
+
+    pub(crate) fn step_find_match(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let total = self.active_find_match_count(cx);
+        if total == 0 {
+            self.find_match_index = 0;
+            self.sync_active_find_view(cx);
+            cx.notify();
+            return;
+        }
+        let cur = self.find_match_index % total;
+        let next = ((cur as isize + delta).rem_euclid(total as isize)) as usize;
+        self.find_match_index = next;
+        self.sync_active_find_view(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn mark_pane_focused(&mut self, secondary: bool, cx: &mut Context<Self>) {
+        let key = self.active_tab_key();
+        if let Some(set) = self.session_tabs.get_mut(&key) {
+            if set.resolved_split_right_index().is_some()
+                && set.focused_pane_is_secondary != secondary
+            {
+                set.focused_pane_is_secondary = secondary;
+                set.rebalance_pane_groups();
+                cx.notify();
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cycle_secondary_split_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let key = self.active_tab_key();
+        let mut next_tid = None;
+        if let Some(set) = self.session_tabs.get_mut(&key) {
+            if set.tabs.len() < 2 {
+                set.split_right_tab_id = None;
+                cx.notify();
+                return;
+            }
+            let cur = set.resolved_split_right_index().unwrap_or(0);
+            let len = set.tabs.len() as isize;
+            let mut next = (cur as isize + delta).rem_euclid(len) as usize;
+            if next == set.active_index {
+                next = (next as isize + if delta >= 0 { 1 } else { -1 }).rem_euclid(len) as usize;
+            }
+            let tid = set.tabs.get(next).map(|t| t.id);
+            set.split_right_tab_id = tid;
+            next_tid = tid;
+        }
+        if let Some(tid) = next_tid {
+            self.touch_tab_activity(tid);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn code_scroll_handle(&self) -> &ScrollHandle {
+        &self.code_scroll_handle
+    }
+
+    pub(crate) fn diff_scroll_handle(&self) -> &ScrollHandle {
+        &self.diff_scroll_handle
+    }
+
+    pub(crate) fn active_find_match_count(&self, cx: &Context<Self>) -> usize {
+        let query = self.find_query_input.read(cx).text().trim().to_string();
+        if query.is_empty() {
+            return 0;
+        }
+        let key = self.active_tab_key();
+        let Some(tab) = self.session_tabs.get(&key).and_then(|s| s.active_tab()) else {
+            return 0;
+        };
+        if self.hibernated_tabs.contains(&tab.id) {
+            return 0;
+        }
+        let q_lower = query.to_lowercase();
+        match &tab.kind {
+            TabKind::AgentCli {
+                terminal: Some(tv), ..
+            }
+            | TabKind::Shell { terminal: tv, .. } => {
+                tv.read(cx).session().search_scrollback(&query).len()
+            }
+            TabKind::FilePreview {
+                ext,
+                content,
+                markdown_raw,
+                ..
+            } => match content {
+                FilePreviewContent::Code { raw_text, .. } => {
+                    if (ext == "csv" || ext == "tsv") && !markdown_raw {
+                        let delim = if ext == "tsv" { '\t' } else { ',' };
+                        let tbl = center_stage::parse_delimited_table(raw_text, delim, 500, 40);
+                        tbl.rows
+                            .iter()
+                            .filter(|r| {
+                                r.iter().any(|cell| cell.to_lowercase().contains(&q_lower))
+                            })
+                            .count()
+                    } else {
+                        raw_text
+                            .lines()
+                            .take(1500)
+                            .filter(|l| l.to_lowercase().contains(&q_lower))
+                            .count()
+                    }
+                }
+                FilePreviewContent::Markdown { raw_text, .. } => raw_text
+                    .lines()
+                    .filter(|l| l.to_lowercase().contains(&q_lower))
+                    .count(),
+                _ => 0,
+            },
+            TabKind::Diff { lines, .. } => {
+                if self.diff_view_mode == DiffViewMode::SideBySide {
+                    center_stage::build_side_by_side_diff_rows(lines)
+                        .iter()
+                        .filter(|row| {
+                            !row.is_header
+                                && (row.left_text.to_lowercase().contains(&q_lower)
+                                    || row.right_text.to_lowercase().contains(&q_lower))
+                        })
+                        .count()
+                } else {
+                    lines
+                        .iter()
+                        .filter(|dl| dl.text.to_lowercase().contains(&q_lower))
+                        .count()
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    fn clear_all_terminal_search_highlights(&mut self, cx: &mut Context<Self>) {
+        for set in self.session_tabs.values() {
+            for tab in &set.tabs {
+                match &tab.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    }
+                    | TabKind::Shell { terminal: tv, .. } => {
+                        tv.update(cx, |t, cx| t.set_search_highlight(String::new(), None, cx));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn sync_active_find_view(&mut self, cx: &mut Context<Self>) {
+        let query = self.find_query_input.read(cx).text().trim().to_string();
+        self.clear_all_terminal_search_highlights(cx);
+        let key = self.active_tab_key();
+        // Sync CodeEditorView find highlights if active tab is an editable file
+        let active_editor = self
+            .session_tabs
+            .get(&key)
+            .and_then(|s| s.active_tab())
+            .and_then(|t| match &t.kind {
+                TabKind::FilePreview {
+                    editor: Some(ed), ..
+                } => Some(ed.clone()),
+                _ => None,
+            });
+        if let Some(ed) = active_editor {
+            let q_opt = if self.find_bar_open {
+                query.clone()
+            } else {
+                String::new()
+            };
+            let hit_line = if !q_opt.is_empty() {
+                let q_low = q_opt.to_lowercase();
+                let hits: Vec<usize> = ed
+                    .read(cx)
+                    .text()
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, l)| l.to_lowercase().contains(&q_low))
+                    .map(|(i, _)| i + 1)
+                    .collect();
+                if hits.is_empty() {
+                    None
+                } else {
+                    Some(hits[self.find_match_index % hits.len()])
+                }
+            } else {
+                None
+            };
+            ed.update(cx, |e, cx| {
+                e.set_find_query(q_opt, cx);
+                if let Some(ln) = hit_line {
+                    e.jump_to_line(ln, cx);
+                }
+            });
+            return;
+        }
+        if !self.find_bar_open || query.is_empty() {
+            return;
+        }
+        let active_term = self
+            .session_tabs
+            .get(&key)
+            .and_then(|s| s.active_tab())
+            .and_then(|t| {
+                if self.hibernated_tabs.contains(&t.id) {
+                    return None;
+                }
+                match &t.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    }
+                    | TabKind::Shell { terminal: tv, .. } => Some(tv.clone()),
+                    _ => None,
+                }
+            });
+        if let Some(tv) = active_term {
+            let matches = tv.read(cx).session().search_scrollback(&query);
+            let active_match = if matches.is_empty() {
+                None
+            } else {
+                let idx = self.find_match_index % matches.len();
+                let m = matches[idx].clone();
+                tv.read(cx).session().scroll_to_grid_line(m.grid_line);
+                Some(m)
+            };
+            tv.update(cx, |t, cx| t.set_search_highlight(query, active_match, cx));
+            return;
+        }
+
+        // Scroll Code or Diff preview smoothly to the currently active matching line.
+        let q_lower = query.to_lowercase();
+        let scroll_target: Option<(bool, usize)> = self
+            .session_tabs
+            .get(&key)
+            .and_then(|s| s.active_tab())
+            .and_then(|tab| match &tab.kind {
+                TabKind::FilePreview {
+                    content: FilePreviewContent::Code { raw_text, .. },
+                    ..
+                } => {
+                    let hit_lines: Vec<usize> = raw_text
+                        .lines()
+                        .take(1500)
+                        .enumerate()
+                        .filter(|(_, l)| l.to_lowercase().contains(&q_lower))
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    if hit_lines.is_empty() {
+                        None
+                    } else {
+                        Some((true, hit_lines[self.find_match_index % hit_lines.len()]))
+                    }
+                }
+                TabKind::Diff { lines, .. } => {
+                    let hit_lines: Vec<usize> = if self.diff_view_mode == DiffViewMode::SideBySide {
+                        center_stage::build_side_by_side_diff_rows(lines)
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, row)| {
+                                !row.is_header
+                                    && (row.left_text.to_lowercase().contains(&q_lower)
+                                        || row.right_text.to_lowercase().contains(&q_lower))
+                            })
+                            .map(|(idx, _)| idx)
+                            .collect()
+                    } else {
+                        lines
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, dl)| dl.text.to_lowercase().contains(&q_lower))
+                            .map(|(idx, _)| idx)
+                            .collect()
+                    };
+                    if hit_lines.is_empty() {
+                        None
+                    } else {
+                        Some((false, hit_lines[self.find_match_index % hit_lines.len()]))
+                    }
+                }
+                _ => None,
+            });
+
+        if let Some((is_code, row_idx)) = scroll_target {
+            let y_offset = -((row_idx.saturating_sub(3) as f32) * 19.0);
+            if is_code {
+                self.code_scroll_handle
+                    .set_offset(point(px(0.0), px(y_offset)));
+            } else {
+                self.diff_scroll_handle
+                    .set_offset(point(px(0.0), px(y_offset)));
+            }
+        }
+    }
+
+    fn create_terminal_view(
+        &self,
+        sess: Arc<TerminalSession>,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalView> {
+        let p = self.palette;
+        let font_family = self.prefs.terminal_font_family.clone();
+        let font_size = self.prefs.terminal_font_size;
+        let font_weight = self.prefs.terminal_font_weight;
+        let line_height = self.prefs.terminal_line_height;
+        let tv = cx.new(|cx| {
+            let mut v = TerminalView::new(sess, p, cx);
+            v.set_font_config(font_family, font_size, font_weight, line_height, cx);
+            v
+        });
+        cx.subscribe(&tv, |this, source_tv, ev: &TerminalViewEvent, cx| {
+            let source_entity_id = source_tv.entity_id();
+            let active_key = this.active_tab_key();
+            let source_term_tab_id = this.session_tabs.get(&active_key).and_then(|set| {
+                set.tabs.iter().find_map(|t| match &t.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(term_ent),
+                        ..
+                    }
+                    | TabKind::Shell {
+                        terminal: term_ent, ..
+                    } if term_ent.entity_id() == source_entity_id => Some(t.id),
+                    _ => None,
+                })
+            });
+
+            match ev {
+                TerminalViewEvent::Focused => {
+                    this.webview_host.borrow().yield_focus_to_parent();
+                    let mut dismissed = false;
+                    if this.terminal_link_popover.take().is_some() {
+                        dismissed = true;
+                    }
+                    if this.pasted_images_popover_tab.take().is_some() {
+                        dismissed = true;
+                    }
+                    if this.new_tab_menu_open {
+                        this.new_tab_menu_open = false;
+                        dismissed = true;
+                    }
+                    if this.context_menu.take().is_some() {
+                        dismissed = true;
+                    }
+                    if let Some(tid) = source_term_tab_id {
+                        if let Some(set) = this.session_tabs.get_mut(&active_key) {
+                            let is_sec = set.secondary_tab_ids.contains(&tid);
+                            set.focused_pane_is_secondary = is_sec;
+                            if is_sec {
+                                set.split_right_tab_id = Some(tid);
+                            } else {
+                                set.primary_active_tab_id = Some(tid);
+                            }
+                            if let Some(pos) = set.tabs.iter().position(|t| t.id == tid) {
+                                set.active_index = pos;
+                            }
+                        }
+                    }
+                    if dismissed {
+                        cx.notify();
+                    }
+                }
+                TerminalViewEvent::RequestLinkPopover {
+                    work_dir,
+                    target,
+                    anchor,
+                } => {
+                    this.webview_host.borrow_mut().hide();
+                    this.new_tab_menu_open = false;
+                    this.project_add_menu_open = false;
+                    this.context_menu = None;
+                    this.pasted_images_popover_tab = None;
+                    this.terminal_link_popover = Some(TerminalLinkPopoverState {
+                        source_term_tab_id,
+                        work_dir: work_dir.clone(),
+                        target: target.clone(),
+                        x: f32::from(anchor.x),
+                        y: f32::from(anchor.y) + 6.0,
+                    });
+                    cx.notify();
+                }
+                TerminalViewEvent::DirectOpenLink {
+                    work_dir,
+                    target,
+                    open_external,
+                } => {
+                    this.terminal_link_popover = None;
+                    this.activate_terminal_link_direct(
+                        source_term_tab_id,
+                        work_dir,
+                        target,
+                        *open_external,
+                        cx,
+                    );
+                }
+                TerminalViewEvent::ImagePasted { path } => {
+                    if let Some(tid) = source_term_tab_id {
+                        let list = this.pasted_terminal_images.entry(tid).or_default();
+                        list.retain(|p| p != path);
+                        list.insert(0, path.clone());
+                        if list.len() > 24 {
+                            list.truncate(24);
+                        }
+                        let fname = Path::new(path)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.clone());
+                        this.set_toast(format!("已粘贴图片至终端: {fname}"), false, cx);
+                    }
+                }
+            }
+        })
+        .detach();
+        tv
+    }
+
+    pub fn close_terminal_link_popover(&mut self, cx: &mut Context<Self>) {
+        if self.terminal_link_popover.take().is_some() {
+            self.pending_focus_active_pane = true;
+            cx.notify();
+        }
+    }
+
+    pub fn resolve_terminal_link_for_popover(
+        &self,
+        work_dir: &str,
+        raw_path: &str,
+    ) -> Option<ResolvedTerminalPath> {
+        let repo_root = self
+            .active_session()
+            .map(|s| s.repo_root.clone())
+            .unwrap_or_else(|| self.selected_project_root.clone());
+        let extra_dirs = self
+            .active_session()
+            .map(|s| s.effective_extra_dirs(work_dir))
+            .unwrap_or_default();
+        resolve_terminal_link_target(work_dir, &repo_root, &extra_dirs, raw_path)
+    }
+
+    pub fn open_with_default_app(&mut self, path_or_url: &str, cx: &mut Context<Self>) {
+        let trimmed = path_or_url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("/usr/bin/open")
+                .arg(trimmed)
+                .spawn();
+            self.set_toast("已使用系统默认应用打开", false, cx);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            open_external_url(trimmed);
+            self.set_toast("已使用默认应用打开", false, cx);
+        }
+    }
+
+    pub fn locate_directory_in_explorer(&mut self, abs_dir: PathBuf, cx: &mut Context<Self>) {
+        let cur_root = self.fs_root_dir.clone();
+        let dir_str = abs_dir.to_string_lossy().to_string();
+        if !cur_root.is_empty() && path_is_within_root(&dir_str, &cur_root) {
+            if let Ok(rel) = abs_dir.strip_prefix(
+                std::fs::canonicalize(&cur_root).unwrap_or_else(|_| PathBuf::from(&cur_root)),
+            ) {
+                let mut acc = PathBuf::new();
+                for comp in rel.components() {
+                    acc.push(comp);
+                    let rel_s = acc.to_string_lossy().to_string();
+                    if !rel_s.is_empty() {
+                        self.expanded_dirs.insert(rel_s);
+                    }
+                }
+                self.right_collapsed = false;
+                self.right_tab = RightInspectorTab::Explorer;
+                self.rescan_explorer_entries(cx);
+                self.set_toast(format!("已在文件树展开目录: {dir_str}"), false, cx);
+                return;
+            }
+        }
+        self.open_with_default_app(&dir_str, cx);
+    }
+
+    /// Places the just-opened target tab into the independent RIGHT split pane group while keeping
+    /// the originating Agent CLI / Shell terminal on the LEFT primary pane group (`primary_active_tab_id`).
+    fn place_target_tab_on_right_of_terminal(
+        &mut self,
+        source_term_tab_id: Option<u64>,
+        target_tab_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(term_tid), Some(target_tid)) = (source_term_tab_id, target_tab_id) else {
+            return;
+        };
+        if term_tid == target_tid {
+            return;
+        }
+        let key = self.active_tab_key();
+        if let Some(set) = self.session_tabs.get_mut(&key) {
+            if set.tabs.iter().any(|t| t.id == term_tid)
+                && set.tabs.iter().any(|t| t.id == target_tid)
+            {
+                // Keep originating terminal in primary pane (unless it was already in secondary).
+                if !set.secondary_tab_ids.contains(&term_tid) {
+                    set.primary_active_tab_id = Some(term_tid);
+                }
+                set.assign_tab_to_secondary(target_tid, true);
+                self.pending_focus_active_pane = true;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn open_file_from_terminal(
+        &mut self,
+        source_term_tab_id: Option<u64>,
+        root_dir: String,
+        rel_path: String,
+        line: Option<usize>,
+        in_right_split: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ln) = line {
+            self.open_file_at_line(root_dir, rel_path, ln, cx);
+        } else {
+            self.open_file_tab(root_dir, rel_path, cx);
+        }
+        let key = self.active_tab_key();
+        let target_tid = self
+            .session_tabs
+            .get(&key)
+            .and_then(|s| s.active_tab())
+            .map(|t| t.id);
+        if in_right_split {
+            self.place_target_tab_on_right_of_terminal(source_term_tab_id, target_tid, cx);
+        } else if let Some(set) = self.session_tabs.get_mut(&key) {
+            if set.split_right_tab_id == target_tid {
+                set.split_right_tab_id = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn open_web_from_terminal(
+        &mut self,
+        source_term_tab_id: Option<u64>,
+        url: String,
+        in_right_split: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_web_tab(url, None, false, cx);
+        let key = self.active_tab_key();
+        let target_tid = self
+            .session_tabs
+            .get(&key)
+            .and_then(|s| s.active_tab())
+            .map(|t| t.id);
+        if in_right_split {
+            self.place_target_tab_on_right_of_terminal(source_term_tab_id, target_tid, cx);
+        } else if let Some(set) = self.session_tabs.get_mut(&key) {
+            if set.split_right_tab_id == target_tid {
+                set.split_right_tab_id = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn activate_terminal_link_direct(
+        &mut self,
+        source_term_tab_id: Option<u64>,
+        work_dir: &str,
+        target: &TerminalLinkTarget,
+        open_external: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            TerminalLinkTarget::Url(url) => {
+                if open_external {
+                    open_external_url(url);
+                } else {
+                    self.open_web_from_terminal(source_term_tab_id, url.clone(), true, cx);
+                }
+            }
+            TerminalLinkTarget::File {
+                raw_path, line, ..
+            } => match self.resolve_terminal_link_for_popover(work_dir, raw_path) {
+                Some(ResolvedTerminalPath::File { root_dir, rel_path }) => {
+                    if open_external {
+                        let abs = Path::new(&root_dir)
+                            .join(&rel_path)
+                            .to_string_lossy()
+                            .to_string();
+                        self.open_with_default_app(&abs, cx);
+                    } else {
+                        self.open_file_from_terminal(
+                            source_term_tab_id,
+                            root_dir,
+                            rel_path,
+                            *line,
+                            true,
+                            cx,
+                        );
+                    }
+                }
+                Some(ResolvedTerminalPath::Directory(abs_dir)) => {
+                    if open_external {
+                        let s = abs_dir.to_string_lossy().to_string();
+                        self.open_with_default_app(&s, cx);
+                    } else {
+                        self.locate_directory_in_explorer(abs_dir, cx);
+                    }
+                }
+                None => {
+                    self.set_toast(format!("未找到目标文件或目录: {raw_path}"), true, cx);
+                }
+            },
+        }
+    }
+
+    /// Background idle PTY reaper:
+    /// NEVER kills open Agent CLI sessions (`TabKind::AgentCli` or standalone agent `TabKind::Shell`)
+    /// so switching back after hours preserves the exact live process and full terminal screen buffer.
+    /// Only applies to plain Shell tabs when the user explicitly configures `idle_terminal_sleep_mins > 0`,
+    /// saving a screen snapshot beforehand so waking restores prior terminal history cleanly.
+    fn sweep_idle_terminals(&mut self, cx: &mut Context<Self>) {
+        let sleep_mins = self.prefs.idle_terminal_sleep_mins;
+        if sleep_mins == 0 {
+            return;
+        }
+        let active_key = self.active_tab_key();
+        let mut protected_tab_ids: HashSet<u64> = HashSet::new();
+        if let Some(set) = self.session_tabs.get(&active_key) {
+            if let Some(t) = set.active_tab() {
+                protected_tab_ids.insert(t.id);
+            }
+            if let Some(sec_idx) = set.resolved_split_right_index() {
+                if let Some(t) = set.tabs.get(sec_idx) {
+                    protected_tab_ids.insert(t.id);
+                }
+            }
+        }
+
+        let now = Instant::now();
+        let mut newly_hibernated = 0usize;
+
+        for set in self.session_tabs.values_mut() {
+            for tab in &mut set.tabs {
+                if self.hibernated_tabs.contains(&tab.id) {
+                    continue;
+                }
+                let is_protected = protected_tab_ids.contains(&tab.id);
+                let tab_idle_opt = self
+                    .last_tab_activity
+                    .get(&tab.id)
+                    .map(|t| now.saturating_duration_since(*t));
+
+                if let TabKind::Shell {
+                    terminal,
+                    agent_driver: None,
+                    ..
+                } = &mut tab.kind
+                {
+                    let sess = terminal.read(cx).session().clone();
+                    if !sess.is_alive() {
+                        continue;
+                    }
+                    let pty_idle = sess.last_activity_age();
+                    let effective_idle = tab_idle_opt.unwrap_or(pty_idle).min(pty_idle);
+                    if should_hibernate_idle_tab(is_protected, false, effective_idle, sleep_mins) {
+                        let snap = sess.export_plain_snapshot(180);
+                        if !snap.is_empty() {
+                            self.hibernated_snapshots.insert(tab.id, snap);
+                        }
+                        sess.close();
+                        self.hibernated_tabs.insert(tab.id);
+                        newly_hibernated += 1;
+                    }
+                }
+            }
+        }
+        if newly_hibernated > 0 {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_diff_view_mode(&mut self, cx: &mut Context<Self>) {
+        self.diff_view_mode = match self.diff_view_mode {
+            DiffViewMode::Unified => DiffViewMode::SideBySide,
+            DiffViewMode::SideBySide => DiffViewMode::Unified,
+        };
+        cx.notify();
+    }
+
+    pub fn touch_tab_activity(&mut self, tab_id: u64) {
+        self.last_tab_activity.insert(tab_id, Instant::now());
+    }
+
+    pub fn wake_hibernated_tab(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hibernated_tabs.remove(&tab_id);
+        let saved_snap = self.hibernated_snapshots.remove(&tab_id);
+        self.touch_tab_activity(tab_id);
+        let key = self.active_tab_key();
+        let target_info = self.session_tabs.get(&key).and_then(|set| {
+            set.tabs.iter().find(|t| t.id == tab_id).map(|t| match &t.kind {
+                TabKind::AgentCli { member_name, .. } => {
+                    (true, member_name.clone(), None, None, t.title.clone())
+                }
+                TabKind::Shell {
+                    work_dir,
+                    agent_driver,
+                    native_session_id,
+                    ..
+                } => (
+                    false,
+                    work_dir.clone(),
+                    agent_driver.clone(),
+                    native_session_id.clone(),
+                    t.title.clone(),
+                ),
+                _ => (false, String::new(), None, None, String::new()),
+            })
+        });
+        match target_info {
+            Some((true, member_name, _, _, _)) if !member_name.is_empty() => {
+                self.launch_or_stop_agent_terminal(&member_name, window, cx);
+            }
+            Some((false, work_dir, Some(driver_id), native_sid, title)) if !work_dir.is_empty() => {
+                let extra_dirs = self
+                    .active_session()
+                    .map(|s| s.effective_extra_dirs(&work_dir))
+                    .unwrap_or_default();
+                let sid = self.active_session_id.clone();
+                match TerminalSession::spawn_standalone_agent_cli(
+                    &self.daemon,
+                    &sid,
+                    &driver_id,
+                    native_sid.as_deref(),
+                    title,
+                    &work_dir,
+                    &extra_dirs,
+                    &self.prefs,
+                    100,
+                    30,
+                ) {
+                    Ok(sess) => {
+                        let hosted_pty_id = sess.pty_id().map(str::to_string);
+                        if let Some(snap) = saved_snap.as_deref() {
+                            sess.inject_history_seed(snap);
+                        }
+                        let tv = self.create_terminal_view(sess, cx);
+                        self.webview_host.borrow().yield_focus_to_parent();
+                        let fh = tv.read(cx).focus_handle(cx);
+                        window.focus(&fh, cx);
+                        if let Some(set) = self.session_tabs.get_mut(&key) {
+                            for tab in &mut set.tabs {
+                                if tab.id == tab_id {
+                                    if let TabKind::Shell { terminal, .. } = &mut tab.kind {
+                                        terminal.read(cx).session().close();
+                                        *terminal = tv.clone();
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(pid) = hosted_pty_id {
+                            self.tab_pty_ids.insert(tab_id, pid);
+                        } else {
+                            self.tab_pty_ids.remove(&tab_id);
+                        }
+                        self.save_prefs();
+                        self.set_toast(
+                            format!("已唤醒休眠 {} 会话", agent_display_name(&driver_id)),
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        self.set_toast(format!("唤醒智能体会话失败: {err}"), true, cx);
+                    }
+                }
+            }
+            Some((false, work_dir, None, _, _)) if !work_dir.is_empty() => {
+                match TerminalSession::spawn_shell_hosted(
+                    Some(self.daemon.hive_home()),
+                    &work_dir,
+                    100,
+                    30,
+                ) {
+                    Ok(sess) => {
+                        let hosted_pty_id = sess.pty_id().map(str::to_string);
+                        if let Some(snap) = saved_snap.as_deref() {
+                            sess.inject_history_seed(snap);
+                        }
+                        let tv = self.create_terminal_view(sess, cx);
+                        self.webview_host.borrow().yield_focus_to_parent();
+                        let fh = tv.read(cx).focus_handle(cx);
+                        window.focus(&fh, cx);
+                        if let Some(set) = self.session_tabs.get_mut(&key) {
+                            for tab in &mut set.tabs {
+                                if tab.id == tab_id {
+                                    if let TabKind::Shell { terminal, .. } = &mut tab.kind {
+                                        terminal.read(cx).session().close();
+                                        *terminal = tv.clone();
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(pid) = hosted_pty_id {
+                            self.tab_pty_ids.insert(tab_id, pid);
+                        } else {
+                            self.tab_pty_ids.remove(&tab_id);
+                        }
+                        self.save_prefs();
+                        self.set_toast("已唤醒休眠 Shell 终端", false, cx);
+                    }
+                    Err(err) => {
+                        self.set_toast(format!("唤醒 Shell 终端失败: {err}"), true, cx);
+                    }
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_listening_ports(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let ports = cx
+                .background_executor()
+                .spawn(async move { scan_local_listening_ports() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.listening_ports = ports;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn create_project_group(
+        &mut self,
+        name: String,
+        projects: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let id = format!(
+            "grp_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        self.prefs.project_groups.push(ProjectGroup {
+            id,
+            name: trimmed.clone(),
+            projects,
+            collapsed: false,
+        });
+        self.save_prefs();
+        self.set_toast(format!("已创建项目组: {trimmed}"), false, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_project_group_collapsed(&mut self, group_id: &str, cx: &mut Context<Self>) {
+        if let Some(g) = self
+            .prefs
+            .project_groups
+            .iter_mut()
+            .find(|g| g.id == group_id)
+        {
+            g.collapsed = !g.collapsed;
+            self.save_prefs();
+            cx.notify();
+        }
+    }
+
+    pub fn assign_project_to_group(
+        &mut self,
+        repo_root: &str,
+        group_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        for g in &mut self.prefs.project_groups {
+            g.projects.retain(|p| p != repo_root);
+        }
+        if let Some(gid) = group_id {
+            if let Some(g) = self.prefs.project_groups.iter_mut().find(|g| g.id == gid) {
+                g.projects.push(repo_root.to_string());
+            }
+        }
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub fn toggle_hide_project(&mut self, repo_root: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self
+            .prefs
+            .hidden_projects
+            .iter()
+            .position(|p| p == repo_root)
+        {
+            self.prefs.hidden_projects.remove(pos);
+        } else {
+            self.prefs.hidden_projects.push(repo_root.to_string());
+        }
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub fn rescan_explorer_entries(&mut self, cx: &mut Context<Self>) {
+        let root_dir = if self.git_context.work_dir.is_empty() {
+            self.current_work_dir()
+        } else {
+            self.git_context.work_dir.clone()
+        };
+        if self.fs_root_dir != root_dir {
+            self.fs_root_dir = root_dir.clone();
+            self.expanded_dirs.clear();
+            self.fs_search_entries.clear();
+        }
+        self.fs_entries =
+            scan_file_tree_with_expanded(Path::new(&root_dir), &self.expanded_dirs, self.show_hidden_files);
+        let q = self.file_filter_input.read(cx).text().trim().to_string();
+        if q.is_empty() {
+            self.fs_search_entries.clear();
+        } else {
+            self.fs_search_entries =
+                scan_file_tree_for_search(Path::new(&root_dir), &q, self.show_hidden_files);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_explorer_dir(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        if !self.expanded_dirs.remove(&rel_path) {
+            self.expanded_dirs.insert(rel_path);
+        }
+        self.rescan_explorer_entries(cx);
+    }
+
+    pub fn collapse_all_explorer_dirs(&mut self, cx: &mut Context<Self>) {
+        self.expanded_dirs.clear();
+        self.rescan_explorer_entries(cx);
+    }
+
+    pub fn expand_top_level_explorer_dirs(&mut self, cx: &mut Context<Self>) {
+        let top_dirs: Vec<String> = self
+            .fs_entries
+            .iter()
+            .filter(|e| e.is_dir && e.depth == 0)
+            .map(|e| e.rel_path.clone())
+            .collect();
+        for d in top_dirs {
+            self.expanded_dirs.insert(d);
+        }
+        self.rescan_explorer_entries(cx);
+    }
+
+    pub fn refresh_agent_history_async(&mut self, cx: &mut Context<Self>) {
+        if self.agent_history_loading {
+            return;
+        }
+        self.agent_history_loading = true;
+        let home_dir = std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let daemon = self.daemon.clone();
+        let session_ids: Vec<String> = self.sessions.iter().map(|s| s.id.clone()).collect();
+        let fallback_status = self.session_status.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (entries, fetched_members) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut all_members_map: HashMap<String, Vec<Member>> = HashMap::new();
+                    let mut hive_members: Vec<(String, String, String)> = Vec::new();
+
+                    for sid in &session_ids {
+                        if let Ok(st) = daemon.session_status(sid) {
+                            for m in &st.members {
+                                if !m.native_session_id.trim().is_empty() {
+                                    hive_members.push((
+                                        st.session.id.clone(),
+                                        m.name.clone(),
+                                        m.native_session_id.clone(),
+                                    ));
+                                }
+                            }
+                            all_members_map.insert(st.session.id.clone(), st.members);
+                        }
+                    }
+                    if all_members_map.is_empty() {
+                        if let Some(st) = fallback_status {
+                            for m in &st.members {
+                                if !m.native_session_id.trim().is_empty() {
+                                    hive_members.push((
+                                        st.session.id.clone(),
+                                        m.name.clone(),
+                                        m.native_session_id.clone(),
+                                    ));
+                                }
+                            }
+                            all_members_map.insert(st.session.id.clone(), st.members);
+                        }
+                    }
+
+                    let entries = scan_agent_history_local(&home_dir, &hive_members);
+                    (entries, all_members_map)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                for (sid, members) in fetched_members {
+                    app.cached_session_members.insert(sid, members);
+                }
+                app.agent_history = entries;
+                app.agent_history_loading = false;
+                app.reconcile_live_agent_tab_identities(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn has_unbound_live_agent_tabs(&self, cx: &Context<Self>) -> bool {
+        self.session_tabs.values().any(|set| {
+            set.tabs.iter().any(|tab| match &tab.kind {
+                TabKind::Shell {
+                    agent_driver: Some(_),
+                    native_session_id: None,
+                    terminal,
+                    ..
+                } => terminal.read(cx).session().is_alive(),
+                TabKind::AgentCli {
+                    terminal: Some(tv),
+                    native_session_id: None,
+                    ..
+                } => tv.read(cx).session().is_alive(),
+                _ => false,
+            })
+        })
+    }
+
+    /// Automatically discovers and binds newly created native CLI conversation UUIDs to open
+    /// standalone Agent tabs and interactive AgentCli role tabs, mirroring persistent session
+    /// identity tracking so restarts always `--resume` the exact same conversation.
+    pub fn reconcile_live_agent_tab_identities(&mut self, cx: &mut Context<Self>) {
+        if self.agent_history.is_empty() {
+            return;
+        }
+        let mut bound_ids: HashSet<String> = HashSet::new();
+        for members in self.cached_session_members.values() {
+            for m in members {
+                let n = m.native_session_id.trim();
+                if !n.is_empty() {
+                    bound_ids.insert(n.to_string());
+                }
+            }
+        }
+        if let Some(st) = &self.session_status {
+            for m in &st.members {
+                let n = m.native_session_id.trim();
+                if !n.is_empty() {
+                    bound_ids.insert(n.to_string());
+                }
+            }
+        }
+        for set in self.session_tabs.values() {
+            for tab in &set.tabs {
+                match &tab.kind {
+                    TabKind::AgentCli {
+                        native_session_id: Some(id),
+                        ..
+                    }
+                    | TabKind::Shell {
+                        native_session_id: Some(id),
+                        ..
+                    } if !id.trim().is_empty() => {
+                        bound_ids.insert(id.trim().to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut any_changed = false;
+        let mut pending_checkins: Vec<(String, String, String, String)> = Vec::new();
+        let history = self.agent_history.clone();
+
+        for (sid, set) in &mut self.session_tabs {
+            let sess_members = self
+                .cached_session_members
+                .get(sid)
+                .cloned()
+                .or_else(|| {
+                    self.session_status
+                        .as_ref()
+                        .filter(|st| &st.session.id == sid)
+                        .map(|st| st.members.clone())
+                })
+                .unwrap_or_default();
+            let sess_root = self
+                .sessions
+                .iter()
+                .find(|s| &s.id == sid)
+                .map(|s| s.repo_root.clone())
+                .unwrap_or_default();
+
+            for tab in &mut set.tabs {
+                match &mut tab.kind {
+                    TabKind::Shell {
+                        work_dir,
+                        terminal,
+                        agent_driver: Some(drv),
+                        native_session_id,
+                        started_at,
+                    } if native_session_id.is_none() && terminal.read(cx).session().is_alive() => {
+                        if let Some(matched) = match_unbound_agent_tab_session_id(
+                            drv,
+                            work_dir,
+                            *started_at,
+                            &tab.title,
+                            false,
+                            &bound_ids,
+                            &history,
+                        ) {
+                            bound_ids.insert(matched.session_id.clone());
+                            *native_session_id = Some(matched.session_id.clone());
+                            if !sid.is_empty() && sid != "__default__" {
+                                self.session_resumed_native_ids
+                                    .entry(sid.clone())
+                                    .or_default()
+                                    .insert(matched.session_id.clone());
+                            }
+                            any_changed = true;
+                        }
+                    }
+                    TabKind::AgentCli {
+                        member_name,
+                        terminal: Some(tv),
+                        native_session_id,
+                        started_at,
+                    } if native_session_id.is_none() && tv.read(cx).session().is_alive() => {
+                        if let Some(mem) = sess_members.iter().find(|m| m.name == *member_name) {
+                            if !mem.native_session_id.trim().is_empty() {
+                                *native_session_id = Some(mem.native_session_id.trim().to_string());
+                                any_changed = true;
+                                continue;
+                            }
+                            let wd = mem.effective_work_dir(&sess_root);
+                            if let Some(matched) = match_unbound_agent_tab_session_id(
+                                &mem.driver,
+                                &wd,
+                                *started_at,
+                                &tab.title,
+                                false,
+                                &bound_ids,
+                                &history,
+                            ) {
+                                bound_ids.insert(matched.session_id.clone());
+                                *native_session_id = Some(matched.session_id.clone());
+                                if !mem.checkin_token.trim().is_empty() {
+                                    pending_checkins.push((
+                                        sid.clone(),
+                                        mem.name.clone(),
+                                        mem.checkin_token.clone(),
+                                        matched.session_id.clone(),
+                                    ));
+                                }
+                                any_changed = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if any_changed {
+            self.save_prefs();
+        }
+        if !pending_checkins.is_empty() {
+            let daemon = self.daemon.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    for (sid, mname, token, native_id) in pending_checkins {
+                        let _ = daemon.checkin_native_session(&sid, &mname, &token, &native_id);
+                    }
+                })
+                .detach();
+        }
+    }
+
+    fn tab_snapshot_path(&self, session_id: &str, tab_index: usize) -> PathBuf {
+        let safe_sid: String = session_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.daemon
+            .hive_home()
+            .join("tab-snapshots")
+            .join(format!("{safe_sid}_{tab_index}.txt"))
+    }
+
+    /// Writes lightweight plain-text screen snapshots for open terminal tabs to
+    /// `~/.hive/tab-snapshots/` so restarting Hive Desktop preserves visible prior output.
+    pub fn persist_live_tab_snapshots(&self, cx: &Context<Self>) {
+        let dir = self.daemon.hive_home().join("tab-snapshots");
+        let _ = std::fs::create_dir_all(&dir);
+        for (sid, set) in &self.session_tabs {
+            for (idx, tab) in set.tabs.iter().enumerate() {
+                let sess_opt = match &tab.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    }
+                    | TabKind::Shell { terminal: tv, .. } => Some(tv.read(cx).session().clone()),
+                    _ => None,
+                };
+                if let Some(sess) = sess_opt {
+                    let snap = sess.export_plain_snapshot(160);
+                    if !snap.trim().is_empty() {
+                        let capped: String = if snap.len() > 32 * 1024 {
+                            let start = snap.len() - 32 * 1024;
+                            let mut idx_b = start;
+                            while idx_b < snap.len() && !snap.is_char_boundary(idx_b) {
+                                idx_b += 1;
+                            }
+                            snap[idx_b..].to_string()
+                        } else {
+                            snap
+                        };
+                        let path = self.tab_snapshot_path(sid, idx);
+                        let _ = std::fs::write(&path, capped.as_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    fn load_tab_snapshot(&self, session_id: &str, tab_index: usize) -> Option<String> {
+        let path = self.tab_snapshot_path(session_id, tab_index);
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn toggle_expand_history_entry(
+        &mut self,
+        entry: &AgentHistoryEntry,
+        cx: &mut Context<Self>,
+    ) {
+        let key = history_entry_key(&entry.driver, &entry.session_id);
+        if self.expanded_history_key.as_deref() == Some(&key) {
+            self.expanded_history_key = None;
+            cx.notify();
+            return;
+        }
+        self.expanded_history_key = Some(key.clone());
+        if !self.history_detail_cache.contains_key(&key) {
+            let home_dir = std::env::var("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("."));
+            let detail = load_session_detail_preview(&home_dir, entry);
+            self.history_detail_cache.insert(key, detail);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_star_history_entry(&mut self, key: String, cx: &mut Context<Self>) {
+        if let Some(pos) = self.prefs.starred_sessions.iter().position(|k| k == &key) {
+            self.prefs.starred_sessions.remove(pos);
+        } else {
+            self.prefs.starred_sessions.push(key);
+        }
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub fn resume_agent_history_entry(
+        &mut self,
+        entry: AgentHistoryEntry,
+        force_new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Level 1: If bound to an existing Hive role in a Session and not forcing a brand-new tab,
+        // switch directly to that Session and wake/focus its native AgentCli tab in place!
+        if !force_new_tab {
+            if let (Some(hsid), Some(mname)) = (
+                entry.hive_session_id.clone(),
+                entry.hive_member_name.clone(),
+            ) {
+                if self.sessions.iter().any(|s| s.id == hsid) {
+                    self.open_or_launch_member_terminal(hsid, mname.clone(), window, cx);
+                    self.set_toast(format!("已切至并唤醒 Hive 角色 @{mname}"), false, cx);
+                    return;
+                }
+            }
+        }
+
+        // Level 2: Align active Hive Session with the history entry's project folder if one exists
+        if !entry.workspace.trim().is_empty() {
+            let cur_repo = self
+                .active_session()
+                .map(|s| s.repo_root.clone())
+                .unwrap_or_default();
+            let ws_canon = std::fs::canonicalize(&entry.workspace)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| entry.workspace.clone());
+            let cur_canon = std::fs::canonicalize(&cur_repo)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or(cur_repo);
+            let same_project = !cur_canon.is_empty()
+                && (ws_canon == cur_canon || ws_canon.starts_with(&format!("{cur_canon}/")));
+            if !same_project {
+                if let Some(matched_sess) = self.sessions.iter().find(|s| {
+                    let s_canon = std::fs::canonicalize(&s.repo_root)
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| s.repo_root.clone());
+                    ws_canon == s_canon || ws_canon.starts_with(&format!("{s_canon}/"))
+                }) {
+                    let matched_id = matched_sess.id.clone();
+                    self.select_session(matched_id, cx);
+                }
+            }
+        }
+
+        if self.active_session_id.is_empty() || self.left_focus_is_project {
+            self.ensure_target_hive_session_for_agent(None, cx);
+        }
+
+        let target_dir = if !entry.workspace.trim().is_empty() && Path::new(&entry.workspace).is_dir()
+        {
+            entry.workspace.clone()
+        } else {
+            self.current_work_dir()
+        };
+        let short_id = &entry.session_id[..entry.session_id.len().min(8)];
+        let short_title: String = entry.title.trim().chars().take(24).collect();
+        let display_agent = agent_display_name(&entry.driver);
+        let tab_title = if short_title.is_empty() {
+            format!("{display_agent} · {short_id}")
+        } else {
+            short_title
+        };
+
+        let key = self.active_tab_key();
+
+        // Level 3: If !force_new_tab, check if a tab for this exact history session is already open
+        if !force_new_tab {
+            let existing_pos = self.session_tabs.get(&key).and_then(|set| {
+                set.tabs.iter().position(|t| {
+                    let id_match = match &t.kind {
+                        TabKind::Shell {
+                            native_session_id: Some(nsid),
+                            ..
+                        }
+                        | TabKind::AgentCli {
+                            native_session_id: Some(nsid),
+                            ..
+                        } => nsid == &entry.session_id,
+                        _ => false,
+                    };
+                    id_match || t.title == tab_title || t.title.contains(short_id)
+                })
+            });
+            if let Some(pos) = existing_pos {
+                self.activate_tab(pos, window, cx);
+                self.set_toast(format!("已聚焦打开中的 {display_agent} 会话"), false, cx);
+                return;
+            }
+        }
+
+        let extra_dirs = self
+            .active_session()
+            .map(|s| s.effective_extra_dirs(&target_dir))
+            .unwrap_or_default();
+        let sid_now = self.active_session_id.clone();
+
+        match TerminalSession::spawn_standalone_agent_cli(
+            &self.daemon,
+            &sid_now,
+            &entry.driver,
+            Some(&entry.session_id),
+            tab_title.clone(),
+            &target_dir,
+            &extra_dirs,
+            &self.prefs,
+            100,
+            30,
+        ) {
+            Ok(sess) => {
+                let hosted_pty_id = sess.pty_id().map(str::to_string);
+                let tv = self.create_terminal_view(sess, cx);
+                self.webview_host.borrow().yield_focus_to_parent();
+                let fh = tv.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
+                let now_ts = chrono::Utc::now().timestamp();
+
+                // Level 4: If !force_new_tab and current active tab is a plain Shell window,
+                // replace its PTY in-place so zero redundant old shell tabs remain!
+                let replaced_in_place = if !force_new_tab {
+                    let mut did_replace = false;
+                    let mut active_tid = None;
+                    if let Some(set) = self.session_tabs.get_mut(&key) {
+                        if let Some(active_tab) = set.tabs.get_mut(set.active_index) {
+                            if let TabKind::Shell {
+                                work_dir: wd,
+                                terminal: old_tv,
+                                agent_driver: drv_slot,
+                                native_session_id: nsid_slot,
+                                started_at: started_slot,
+                            } = &mut active_tab.kind
+                            {
+                                if drv_slot.is_none() {
+                                    old_tv.read(cx).session().close();
+                                    *old_tv = tv.clone();
+                                    *wd = target_dir.clone();
+                                    *drv_slot = Some(entry.driver.clone());
+                                    *nsid_slot = Some(entry.session_id.clone());
+                                    *started_slot = now_ts;
+                                    active_tab.title = tab_title.clone();
+                                    active_tid = Some(active_tab.id);
+                                    did_replace = true;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(tid) = active_tid {
+                        self.hibernated_tabs.remove(&tid);
+                        self.touch_tab_activity(tid);
+                        if let Some(pid) = hosted_pty_id.clone() {
+                            self.tab_pty_ids.insert(tid, pid);
+                        } else {
+                            self.tab_pty_ids.remove(&tid);
+                        }
+                    }
+                    did_replace
+                } else {
+                    false
+                };
+
+                if !replaced_in_place {
+                    let id = self.alloc_tab_id();
+                    self.touch_tab_activity(id);
+                    if let Some(pid) = hosted_pty_id {
+                        self.tab_pty_ids.insert(id, pid);
+                    }
+                    let set = self.session_tabs.entry(key).or_default();
+                    set.tabs.push(WorkspaceTab {
+                        id,
+                        title: tab_title,
+                        kind: TabKind::Shell {
+                            work_dir: target_dir,
+                            terminal: tv,
+                            agent_driver: Some(entry.driver.clone()),
+                            native_session_id: Some(entry.session_id.clone()),
+                            started_at: now_ts,
+                        },
+                    });
+                    set.primary_active_tab_id = Some(id);
+                    set.focused_pane_is_secondary = false;
+                    set.active_index = set.tabs.len() - 1;
+                    set.rebalance_pane_groups();
+                }
+
+                if !self.active_session_id.is_empty() {
+                    self.session_resumed_native_ids
+                        .entry(self.active_session_id.clone())
+                        .or_default()
+                        .insert(entry.session_id.clone());
+                }
+                self.save_prefs();
+                self.set_toast(
+                    if replaced_in_place {
+                        format!("已在当前窗口恢复 {display_agent} 会话 ({short_id})")
+                    } else {
+                        format!("正在新标签页恢复 {display_agent} 会话 ({short_id})")
+                    },
+                    false,
+                    cx,
+                );
+                cx.notify();
+            }
+            Err(err) => {
+                self.set_toast(format!("恢复历史会话失败: {err}"), true, cx);
+            }
+        }
+    }
+
+    pub fn open_commit_diff_tab(
+        &mut self,
+        work_dir: String,
+        sha: String,
+        subject: String,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_diff = inspect_commit_diff(&work_dir, &sha);
+        let lines = parse_diff_lines(&raw_diff);
+        let rel_key = format!("commit:{sha}");
+        let key = self.active_tab_key();
+        if let Some(set) = self.session_tabs.get_mut(&key) {
+            if let Some(pos) = set.tabs.iter().position(|t| {
+                matches!(&t.kind, TabKind::Diff { work_dir: w, rel_path: p, .. } if w == &work_dir && p == &rel_key)
+            }) {
+                set.active_index = pos;
+                cx.notify();
+                return;
+            }
+        }
+        let short_subj: String = subject.trim().chars().take(18).collect();
+        let title = if short_subj.is_empty() {
+            format!("Commit {sha}")
+        } else {
+            format!("{sha} · {short_subj}")
+        };
+        let id = self.alloc_tab_id();
+        let set = self.session_tabs.entry(key).or_default();
+        set.tabs.push(WorkspaceTab {
+            id,
+            title,
+            kind: TabKind::Diff {
+                work_dir,
+                rel_path: rel_key,
+                raw_diff,
+                lines,
+            },
+        });
+        set.active_index = set.tabs.len() - 1;
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub fn run_git_remote_async(
+        &mut self,
+        work_dir: String,
+        op: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.git_remote_busy.is_some() {
+            return;
+        }
+        self.git_remote_busy = Some(op.to_string());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { run_git_remote_command(&work_dir, op) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.git_remote_busy = None;
+                match res {
+                    Ok(_) => {
+                        app.refresh_git_context_now(cx);
+                        app.set_toast(format!("git {op} 执行成功"), false, cx);
+                    }
+                    Err(err) => {
+                        app.set_toast(format!("git {op} 失败: {err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn reveal_in_finder(&mut self, path: &str, cx: &mut Context<Self>) {
+        let p = path.trim();
+        if p.is_empty() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open")
+                .arg("-R")
+                .arg(p)
+                .spawn();
+            self.set_toast("已在 Finder 中显示", false, cx);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = p;
+            self.set_toast("当前平台暂不支持打开系统文件管理器", true, cx);
+        }
+    }
+
+    pub fn move_fs_entry_to_trash(
+        &mut self,
+        root_dir: &str,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((safe_abs, _)) =
+            crate::fs_browser::resolve_safe_path(Path::new(root_dir), rel_path)
+        else {
+            self.set_toast("拒绝操作：目标路径越出工作区根目录", true, cx);
+            return;
+        };
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        let trash_dir = PathBuf::from(home).join(".Trash");
+        let _ = std::fs::create_dir_all(&trash_dir);
+        let fname = safe_abs
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "item".to_string());
+        let mut dest = trash_dir.join(&fname);
+        if dest.exists() {
+            let ts = chrono::Utc::now().timestamp();
+            dest = trash_dir.join(format!("{ts}_{fname}"));
+        }
+        match std::fs::rename(&safe_abs, &dest) {
+            Ok(()) => {
+                self.refresh_git_context_now(cx);
+                self.set_toast(format!("已移至废纸篓: {fname}"), false, cx);
+            }
+            Err(err) => {
+                // Cross-volume fallback (e.g. external disk `/Volumes/ExternalSSD` -> `~/.Trash`)
+                #[cfg(target_os = "macos")]
+                {
+                    let status = std::process::Command::new("/usr/bin/osascript")
+                        .arg("-e")
+                        .arg("on run argv\ntell application \"Finder\" to delete (POSIX file (item 1 of argv) as alias)\nend run")
+                        .arg("--")
+                        .arg(&safe_abs)
+                        .status();
+                    if status.map(|s| s.success()).unwrap_or(false) {
+                        self.refresh_git_context_now(cx);
+                        self.set_toast(format!("已移至废纸篓: {fname}"), false, cx);
+                        return;
+                    }
+                }
+                self.set_toast(format!("移至废纸篓失败: {err}"), true, cx);
+            }
+        }
+    }
+
+    pub fn stop_listening_port(&mut self, pid: u32, port: u16, cx: &mut Context<Self>) {
+        if pid <= 1 || pid == std::process::id() {
+            self.set_toast("受保护系统进程，拒绝停止", true, cx);
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let status = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+            match status {
+                Ok(s) if s.success() => {
+                    self.set_toast(format!("已向端口 :{port} (PID #{pid}) 发送停止信号"), false, cx);
+                    self.refresh_listening_ports(cx);
+                }
+                _ => {
+                    self.set_toast(format!("停止进程 #{pid} 失败（可能无权限）"), true, cx);
+                }
+            }
+        }
+    }
+
+    pub fn toggle_pin_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if !self.pinned_tab_ids.remove(&tab_id) {
+            self.pinned_tab_ids.insert(tab_id);
+        }
+        cx.notify();
+    }
+
+    pub fn close_other_tabs(&mut self, keep_idx: usize, cx: &mut Context<Self>) {
+        let key = self.active_tab_key();
+        let to_close: Vec<usize> = self
+            .session_tabs
+            .get(&key)
+            .map(|set| {
+                set.tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| *i != keep_idx && !self.pinned_tab_ids.contains(&t.id))
+                    .map(|(i, _)| i)
+                    .rev()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for idx in to_close {
+            self.force_close_tab_at(idx, cx);
+        }
+    }
+
+    pub fn close_tabs_to_right(&mut self, from_idx: usize, cx: &mut Context<Self>) {
+        let key = self.active_tab_key();
+        let to_close: Vec<usize> = self
+            .session_tabs
+            .get(&key)
+            .map(|set| {
+                set.tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| *i > from_idx && !self.pinned_tab_ids.contains(&t.id))
+                    .map(|(i, _)| i)
+                    .rev()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for idx in to_close {
+            self.force_close_tab_at(idx, cx);
+        }
+    }
+
+    pub fn open_tab_in_split(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let key = self.active_tab_key();
+        let Some(set) = self.session_tabs.get_mut(&key) else {
+            return;
+        };
+        if set.tabs.len() < 2 || idx >= set.tabs.len() {
+            self.set_toast("需要至少 2 个标签页才能在右侧分屏打开", false, cx);
+            return;
+        }
+        let tid = set.tabs[idx].id;
+        set.assign_tab_to_secondary(tid, true);
+        cx.notify();
+    }
+
+    pub fn refresh_llm_quotas_async(&mut self, cx: &mut Context<Self>) {
+        if self.llm_quota.loading {
+            return;
+        }
+        self.llm_quota.loading = true;
+        let home_dir = std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let snap = cx
+                .background_executor()
+                .spawn(async move { fetch_all_llm_quotas(&home_dir) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.llm_quota = snap;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_git_context_now(&mut self, cx: &mut Context<Self>) {
+        let work_dir = self.current_work_dir();
+        self.git_context = self.daemon.git_context(
+            &self.active_session_id,
+            &self.active_member_name,
+            &work_dir,
+            true,
+        );
+        self.rescan_explorer_entries(cx);
+    }
+
+    pub fn set_ui_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        let clamped = (size.clamp(12.0, 18.0) * 2.0).round() * 0.5;
+        self.prefs.ui_font_size = clamped;
+        crate::theme::set_active_ui_font_size(clamped);
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub fn apply_terminal_font_prefs(&mut self, cx: &mut Context<Self>) {
+        let family = self.prefs.terminal_font_family.clone();
+        let size = self.prefs.terminal_font_size.clamp(10.0, 24.0);
+        let weight = self.prefs.terminal_font_weight;
+        let line_height = self.prefs.terminal_line_height.clamp(1.10, 1.60);
+        self.prefs.terminal_font_size = size;
+        self.prefs.terminal_line_height = line_height;
+        for set in self.session_tabs.values() {
+            for tab in &set.tabs {
+                match &tab.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    }
+                    | TabKind::Shell { terminal: tv, .. } => {
+                        tv.update(cx, |t, cx| {
+                            t.set_font_config(family.clone(), size, weight, line_height, cx);
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub fn set_terminal_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        self.prefs.terminal_font_size = size.clamp(10.0, 24.0);
+        self.apply_terminal_font_prefs(cx);
+    }
+
+    pub fn set_idle_terminal_sleep_mins(&mut self, mins: u32, cx: &mut Context<Self>) {
+        self.prefs.idle_terminal_sleep_mins = mins;
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub fn toggle_statusbar(&mut self, cx: &mut Context<Self>) {
+        self.prefs.show_statusbar = !self.prefs.show_statusbar;
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub fn open_context_menu(
+        &mut self,
+        kind: ContextMenuKind,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.webview_host.borrow_mut().hide();
+        self.new_tab_menu_open = false;
+        self.project_add_menu_open = false;
+        self.terminal_link_popover = None;
+        self.context_menu = Some(ContextMenuState { kind, x, y });
+        cx.notify();
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.pending_focus_active_pane = true;
+        cx.notify();
+    }
+
+    pub fn open_file_at_line(
+        &mut self,
+        root_dir: String,
+        rel_path: String,
+        line: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file_tab(root_dir, rel_path.clone(), cx);
+        let safe_line = line.max(1);
+        self.highlighted_file_line = Some((rel_path, safe_line));
+        let y_offset = -((safe_line.saturating_sub(4) as f32) * 19.0);
+        self.code_scroll_handle
+            .set_offset(point(px(0.0), px(y_offset)));
+
+        let key = self.active_tab_key();
+        let editor_opt = self
+            .session_tabs
+            .get_mut(&key)
+            .and_then(|s| s.tabs.get_mut(s.active_index))
+            .and_then(|tab| match &mut tab.kind {
+                TabKind::FilePreview {
+                    content,
+                    editor,
+                    markdown_mode,
+                    markdown_raw,
+                    ..
+                } => {
+                    if safe_line > 1
+                        && matches!(content, FilePreviewContent::Markdown { .. })
+                        && *markdown_mode == MarkdownViewMode::Reading
+                    {
+                        *markdown_mode = MarkdownViewMode::Split;
+                        *markdown_raw = false;
+                    }
+                    editor.clone()
+                }
+                _ => None,
+            });
+        if let Some(ed) = editor_opt {
+            ed.update(cx, |e, cx| e.jump_to_line(safe_line.saturating_sub(1), cx));
+        }
+        cx.notify();
+    }
+
+    pub fn request_quit_completely(&mut self, cx: &mut Context<Self>) {
+        self.new_tab_menu_open = false;
+        self.project_add_menu_open = false;
+        self.context_menu = None;
+        self.quota_popover_open = false;
+        self.webview_host.borrow_mut().hide();
+        self.modal = Some(ModalState::ConfirmQuitCompletely);
+        cx.notify();
+    }
+
+    /// Closes all desktop-opened terminal/agent tabs and clears saved tab descriptors, then quits
+    /// Hive Desktop WITHOUT stopping the shared global `hived` daemon (so terminal `hive` and
+    /// background headless workers remain completely unaffected).
+    pub fn quit_completely(&mut self, cx: &mut Context<Self>) {
+        if let Some(stop) = self.sub_stop.take() {
+            stop.store(true, Ordering::Release);
+        }
+        for set in self.session_tabs.values() {
+            for tab in &set.tabs {
+                match &tab.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    }
+                    | TabKind::Shell { terminal: tv, .. } => {
+                        tv.read(cx).session().close();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        crate::terminal::pty_host::kill_all_hosted_ptys(self.daemon.hive_home());
+        self.session_tabs.clear();
+        self.tab_pty_ids.clear();
+        self.hibernated_tabs.clear();
+        self.hibernated_snapshots.clear();
+        self.last_tab_activity.clear();
+        self.prefs.session_tabs.clear();
+        self.prefs.save(self.daemon.hive_home());
+        let _ = std::fs::remove_dir_all(self.daemon.hive_home().join("tab-snapshots"));
+        self.webview_host.borrow_mut().destroy();
+        cx.quit();
+    }
+
+    fn alloc_tab_id(&mut self) -> u64 {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        id
+    }
+
+    fn ensure_session_tabs_restored(&mut self, cx: &mut Context<Self>) {
+        let sid = self.active_session_id.clone();
+        if sid.is_empty() || self.session_tabs.contains_key(&sid) {
+            return;
+        }
+        let mut set = SessionTabSet::default();
+        let mut needs_persist_after_restore = false;
+        if let Some(saved) = self.prefs.session_tabs.get(&sid).cloned() {
+            // Lazy local history scan only if any persisted agent tab lacks a native_session_id
+            // (e.g. legacy ui-prefs.json tabs prior to native_session_id tracking).
+            let needs_history_fallback = saved.tabs.iter().any(|d| match d {
+                SavedTabDescriptor::Shell {
+                    agent_driver: Some(_),
+                    native_session_id: None,
+                    ..
+                } => true,
+                SavedTabDescriptor::Agent {
+                    was_live: true,
+                    native_session_id: None,
+                    ..
+                } => true,
+                _ => false,
+            });
+            let local_history: Vec<AgentHistoryEntry> = if needs_history_fallback {
+                if !self.agent_history.is_empty() {
+                    self.agent_history.clone()
+                } else {
+                    let home_dir = std::env::var("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|_| PathBuf::from("."));
+                    scan_agent_history_local(&home_dir, &[])
+                }
+            } else {
+                Vec::new()
+            };
+
+            let mut used_restore_ids: HashSet<String> = HashSet::new();
+            for d in &saved.tabs {
+                match d {
+                    SavedTabDescriptor::Agent {
+                        native_session_id: Some(nid),
+                        ..
+                    }
+                    | SavedTabDescriptor::Shell {
+                        native_session_id: Some(nid),
+                        ..
+                    } if !nid.trim().is_empty() => {
+                        used_restore_ids.insert(nid.trim().to_string());
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(st) = &self.session_status {
+                for m in &st.members {
+                    if !m.native_session_id.trim().is_empty() {
+                        used_restore_ids.insert(m.native_session_id.trim().to_string());
+                    }
+                }
+            }
+
+            let now_ts = chrono::Utc::now().timestamp();
+            for (tab_idx, desc) in saved.tabs.into_iter().enumerate() {
+                let id = self.alloc_tab_id();
+                let saved_snap = self.load_tab_snapshot(&sid, tab_idx);
+                match desc {
+                    SavedTabDescriptor::Agent {
+                        member_name,
+                        was_live,
+                        native_session_id,
+                        pty_id,
+                    } => {
+                        let member_opt = self
+                            .session_status
+                            .as_ref()
+                            .and_then(|st| {
+                                st.members
+                                    .iter()
+                                    .find(|m| m.name == member_name)
+                                    .map(|m| (st.session.clone(), m.clone()))
+                            });
+                        let mut resolved_nid = member_opt
+                            .as_ref()
+                            .map(|(_, m)| m.native_session_id.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                native_session_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string())
+                            });
+                        if resolved_nid.is_none() && was_live {
+                            if let Some((ref sess_meta, ref mem)) = member_opt {
+                                let wd = mem.effective_work_dir(&sess_meta.repo_root);
+                                if let Some(matched) = match_unbound_agent_tab_session_id(
+                                    &mem.driver,
+                                    &wd,
+                                    0,
+                                    &member_name,
+                                    true,
+                                    &used_restore_ids,
+                                    &local_history,
+                                ) {
+                                    used_restore_ids.insert(matched.session_id.clone());
+                                    resolved_nid = Some(matched.session_id);
+                                    needs_persist_after_restore = true;
+                                }
+                            }
+                        }
+
+                        let mut restored_tv = None;
+                        if was_live {
+                            if let Some((sess_meta, mut mem)) = member_opt {
+                                let is_headless_working = !mem.is_coord()
+                                    && mem.state.trim().eq_ignore_ascii_case("working");
+                                if !is_headless_working && !mem.is_retired() {
+                                    if mem.native_session_id.trim().is_empty() {
+                                        if let Some(ref nid) = resolved_nid {
+                                            mem.native_session_id = nid.clone();
+                                        }
+                                    }
+                                    let work_dir = mem.effective_work_dir(&sess_meta.repo_root);
+                                    let bridge_cfg = if !mem.is_coord() && !sess_meta.is_solo() {
+                                        Some((
+                                            self.daemon.clone(),
+                                            sess_meta.id.clone(),
+                                            mem.name.clone(),
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    let reattached = pty_id
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .and_then(|pid| {
+                                            TerminalSession::try_attach_hosted(
+                                                self.daemon.hive_home(),
+                                                pid,
+                                                format!("@{member_name}"),
+                                                &work_dir,
+                                                100,
+                                                30,
+                                                true,
+                                                Some(member_name.clone()),
+                                                bridge_cfg,
+                                            )
+                                            .ok()
+                                        });
+                                    if let Some(sess) = reattached {
+                                        if let Some(pid) = sess.pty_id() {
+                                            self.tab_pty_ids.insert(id, pid.to_string());
+                                        }
+                                        let tv = self.create_terminal_view(sess, cx);
+                                        self.touch_tab_activity(id);
+                                        restored_tv = Some(tv);
+                                    } else if let Ok(sess) = TerminalSession::spawn_agent_cli(
+                                        &self.daemon,
+                                        &sess_meta,
+                                        &mem,
+                                        100,
+                                        30,
+                                    ) {
+                                        if let Some(pid) = sess.pty_id() {
+                                            self.tab_pty_ids.insert(id, pid.to_string());
+                                            needs_persist_after_restore = true;
+                                        }
+                                        if let Some(snap) = saved_snap.as_deref() {
+                                            sess.inject_history_seed(snap);
+                                        }
+                                        let tv = self.create_terminal_view(sess, cx);
+                                        self.touch_tab_activity(id);
+                                        restored_tv = Some(tv);
+                                    }
+                                }
+                            }
+                        }
+
+                        set.tabs.push(WorkspaceTab {
+                            id,
+                            title: format!("@{member_name}"),
+                            kind: TabKind::AgentCli {
+                                member_name,
+                                terminal: restored_tv,
+                                native_session_id: resolved_nid,
+                                started_at: now_ts,
+                            },
+                        });
+                    }
+                    SavedTabDescriptor::File { root_dir, rel_path } => {
+                        let ext = Path::new(&rel_path)
+                            .extension()
+                            .map(|e| e.to_string_lossy().to_lowercase())
+                            .unwrap_or_default();
+                        let content = load_file_preview(Path::new(&root_dir), &rel_path, &self.palette);
+                        let editor = self.create_editor_for_file_preview(
+                            id,
+                            &root_dir,
+                            &rel_path,
+                            &ext,
+                            &content,
+                            cx,
+                        );
+                        let title = Path::new(&rel_path)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| rel_path.clone());
+                        set.tabs.push(WorkspaceTab {
+                            id,
+                            title,
+                            kind: TabKind::FilePreview {
+                                root_dir,
+                                rel_path,
+                                ext,
+                                content,
+                                editor,
+                                is_dirty: false,
+                                image_zoom: 1.0,
+                                markdown_raw: false,
+                                markdown_mode: MarkdownViewMode::Reading,
+                                markdown_toc_open: true,
+                            },
+                        });
+                    }
+                    SavedTabDescriptor::Diff { work_dir, rel_path } => {
+                        let raw_diff = inspect_file_diff(&work_dir, &rel_path);
+                        let lines = parse_diff_lines(&raw_diff);
+                        let title = format!(
+                            "{} (Diff)",
+                            Path::new(&rel_path)
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| rel_path.clone())
+                        );
+                        set.tabs.push(WorkspaceTab {
+                            id,
+                            title,
+                            kind: TabKind::Diff {
+                                work_dir,
+                                rel_path,
+                                raw_diff,
+                                lines,
+                            },
+                        });
+                    }
+                    SavedTabDescriptor::Web { title, url, is_pdf } => {
+                        let p = self.palette;
+                        let u = url.clone();
+                        let url_input =
+                            cx.new(|cx| TextField::new("输入网址...", p, cx).with_initial_value(u));
+                        set.tabs.push(WorkspaceTab {
+                            id,
+                            title,
+                            kind: TabKind::Web {
+                                url,
+                                is_pdf,
+                                url_input,
+                            },
+                        });
+                    }
+                    SavedTabDescriptor::Shell {
+                        title,
+                        work_dir,
+                        agent_driver,
+                        native_session_id,
+                        pty_id,
+                    } => {
+                        let mut resolved_nid = native_session_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string());
+                        if let Some(ref drv) = agent_driver {
+                            if resolved_nid.is_none() {
+                                if let Some(matched) = match_unbound_agent_tab_session_id(
+                                    drv,
+                                    &work_dir,
+                                    0,
+                                    &title,
+                                    true,
+                                    &used_restore_ids,
+                                    &local_history,
+                                ) {
+                                    used_restore_ids.insert(matched.session_id.clone());
+                                    resolved_nid = Some(matched.session_id);
+                                    needs_persist_after_restore = true;
+                                }
+                            }
+                        }
+                        let reattached = pty_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .and_then(|pid| {
+                                TerminalSession::try_attach_hosted(
+                                    self.daemon.hive_home(),
+                                    pid,
+                                    title.clone(),
+                                    &work_dir,
+                                    100,
+                                    30,
+                                    agent_driver.is_some(),
+                                    None,
+                                    None,
+                                )
+                                .ok()
+                            });
+                        let (sess_opt, was_reattached) = if let Some(sess) = reattached {
+                            (Some(sess), true)
+                        } else {
+                            let spawned = if let Some(ref drv) = agent_driver {
+                                let extra_dirs = self
+                                    .active_session()
+                                    .map(|s| s.effective_extra_dirs(&work_dir))
+                                    .unwrap_or_default();
+                                TerminalSession::spawn_standalone_agent_cli(
+                                    &self.daemon,
+                                    &sid,
+                                    drv,
+                                    resolved_nid.as_deref(),
+                                    title.clone(),
+                                    &work_dir,
+                                    &extra_dirs,
+                                    &self.prefs,
+                                    100,
+                                    30,
+                                )
+                            } else {
+                                TerminalSession::spawn_shell_hosted(
+                                    Some(self.daemon.hive_home()),
+                                    &work_dir,
+                                    100,
+                                    30,
+                                )
+                            };
+                            (spawned.ok(), false)
+                        };
+                        if let Some(sess) = sess_opt {
+                            if let Some(pid) = sess.pty_id() {
+                                self.tab_pty_ids.insert(id, pid.to_string());
+                                if !was_reattached {
+                                    needs_persist_after_restore = true;
+                                }
+                            }
+                            if !was_reattached {
+                                if let Some(snap) = saved_snap.as_deref() {
+                                    sess.inject_history_seed(snap);
+                                }
+                            }
+                            let tv = self.create_terminal_view(sess, cx);
+                            self.touch_tab_activity(id);
+                            if let Some(ref nid) = resolved_nid {
+                                self.session_resumed_native_ids
+                                    .entry(sid.clone())
+                                    .or_default()
+                                    .insert(nid.clone());
+                            }
+                            set.tabs.push(WorkspaceTab {
+                                id,
+                                title,
+                                kind: TabKind::Shell {
+                                    work_dir,
+                                    terminal: tv,
+                                    agent_driver,
+                                    native_session_id: resolved_nid,
+                                    started_at: now_ts,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+            set.active_index = saved.active_index;
+            set.clamp_active();
+        }
+        if set.tabs.is_empty() && !self.active_member_name.is_empty() {
+            let active_is_working = self
+                .session_status
+                .as_ref()
+                .and_then(|st| st.members.iter().find(|m| m.name == self.active_member_name))
+                .is_some_and(|m| m.state.trim().eq_ignore_ascii_case("working"));
+            if active_is_working {
+                let id = self.alloc_tab_id();
+                let member_nid = self
+                    .session_status
+                    .as_ref()
+                    .and_then(|st| st.members.iter().find(|m| m.name == self.active_member_name))
+                    .map(|m| m.native_session_id.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                set.tabs.push(WorkspaceTab {
+                    id,
+                    title: format!("@{}", self.active_member_name),
+                    kind: TabKind::AgentCli {
+                        member_name: self.active_member_name.clone(),
+                        terminal: None,
+                        native_session_id: member_nid,
+                        started_at: chrono::Utc::now().timestamp(),
+                    },
+                });
+            }
+        }
+        self.session_tabs.insert(sid, set);
+        if needs_persist_after_restore {
+            self.save_prefs();
+        }
+    }
+
+    pub fn active_tab_key(&self) -> String {
+        if !self.active_session_id.is_empty() {
+            self.active_session_id.clone()
+        } else {
+            "__default__".to_string()
+        }
+    }
+
+    pub fn focus_or_open_agent_tab(
+        &mut self,
+        session_id: &str,
+        member_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let key = if session_id.is_empty() {
+            "__default__".to_string()
+        } else {
+            session_id.to_string()
+        };
+        let tab_id = self.alloc_tab_id();
+        let active_tid = {
+            let set = self.session_tabs.entry(key).or_default();
+            if let Some(pos) = set.tabs.iter().position(|t| {
+                matches!(&t.kind, TabKind::AgentCli { member_name: m, .. } if m == member_name)
+            }) {
+                set.active_index = pos;
+                set.tabs[pos].id
+            } else {
+                set.tabs.push(WorkspaceTab {
+                    id: tab_id,
+                    title: format!("@{member_name}"),
+                    kind: TabKind::AgentCli {
+                        member_name: member_name.to_string(),
+                        terminal: None,
+                        native_session_id: None,
+                        started_at: chrono::Utc::now().timestamp(),
+                    },
+                });
+                set.active_index = set.tabs.len() - 1;
+                tab_id
+            }
+        };
+        self.touch_tab_activity(active_tid);
+        cx.notify();
+    }
+
+    fn find_live_agent_terminal(
+        &self,
+        tab_key: &str,
+        member_name: &str,
+        cx: &Context<Self>,
+    ) -> Option<Entity<TerminalView>> {
+        self.session_tabs.get(tab_key).and_then(|s| {
+            s.tabs.iter().find_map(|t| match &t.kind {
+                TabKind::AgentCli {
+                    member_name: m,
+                    terminal: Some(tv),
+                    ..
+                } if m == member_name && tv.read(cx).session().is_alive() => Some(tv.clone()),
+                _ => None,
+            })
+        })
+    }
+
+    fn attach_spawned_agent_terminal(
+        &mut self,
+        tab_key: &str,
+        member_name: &str,
+        sess: Arc<TerminalSession>,
+        focus_window: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_or_open_agent_tab(tab_key, member_name, cx);
+        let hosted_pty_id = sess.pty_id().map(str::to_string);
+        let tv = self.create_terminal_view(sess, cx);
+        if focus_window {
+            self.webview_host.borrow().yield_focus_to_parent();
+            let fh = tv.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        }
+        let member_nid = self
+            .session_status
+            .as_ref()
+            .and_then(|st| st.members.iter().find(|m| m.name == member_name))
+            .map(|m| m.native_session_id.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let now_ts = chrono::Utc::now().timestamp();
+        let mut attached_tid = None;
+        if let Some(set) = self.session_tabs.get_mut(tab_key) {
+            for tab in &mut set.tabs {
+                if let TabKind::AgentCli {
+                    member_name: m,
+                    terminal,
+                    native_session_id,
+                    started_at,
+                } = &mut tab.kind
+                {
+                    if m == member_name {
+                        if let Some(prev) = terminal.take() {
+                            prev.read(cx).session().close();
+                        }
+                        *terminal = Some(tv.clone());
+                        if member_nid.is_some() {
+                            *native_session_id = member_nid.clone();
+                        }
+                        *started_at = now_ts;
+                        attached_tid = Some(tab.id);
+                    }
+                }
+            }
+        }
+        if let Some(tid) = attached_tid {
+            self.hibernated_tabs.remove(&tid);
+            self.touch_tab_activity(tid);
+            if let Some(pid) = hosted_pty_id {
+                self.tab_pty_ids.insert(tid, pid);
+            } else {
+                self.tab_pty_ids.remove(&tid);
+            }
+            self.save_prefs();
+        }
+    }
+
+    pub fn launch_or_stop_agent_terminal(
+        &mut self,
+        member_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cached_st) = self.session_status.clone() else {
+            self.set_toast("当前无活跃 Session", true, cx);
+            return;
+        };
+
+        let key = self.active_tab_key();
+        let takeover_key = takeover_pending_key(&cached_st.session.id, member_name);
+        let alt_key = takeover_pending_key(&key, member_name);
+        if self.pending_takeovers.contains(&takeover_key)
+            || self.pending_takeovers.contains(&alt_key)
+        {
+            self.set_toast(
+                format!("@{member_name} 正在执行中断接管，请稍候..."),
+                false,
+                cx,
+            );
+            return;
+        }
+
+        self.focus_or_open_agent_tab(&key, member_name, cx);
+
+        let already_running = self
+            .find_live_agent_terminal(&key, member_name, cx)
+            .is_some();
+
+        if already_running {
+            if let Some(set) = self.session_tabs.get_mut(&key) {
+                for tab in &mut set.tabs {
+                    if let TabKind::AgentCli {
+                        member_name: m,
+                        terminal,
+                        ..
+                    } = &mut tab.kind
+                    {
+                        if m == member_name {
+                            if let Some(tv) = terminal.take() {
+                                tv.read(cx).session().close();
+                            }
+                        }
+                    }
+                }
+            }
+            self.set_toast(format!("已停止 @{member_name} 原生终端"), false, cx);
+            cx.notify();
+            return;
+        }
+
+        // Re-fetch latest session.status before launching so newly bound native_session_id is always used.
+        let st = match self.daemon.session_status(&cached_st.session.id) {
+            Ok(mut fresh) => {
+                sort_members_for_display(&mut fresh.members);
+                if self.active_session_id == fresh.session.id {
+                    self.session_status = Some(fresh.clone());
+                }
+                fresh
+            }
+            Err(_) => cached_st,
+        };
+        let Some(member) = st.members.iter().find(|m| m.name == member_name).cloned() else {
+            self.set_toast(format!("未找到成员 @{member_name}"), true, cx);
+            return;
+        };
+
+        match TerminalSession::spawn_agent_cli(&self.daemon, &st.session, &member, 100, 30) {
+            Ok(sess) => {
+                self.attach_spawned_agent_terminal(&key, member_name, sess, true, window, cx);
+                self.set_toast(
+                    format!("已启动 @{} 原生 CLI ({})", member.name, member.driver),
+                    false,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.set_toast(format!("启动 @{} 终端失败: {err}", member.name), true, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Interrupts a background headless turn cleanly (`worker.state -> hibernated(human_takeover)`),
+    /// refreshes `session.status` to obtain the latest `native_session_id`, spawns the native CLI PTY
+    /// with `worker.terminal_bridge`, and only restores `worker.state -> waiting` once the bridge is
+    /// confirmed registered on `hived` (with guaranteed guarded fallback recovery on spawn failure
+    /// or early exit so the member never remains stranded in `hibernated(human_takeover)`).
+    pub fn interrupt_and_launch_agent_terminal(
+        &mut self,
+        member_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sid = self.active_session_id.clone();
+        if sid.is_empty() {
+            self.set_toast("当前无活跃 Session", true, cx);
+            return;
+        }
+
+        let key = self.active_tab_key();
+        if let Some(tv) = self.find_live_agent_terminal(&key, member_name, cx) {
+            self.focus_or_open_agent_tab(&key, member_name, cx);
+            let fh = tv.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            self.set_toast(format!("已聚焦运行中的 @{member_name} 原生终端"), false, cx);
+            return;
+        }
+
+        let takeover_key = takeover_pending_key(&sid, member_name);
+        if !self.pending_takeovers.insert(takeover_key.clone()) {
+            return;
+        }
+
+        self.set_toast(
+            format!("正在中断 @{member_name} 后台无头轮次并拉取最新会话..."),
+            false,
+            cx,
+        );
+
+        let daemon_interrupt = self.daemon.clone();
+        let daemon_restore = self.daemon.clone();
+        let sid_interrupt = sid.clone();
+        let sid_restore = sid.clone();
+        let mname = member_name.to_string();
+        let mname_interrupt = mname.clone();
+        let mname_restore = mname.clone();
+
+        enum TakeoverPostAction {
+            WaitBridge {
+                sess: Arc<TerminalSession>,
+                base_live: i32,
+            },
+            FallbackRestore,
+        }
+
+        cx.spawn_in(window, async move |this, cx| {
+            let settled = cx
+                .background_executor()
+                .spawn(async move {
+                    interrupt_and_wait_member_settled(
+                        &daemon_interrupt,
+                        &sid_interrupt,
+                        &mname_interrupt,
+                        Duration::from_millis(1500),
+                        Duration::from_millis(80),
+                    )
+                })
+                .await;
+
+            let post_action = this
+                .update_in(cx, |app, window, cx| {
+                    app.pending_takeovers.remove(&takeover_key);
+                    match settled {
+                        Err(err) => {
+                            app.set_toast(
+                                format!("中断 @{mname} 无头轮次失败: {err}"),
+                                true,
+                                cx,
+                            );
+                            TakeoverPostAction::FallbackRestore
+                        }
+                        Ok((mut fresh_st, fresh_member)) => {
+                            let base_live = fresh_member.live_terminals;
+                            sort_members_for_display(&mut fresh_st.members);
+                            let is_current_session = app.active_session_id == sid;
+                            if is_current_session {
+                                app.session_status = Some(fresh_st.clone());
+                            }
+                            // Double-check live terminal on main thread to eliminate any concurrent double-PTY race.
+                            if let Some(existing_tv) =
+                                app.find_live_agent_terminal(&sid, &mname, cx)
+                            {
+                                app.focus_or_open_agent_tab(&sid, &mname, cx);
+                                if is_current_session {
+                                    let fh = existing_tv.read(cx).focus_handle(cx);
+                                    window.focus(&fh, cx);
+                                }
+                                let existing_sess = existing_tv.read(cx).session().clone();
+                                app.set_toast(
+                                    format!("已切至运行中的 @{mname} 原生 CLI 终端"),
+                                    false,
+                                    cx,
+                                );
+                                cx.notify();
+                                return TakeoverPostAction::WaitBridge {
+                                    sess: existing_sess,
+                                    base_live,
+                                };
+                            }
+                            match TerminalSession::spawn_agent_cli(
+                                &app.daemon,
+                                &fresh_st.session,
+                                &fresh_member,
+                                100,
+                                30,
+                            ) {
+                                Ok(sess) => {
+                                    app.attach_spawned_agent_terminal(
+                                        &sid,
+                                        &mname,
+                                        sess.clone(),
+                                        is_current_session,
+                                        window,
+                                        cx,
+                                    );
+                                    app.set_toast(
+                                        format!(
+                                            "已中断无头轮次并接管 @{} 原生 CLI ({})",
+                                            fresh_member.name, fresh_member.driver
+                                        ),
+                                        false,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                    TakeoverPostAction::WaitBridge { sess, base_live }
+                                }
+                                Err(err) => {
+                                    app.set_toast(
+                                        format!("启动 @{} 原生终端失败: {err}", fresh_member.name),
+                                        true,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                    TakeoverPostAction::FallbackRestore
+                                }
+                            }
+                        }
+                    }
+                })
+                .unwrap_or(TakeoverPostAction::FallbackRestore);
+
+            let restored = match post_action {
+                TakeoverPostAction::WaitBridge { sess, base_live } => cx
+                    .background_executor()
+                    .spawn(async move {
+                        wait_for_bridge_and_restore_waiting(
+                            &daemon_restore,
+                            &sid_restore,
+                            &mname_restore,
+                            base_live,
+                            || sess.is_alive(),
+                            Duration::from_secs(4),
+                            Duration::from_millis(50),
+                        )
+                    })
+                    .await,
+                TakeoverPostAction::FallbackRestore => cx
+                    .background_executor()
+                    .spawn(async move {
+                        restore_waiting_if_human_takeover(
+                            &daemon_restore,
+                            &sid_restore,
+                            &mname_restore,
+                        )
+                    })
+                    .await,
+            };
+
+            if restored {
+                let _ = this.update(cx, |app, cx| {
+                    app.refresh_active_data(false, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Guarantees that any newly opened or resumed standalone Agent CLI tab is mounted under a
+    /// real, expanded Hive Session (and visible in the left sidebar tree under that Session).
+    fn ensure_target_hive_session_for_agent(
+        &mut self,
+        session_id_override: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        if let Some(sid) = session_id_override {
+            let trimmed = sid.trim().to_string();
+            if !trimmed.is_empty() {
+                if trimmed != self.active_session_id {
+                    self.select_session(trimmed.clone(), cx);
+                }
+                self.left_focus_is_project = false;
+                self.plan_focused = false;
+                self.collapsed_sessions.remove(&trimmed);
+                if let Some(root) = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == trimmed)
+                    .map(|s| s.repo_root.clone())
+                {
+                    self.collapsed_projects
+                        .retain(|p| !paths_refer_same_dir(p, &root));
+                }
+                return Some(trimmed);
+            }
+        }
+
+        if self.left_focus_is_project || self.active_session_id.is_empty() {
+            let proj_root = if !self.selected_project_root.trim().is_empty() {
+                self.selected_project_root.clone()
+            } else {
+                self.current_work_dir()
+            };
+            if let Some(matched_sid) = self
+                .sessions
+                .iter()
+                .filter(|s| paths_refer_same_dir(&s.repo_root, &proj_root))
+                .max_by_key(|s| s.updated_at.max(s.created_at))
+                .map(|s| s.id.clone())
+            {
+                if matched_sid != self.active_session_id {
+                    self.select_session(matched_sid.clone(), cx);
+                }
+            } else if Path::new(&proj_root).is_dir() {
+                let norm = std::fs::canonicalize(&proj_root)
+                    .unwrap_or_else(|_| PathBuf::from(&proj_root))
+                    .to_string_lossy()
+                    .to_string();
+                let proj_name = self.project_display_name(&norm);
+                let default_drv = self.preferred_installed_driver();
+                if let Ok(res) = self.daemon.create_session_ext(
+                    &proj_name,
+                    &norm,
+                    &default_drv,
+                    "",
+                    "solo",
+                    &[],
+                ) {
+                    if let Ok(list) = self.daemon.list_sessions() {
+                        self.sessions = list;
+                    }
+                    self.select_session(res.session.id, cx);
+                }
+            }
+        }
+
+        if !self.active_session_id.is_empty() {
+            let sid = self.active_session_id.clone();
+            self.left_focus_is_project = false;
+            self.plan_focused = false;
+            self.collapsed_sessions.remove(&sid);
+            if let Some(root) = self
+                .sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| s.repo_root.clone())
+            {
+                self.collapsed_projects
+                    .retain(|p| !paths_refer_same_dir(p, &root));
+            }
+            Some(sid)
+        } else {
+            None
+        }
+    }
+
+    /// Focuses a standalone Agent CLI tab mounted under a Hive Session from the left sidebar tree.
+    pub fn focus_mounted_agent_tab(
+        &mut self,
+        session_id: String,
+        tab_id: Option<u64>,
+        saved_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !session_id.is_empty() && session_id != self.active_session_id {
+            self.select_session(session_id.clone(), cx);
+        }
+        self.left_focus_is_project = false;
+        self.plan_focused = false;
+        self.history_scope = HistoryScope::Session;
+        self.collapsed_sessions.remove(&session_id);
+        self.ensure_session_tabs_restored(cx);
+
+        let key = if session_id.is_empty() {
+            self.active_tab_key()
+        } else {
+            session_id
+        };
+        let target = self.session_tabs.get(&key).and_then(|set| {
+            tab_id
+                .and_then(|tid| set.tabs.iter().position(|t| t.id == tid))
+                .or_else(|| (saved_idx < set.tabs.len()).then_some(saved_idx))
+                .map(|idx| (idx, set.tabs[idx].id))
+        });
+
+        if let Some((idx, tid)) = target {
+            let is_hib = self.hibernated_tabs.contains(&tid);
+            self.activate_tab(idx, window, cx);
+            if is_hib {
+                self.wake_hibernated_tab(tid, window, cx);
+            }
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Closes a standalone Agent CLI tab mounted under a Hive Session (whether live or persisted).
+    pub fn close_mounted_agent_tab(
+        &mut self,
+        session_id: String,
+        tab_id: Option<u64>,
+        saved_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if session_id == self.active_session_id {
+            let target_idx = self.session_tabs.get(&session_id).and_then(|set| {
+                tab_id
+                    .and_then(|tid| set.tabs.iter().position(|t| t.id == tid))
+                    .or_else(|| (saved_idx < set.tabs.len()).then_some(saved_idx))
+            });
+            if let Some(idx) = target_idx {
+                self.force_close_tab_at(idx, cx);
+                return;
+            }
+        }
+
+        if let Some(set) = self.session_tabs.get_mut(&session_id) {
+            let target_idx = tab_id
+                .and_then(|tid| set.tabs.iter().position(|t| t.id == tid))
+                .or_else(|| (saved_idx < set.tabs.len()).then_some(saved_idx));
+            if let Some(idx) = target_idx {
+                let removed = set.tabs.remove(idx);
+                match removed.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    }
+                    | TabKind::Shell { terminal: tv, .. } => {
+                        tv.read(cx).session().close();
+                    }
+                    _ => {}
+                }
+                set.secondary_tab_ids.remove(&removed.id);
+                if set.split_right_tab_id == Some(removed.id) {
+                    set.split_right_tab_id = None;
+                }
+                if set.primary_active_tab_id == Some(removed.id) {
+                    set.primary_active_tab_id = None;
+                }
+                set.rebalance_pane_groups();
+                self.tab_pty_ids.remove(&removed.id);
+                self.pinned_tab_ids.remove(&removed.id);
+                self.hibernated_tabs.remove(&removed.id);
+                self.hibernated_snapshots.remove(&removed.id);
+                self.last_tab_activity.remove(&removed.id);
+                self.save_prefs();
+                cx.notify();
+                return;
+            }
+        }
+
+        if let Some(saved) = self.prefs.session_tabs.get_mut(&session_id) {
+            if saved_idx < saved.tabs.len() {
+                let removed = saved.tabs.remove(saved_idx);
+                let pty_to_kill = match removed {
+                    SavedTabDescriptor::Agent { pty_id, .. }
+                    | SavedTabDescriptor::Shell { pty_id, .. } => pty_id,
+                    _ => None,
+                };
+                if let Some(pid) = pty_to_kill {
+                    crate::terminal::pty_host::kill_hosted_pty(self.daemon.hive_home(), &pid);
+                }
+                if saved.active_index >= saved.tabs.len() {
+                    saved.active_index = saved.tabs.len().saturating_sub(1);
+                }
+                self.save_prefs();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Launches a standalone interactive Agent CLI session tab directly inside the target (or active)
+    /// Hive Session workspace, with its official brand logo and immediate keyboard focus.
+    pub fn open_standalone_agent_tab(
+        &mut self,
+        session_id_override: Option<String>,
+        driver_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_target_hive_session_for_agent(session_id_override, cx);
+        let work_dir = self.current_work_dir();
+        let extra_dirs = self
+            .active_session()
+            .map(|s| s.effective_extra_dirs(&work_dir))
+            .unwrap_or_default();
+        let display_name = agent_display_name(driver_id);
+        let key = self.active_tab_key();
+        let existing_same = self
+            .session_tabs
+            .get(&key)
+            .map(|set| {
+                set.tabs
+                    .iter()
+                    .filter(|t| {
+                        matches!(
+                            &t.kind,
+                            TabKind::Shell {
+                                agent_driver: Some(d),
+                                ..
+                            } if d.eq_ignore_ascii_case(driver_id)
+                        )
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        let tab_title = if existing_same == 0 {
+            display_name.clone()
+        } else {
+            format!("{display_name} #{}", existing_same + 1)
+        };
+        let sid_now = self.active_session_id.clone();
+
+        match TerminalSession::spawn_standalone_agent_cli(
+            &self.daemon,
+            &sid_now,
+            driver_id,
+            None,
+            tab_title.clone(),
+            &work_dir,
+            &extra_dirs,
+            &self.prefs,
+            100,
+            30,
+        ) {
+            Ok(sess) => {
+                let hosted_pty_id = sess.pty_id().map(str::to_string);
+                let tv = self.create_terminal_view(sess, cx);
+                self.webview_host.borrow().yield_focus_to_parent();
+                let fh = tv.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
+                let id = self.alloc_tab_id();
+                self.touch_tab_activity(id);
+                if let Some(pid) = hosted_pty_id {
+                    self.tab_pty_ids.insert(id, pid);
+                }
+                let target_secondary = self.new_tab_target_secondary;
+                self.new_tab_target_secondary = false;
+                let set = self.session_tabs.entry(key).or_default();
+                set.tabs.push(WorkspaceTab {
+                    id,
+                    title: tab_title,
+                    kind: TabKind::Shell {
+                        work_dir,
+                        terminal: tv,
+                        agent_driver: Some(driver_id.to_string()),
+                        native_session_id: None,
+                        started_at: chrono::Utc::now().timestamp(),
+                    },
+                });
+                if target_secondary && set.tabs.len() >= 2 {
+                    set.assign_tab_to_secondary(id, true);
+                } else {
+                    set.primary_active_tab_id = Some(id);
+                    set.focused_pane_is_secondary = false;
+                    set.active_index = set.tabs.len() - 1;
+                    set.rebalance_pane_groups();
+                }
+                self.new_tab_menu_open = false;
+                self.pending_focus_active_pane = false;
+                self.save_prefs();
+                self.set_toast(format!("已新建 {display_name} 智能体会话"), false, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.set_toast(format!("启动 {display_name} 会话失败: {err}"), true, cx);
+            }
+        }
+    }
+
+    /// Executes the top match when pressing Enter inside the top-bar `+` popover search box.
+    pub fn execute_new_tab_search_first_match(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let q = self.new_tab_search_input.read(cx).text().trim().to_string();
+        let q_lower = q.to_lowercase();
+        let home_dir = std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let installed_agents: Vec<_> = discover_all_agents(&self.prefs, &home_dir)
+            .into_iter()
+            .filter(|a| a.installed && a.enabled)
+            .collect();
+
+        if q.is_empty() {
+            if let Some(first) = installed_agents.first() {
+                self.open_standalone_agent_tab(None, first.id, window, cx);
+            } else {
+                self.new_tab_menu_open = false;
+                self.open_shell_tab(None, None, window, cx);
+            }
+            return;
+        }
+
+        // 1. Direct URL input
+        let looks_like_url = q_lower.starts_with("http://")
+            || q_lower.starts_with("https://")
+            || q_lower.starts_with("localhost:")
+            || q_lower.starts_with("127.0.0.1:")
+            || (!q.contains(' ')
+                && (q_lower.ends_with(".com")
+                    || q_lower.ends_with(".org")
+                    || q_lower.ends_with(".io")
+                    || q_lower.ends_with(".dev")
+                    || q_lower.ends_with(".ai")));
+        if looks_like_url {
+            self.new_tab_menu_open = false;
+            let is_pdf = q_lower.ends_with(".pdf");
+            self.open_web_tab(q, None, is_pdf, cx);
+            return;
+        }
+
+        // 2. Matching installed agent
+        if let Some(agent) = installed_agents.iter().find(|a| {
+            a.display_name.to_lowercase().contains(&q_lower)
+                || a.id.to_lowercase().contains(&q_lower)
+                || a.detect_cmd.to_lowercase().contains(&q_lower)
+        }) {
+            let drv = agent.id;
+            self.open_standalone_agent_tab(None, drv, window, cx);
+            return;
+        }
+
+        // 3. Matching open tab
+        let key = self.active_tab_key();
+        if let Some(tab_idx) = self.session_tabs.get(&key).and_then(|set| {
+            set.tabs
+                .iter()
+                .position(|t| t.title.to_lowercase().contains(&q_lower))
+        }) {
+            self.new_tab_menu_open = false;
+            self.activate_tab(tab_idx, window, cx);
+            return;
+        }
+
+        // 4. Matching agent history entry
+        if let Some(entry) = self
+            .agent_history
+            .iter()
+            .find(|e| {
+                e.title.to_lowercase().contains(&q_lower)
+                    || e.project_name.to_lowercase().contains(&q_lower)
+                    || e.session_id.to_lowercase().contains(&q_lower)
+            })
+            .cloned()
+        {
+            self.new_tab_menu_open = false;
+            self.resume_agent_history_entry(entry, false, window, cx);
+            return;
+        }
+
+        // 5. Matching workspace file
+        let work_dir = self.current_work_dir();
+        if let Some(file_entry) =
+            scan_file_tree_for_search(Path::new(&work_dir), &q, self.show_hidden_files)
+                .into_iter()
+                .find(|e| !e.is_dir)
+        {
+            self.new_tab_menu_open = false;
+            self.open_file_tab(work_dir, file_entry.rel_path, cx);
+            return;
+        }
+
+        self.new_tab_menu_open = false;
+        self.focus_active_center_pane(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_shell_tab(
+        &mut self,
+        work_dir_override: Option<String>,
+        initial_cmd: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let work_dir = work_dir_override.unwrap_or_else(|| self.current_work_dir());
+        let folder = Path::new(&work_dir)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "shell".to_string());
+
+        match TerminalSession::spawn_shell_hosted(
+            Some(self.daemon.hive_home()),
+            &work_dir,
+            100,
+            30,
+        ) {
+            Ok(sess) => {
+                let hosted_pty_id = sess.pty_id().map(str::to_string);
+                if let Some(cmd) = initial_cmd {
+                    sess.send_command_line(&cmd);
+                }
+                let tv = self.create_terminal_view(sess, cx);
+                self.webview_host.borrow().yield_focus_to_parent();
+                let fh = tv.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
+                let id = self.alloc_tab_id();
+                self.touch_tab_activity(id);
+                if let Some(pid) = hosted_pty_id {
+                    self.tab_pty_ids.insert(id, pid);
+                }
+                let target_secondary = self.new_tab_target_secondary;
+                self.new_tab_target_secondary = false;
+                let key = self.active_tab_key();
+                let set = self.session_tabs.entry(key).or_default();
+                set.tabs.push(WorkspaceTab {
+                    id,
+                    title: format!("Shell: {folder}"),
+                    kind: TabKind::Shell {
+                        work_dir,
+                        terminal: tv,
+                        agent_driver: None,
+                        native_session_id: None,
+                        started_at: chrono::Utc::now().timestamp(),
+                    },
+                });
+                if target_secondary && set.tabs.len() >= 2 {
+                    set.assign_tab_to_secondary(id, true);
+                } else {
+                    set.primary_active_tab_id = Some(id);
+                    set.focused_pane_is_secondary = false;
+                    set.active_index = set.tabs.len() - 1;
+                    set.rebalance_pane_groups();
+                }
+                self.save_prefs();
+                cx.notify();
+            }
+            Err(err) => {
+                self.set_toast(format!("打开 Shell 失败: {err}"), true, cx);
+            }
+        }
+    }
+
+    /// Splits a new terminal into the independent RIGHT split pane group, inheriting the source
+    /// tab's working directory (or current session work dir).
+    pub fn split_terminal_right_from_tab(
+        &mut self,
+        source_tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.active_tab_key();
+        let source_work_dir = self
+            .session_tabs
+            .get(&key)
+            .and_then(|set| set.tabs.iter().find(|t| t.id == source_tab_id))
+            .and_then(|tab| match &tab.kind {
+                TabKind::AgentCli {
+                    terminal: Some(tv), ..
+                } => Some(tv.read(cx).session().work_dir.clone()),
+                TabKind::Shell { work_dir, .. } => Some(work_dir.clone()),
+                TabKind::FilePreview { root_dir, .. } => Some(root_dir.clone()),
+                TabKind::Diff { work_dir, .. } => Some(work_dir.clone()),
+                _ => None,
+            })
+            .filter(|d| !d.trim().is_empty() && Path::new(d).is_dir());
+
+        self.new_tab_target_secondary = true;
+        self.open_shell_tab(source_work_dir, None, window, cx);
+    }
+
+    /// Reads an image from the macOS system clipboard, saves it under `~/.hive/pasted-images/`,
+    /// pastes its escaped path into the target live terminal, and records it in `pasted_terminal_images`.
+    pub fn paste_clipboard_image_into_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let key = self.active_tab_key();
+        let target_sess = self
+            .session_tabs
+            .get(&key)
+            .and_then(|set| set.tabs.iter().find(|t| t.id == tab_id))
+            .and_then(|tab| match &tab.kind {
+                TabKind::AgentCli {
+                    terminal: Some(tv), ..
+                }
+                | TabKind::Shell { terminal: tv, .. } => Some(tv.read(cx).session().clone()),
+                _ => None,
+            });
+        let Some(sess) = target_sess else {
+            self.set_toast("当前标签页未连接活动终端", true, cx);
+            return;
+        };
+        if let Some(saved) = crate::terminal::try_save_clipboard_image_to_disk() {
+            let path_str = saved.to_string_lossy().to_string();
+            let escaped = crate::terminal::shell_escape_path_for_terminal(&path_str);
+            sess.paste_text(&format!("{escaped} "));
+            let list = self.pasted_terminal_images.entry(tab_id).or_default();
+            list.retain(|p| p != &path_str);
+            list.insert(0, path_str.clone());
+            if list.len() > 24 {
+                list.truncate(24);
+            }
+            let fname = Path::new(&path_str)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or(path_str);
+            self.set_toast(format!("已从剪贴板粘贴图片: {fname}"), false, cx);
+            cx.notify();
+        } else {
+            self.set_toast("系统剪贴板中未检测到图片，截图后按 ⌘V 即可粘贴", false, cx);
+        }
+    }
+
+    /// Inserts an already-recorded image path back into the specified terminal tab.
+    pub fn reinsert_pasted_image_into_tab(
+        &mut self,
+        tab_id: u64,
+        image_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.active_tab_key();
+        let target_sess = self
+            .session_tabs
+            .get(&key)
+            .and_then(|set| set.tabs.iter().find(|t| t.id == tab_id))
+            .and_then(|tab| match &tab.kind {
+                TabKind::AgentCli {
+                    terminal: Some(tv), ..
+                }
+                | TabKind::Shell { terminal: tv, .. } => Some(tv.read(cx).session().clone()),
+                _ => None,
+            });
+        if let Some(sess) = target_sess {
+            let escaped = crate::terminal::shell_escape_path_for_terminal(image_path);
+            sess.paste_text(&format!("{escaped} "));
+            self.pasted_images_popover_tab = None;
+            self.pending_focus_active_pane = true;
+            self.set_toast("已重新插入图片路径到终端", false, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn close_tab_by_id(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let key = self.active_tab_key();
+        let idx = self
+            .session_tabs
+            .get(&key)
+            .and_then(|set| set.tabs.iter().position(|t| t.id == tab_id));
+        if let Some(i) = idx {
+            self.close_tab_at(i, cx);
+        }
+    }
+
+    pub fn run_quick_command(&mut self, cmd: &QuickCommand, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_commands_open = false;
+        let key = self.active_tab_key();
+        // If current active tab is a live Shell terminal, send directly to it; otherwise spawn a new Shell in current worktree!
+        if let Some(set) = self.session_tabs.get(&key) {
+            if let Some(tab) = set.active_tab() {
+                if let TabKind::Shell { terminal, .. } = &tab.kind {
+                    let sess = terminal.read(cx).session().clone();
+                    if sess.is_alive() {
+                        sess.send_command_line(&cmd.command);
+                        let fh = terminal.read(cx).focus_handle(cx);
+                        window.focus(&fh, cx);
+                        self.set_toast(format!("已执行: {}", cmd.label), false, cx);
+                        return;
+                    }
+                }
+            }
+        }
+        self.open_shell_tab(None, Some(cmd.command.clone()), window, cx);
+        self.set_toast(format!("已在新 Shell 中执行: {}", cmd.label), false, cx);
+    }
+
+    pub fn open_file_tab(&mut self, root_dir: String, rel_path: String, cx: &mut Context<Self>) {
+        // Strictly validate workspace boundary (rejects `..`, absolute paths, NUL, and escaping symlinks)
+        // for ALL file types including `.pdf` before resolving URLs or reading content.
+        let (safe_abs, norm_rel) =
+            match crate::fs_browser::resolve_safe_path(Path::new(&root_dir), &rel_path) {
+                Ok(v) => v,
+                Err(_) => {
+                    self.set_toast("拒绝访问：文件路径越出工作区根目录", true, cx);
+                    return;
+                }
+            };
+
+        let ext = safe_abs
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+
+        // `.pdf` files open cleanly in an on-demand wry Child WebView PDF Tab!
+        if ext == "pdf" {
+            let url = file_path_to_url(&safe_abs);
+            let title = safe_abs
+                .file_name()
+                .map(|s| format!("PDF: {}", s.to_string_lossy()))
+                .unwrap_or_else(|| "PDF 预览".to_string());
+            self.open_web_tab(url, Some(title), true, cx);
+            return;
+        }
+
+        let key = self.active_tab_key();
+        if let Some(set) = self.session_tabs.get_mut(&key) {
+            if let Some(pos) = set.tabs.iter().position(|t| {
+                matches!(&t.kind, TabKind::FilePreview { root_dir: r, rel_path: p, .. } if r == &root_dir && p == &norm_rel)
+            }) {
+                let tid = set.tabs[pos].id;
+                if set.secondary_tab_ids.contains(&tid) || set.split_right_tab_id == Some(tid) {
+                    set.secondary_tab_ids.insert(tid);
+                    set.split_right_tab_id = Some(tid);
+                    set.focused_pane_is_secondary = true;
+                } else {
+                    set.primary_active_tab_id = Some(tid);
+                    set.focused_pane_is_secondary = false;
+                }
+                set.active_index = pos;
+                set.rebalance_pane_groups();
+                self.new_tab_target_secondary = false;
+                cx.notify();
+                return;
+            }
+        }
+
+        let content = load_file_preview(Path::new(&root_dir), &norm_rel, &self.palette);
+        let title = safe_abs
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| norm_rel.clone());
+        let id = self.alloc_tab_id();
+        let editor = self.create_editor_for_file_preview(
+            id,
+            &root_dir,
+            &norm_rel,
+            &ext,
+            &content,
+            cx,
+        );
+        let target_secondary = self.new_tab_target_secondary;
+        self.new_tab_target_secondary = false;
+        let set = self.session_tabs.entry(key).or_default();
+        set.tabs.push(WorkspaceTab {
+            id,
+            title,
+            kind: TabKind::FilePreview {
+                root_dir,
+                rel_path: norm_rel,
+                ext,
+                content,
+                editor,
+                is_dirty: false,
+                image_zoom: 1.0,
+                markdown_raw: false,
+                markdown_mode: MarkdownViewMode::Reading,
+                markdown_toc_open: true,
+            },
+        });
+        if target_secondary && set.tabs.len() >= 2 {
+            set.assign_tab_to_secondary(id, true);
+        } else {
+            set.primary_active_tab_id = Some(id);
+            set.focused_pane_is_secondary = false;
+            set.active_index = set.tabs.len() - 1;
+            set.rebalance_pane_groups();
+        }
+        self.save_prefs();
+        cx.notify();
+    }
+
+    fn create_editor_for_file_preview(
+        &self,
+        tab_id: u64,
+        root_dir: &str,
+        rel_path: &str,
+        ext: &str,
+        content: &FilePreviewContent,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<CodeEditorView>> {
+        let initial_text = match content {
+            FilePreviewContent::Code {
+                raw_text,
+                truncated: false,
+                ..
+            } => raw_text.as_str(),
+            FilePreviewContent::Markdown {
+                raw_text,
+                truncated: false,
+                ..
+            } => raw_text.as_str(),
+            _ => return None,
+        };
+        let pal = self.palette;
+        let ext_owned = ext.to_string();
+        let ed = cx.new(|cx| CodeEditorView::new(initial_text, ext_owned, pal, cx));
+        let rd_owned = root_dir.to_string();
+        let rp_owned = rel_path.to_string();
+        cx.subscribe(&ed, move |this, entity, ev: &CodeEditorEvent, cx| match ev {
+            CodeEditorEvent::Changed { is_dirty } => {
+                let latest_text = entity.read(cx).text().to_string();
+                let pal_now = this.palette;
+                for set in this.session_tabs.values_mut() {
+                    for tab in &mut set.tabs {
+                        if tab.id == tab_id {
+                            if let TabKind::FilePreview {
+                                content,
+                                is_dirty: dirty_slot,
+                                ..
+                            } = &mut tab.kind
+                            {
+                                *dirty_slot = *is_dirty;
+                                match content {
+                                    FilePreviewContent::Code { raw_text, .. } => {
+                                        *raw_text = latest_text.clone();
+                                    }
+                                    FilePreviewContent::Markdown { raw_text, doc, .. } => {
+                                        *raw_text = latest_text.clone();
+                                        let ws_root = Path::new(&rd_owned);
+                                        let doc_abs = ws_root.join(&rp_owned);
+                                        *doc = parse_markdown_document(
+                                            &latest_text,
+                                            Some(ws_root),
+                                            doc_abs.parent(),
+                                            &pal_now,
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            CodeEditorEvent::SaveRequested => {
+                this.save_file_tab_by_id(tab_id, cx);
+            }
+        })
+        .detach();
+        Some(ed)
+    }
+
+    pub fn save_file_tab_by_id(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let mut target: Option<(String, String, Entity<CodeEditorView>)> = None;
+        for set in self.session_tabs.values() {
+            for tab in &set.tabs {
+                if tab.id == tab_id {
+                    if let TabKind::FilePreview {
+                        root_dir,
+                        rel_path,
+                        editor: Some(ed),
+                        ..
+                    } = &tab.kind
+                    {
+                        target = Some((root_dir.clone(), rel_path.clone(), ed.clone()));
+                    }
+                }
+            }
+        }
+        let Some((root_dir, rel_path, ed)) = target else {
+            return;
+        };
+        let (safe_abs, _) =
+            match crate::fs_browser::resolve_safe_path(Path::new(&root_dir), &rel_path) {
+                Ok(v) => v,
+                Err(_) => {
+                    self.set_toast("保存失败：文件路径越出工作区根目录", true, cx);
+                    return;
+                }
+            };
+        let text = ed.read(cx).text().to_string();
+        if let Err(err) = std::fs::write(&safe_abs, text.as_bytes()) {
+            self.set_toast(format!("保存失败: {err}"), true, cx);
+            return;
+        }
+        ed.update(cx, |e, cx| e.mark_saved(cx));
+        for set in self.session_tabs.values_mut() {
+            for tab in &mut set.tabs {
+                if tab.id == tab_id {
+                    if let TabKind::FilePreview { is_dirty, .. } = &mut tab.kind {
+                        *is_dirty = false;
+                    }
+                }
+            }
+        }
+        let work_dir = self.current_work_dir();
+        self.git_context = self.daemon.git_context(
+            &self.active_session_id,
+            &self.active_member_name,
+            &work_dir,
+            true,
+        );
+        self.set_toast(format!("已保存 {rel_path}"), false, cx);
+        cx.notify();
+    }
+
+    pub fn save_active_file_tab(&mut self, cx: &mut Context<Self>) {
+        let key = self.active_tab_key();
+        let active_id = self.session_tabs.get(&key).and_then(|s| {
+            let primary = s.active_tab().and_then(|t| match &t.kind {
+                TabKind::FilePreview {
+                    editor: Some(_), ..
+                } => Some(t.id),
+                _ => None,
+            });
+            if primary.is_some() {
+                return primary;
+            }
+            s.resolved_split_right_index()
+                .and_then(|idx| s.tabs.get(idx))
+                .and_then(|t| match &t.kind {
+                    TabKind::FilePreview {
+                        editor: Some(_), ..
+                    } => Some(t.id),
+                    _ => None,
+                })
+        });
+        if let Some(tid) = active_id {
+            self.save_file_tab_by_id(tid, cx);
+        }
+    }
+
+    pub fn open_diff_tab(&mut self, work_dir: String, rel_path: String, cx: &mut Context<Self>) {
+        // Reject lexical path traversal or absolute paths in Git diff requests.
+        let trimmed = rel_path.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || Path::new(trimmed).is_absolute()
+            || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            self.set_toast("拒绝访问：Diff 路径非法", true, cx);
+            return;
+        }
+        let raw_diff = inspect_file_diff(&work_dir, trimmed);
+        let lines = parse_diff_lines(&raw_diff);
+        let key = self.active_tab_key();
+
+        if let Some(set) = self.session_tabs.get_mut(&key) {
+            if let Some(pos) = set.tabs.iter().position(|t| {
+                matches!(&t.kind, TabKind::Diff { work_dir: w, rel_path: p, .. } if w == &work_dir && p == &rel_path)
+            }) {
+                if let TabKind::Diff {
+                    raw_diff: rd,
+                    lines: ls,
+                    ..
+                } = &mut set.tabs[pos].kind
+                {
+                    *rd = raw_diff;
+                    *ls = lines;
+                }
+                let tid = set.tabs[pos].id;
+                if set.secondary_tab_ids.contains(&tid) || set.split_right_tab_id == Some(tid) {
+                    set.secondary_tab_ids.insert(tid);
+                    set.split_right_tab_id = Some(tid);
+                    set.focused_pane_is_secondary = true;
+                } else {
+                    set.primary_active_tab_id = Some(tid);
+                    set.focused_pane_is_secondary = false;
+                }
+                set.active_index = pos;
+                set.rebalance_pane_groups();
+                self.new_tab_target_secondary = false;
+                cx.notify();
+                return;
+            }
+        }
+
+        let title = format!(
+            "{} (Diff)",
+            Path::new(&rel_path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| rel_path.clone())
+        );
+        let id = self.alloc_tab_id();
+        let target_secondary = self.new_tab_target_secondary;
+        self.new_tab_target_secondary = false;
+        let set = self.session_tabs.entry(key).or_default();
+        set.tabs.push(WorkspaceTab {
+            id,
+            title,
+            kind: TabKind::Diff {
+                work_dir,
+                rel_path,
+                raw_diff,
+                lines,
+            },
+        });
+        if target_secondary && set.tabs.len() >= 2 {
+            set.assign_tab_to_secondary(id, true);
+        } else {
+            set.primary_active_tab_id = Some(id);
+            set.focused_pane_is_secondary = false;
+            set.active_index = set.tabs.len() - 1;
+            set.rebalance_pane_groups();
+        }
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub fn open_web_tab(
+        &mut self,
+        raw_url: String,
+        title_override: Option<String>,
+        is_pdf: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let url = normalize_web_url(&raw_url);
+        let title = title_override.unwrap_or_else(|| {
+            url::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_string()))
+                .unwrap_or_else(|| "网页浏览".to_string())
+        });
+        let p = self.palette;
+        let u_clone = url.clone();
+        let url_input = cx.new(|cx| TextField::new("输入网址...", p, cx).with_initial_value(u_clone));
+        let tab_id = self.alloc_tab_id();
+
+        cx.subscribe(&url_input, move |this, _, ev: &TextFieldEvent, cx| {
+            if let TextFieldEvent::Submit(new_url) = ev {
+                let normalized = normalize_web_url(new_url);
+                let key = this.active_tab_key();
+                if let Some(set) = this.session_tabs.get_mut(&key) {
+                    for tab in &mut set.tabs {
+                        if tab.id == tab_id {
+                            if let TabKind::Web { url, .. } = &mut tab.kind {
+                                *url = normalized.clone();
+                            }
+                            if let Ok(parsed) = url::Url::parse(&normalized) {
+                                if let Some(host) = parsed.host_str() {
+                                    tab.title = host.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+                this.webview_host.borrow_mut().navigate(&normalized);
+                this.save_prefs();
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let target_secondary = self.new_tab_target_secondary;
+        self.new_tab_target_secondary = false;
+        let key = self.active_tab_key();
+        let set = self.session_tabs.entry(key).or_default();
+        set.tabs.push(WorkspaceTab {
+            id: tab_id,
+            title,
+            kind: TabKind::Web {
+                url,
+                is_pdf,
+                url_input,
+            },
+        });
+        if target_secondary && set.tabs.len() >= 2 {
+            set.assign_tab_to_secondary(tab_id, true);
+        } else {
+            set.primary_active_tab_id = Some(tab_id);
+            set.focused_pane_is_secondary = false;
+            set.active_index = set.tabs.len() - 1;
+            set.rebalance_pane_groups();
+        }
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub fn close_tab_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        let key = self.active_tab_key();
+        if let Some(tid) = self
+            .session_tabs
+            .get(&key)
+            .and_then(|s| s.tabs.get(index))
+            .map(|t| t.id)
+        {
+            if self.pinned_tab_ids.contains(&tid) {
+                self.set_toast("该标签页已固定，右键取消固定后再关闭", false, cx);
+                return;
+            }
+        }
+        self.force_close_tab_at(index, cx);
+    }
+
+    pub fn force_close_tab_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        let key = self.active_tab_key();
+        let mut removed_id: Option<u64> = None;
+        if let Some(set) = self.session_tabs.get_mut(&key) {
+            if index < set.tabs.len() {
+                let removed = set.tabs.remove(index);
+                removed_id = Some(removed.id);
+                match removed.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    }
+                    | TabKind::Shell { terminal: tv, .. } => {
+                        tv.read(cx).session().close();
+                    }
+                    _ => {}
+                }
+                if index < set.active_index {
+                    set.active_index = set.active_index.saturating_sub(1);
+                }
+                set.secondary_tab_ids.remove(&removed.id);
+                if set.split_right_tab_id == Some(removed.id) {
+                    set.split_right_tab_id = None;
+                }
+                if set.primary_active_tab_id == Some(removed.id) {
+                    set.primary_active_tab_id = None;
+                }
+                set.rebalance_pane_groups();
+            }
+        }
+        if let Some(rid) = removed_id {
+            self.tab_pty_ids.remove(&rid);
+            self.pinned_tab_ids.remove(&rid);
+            self.hibernated_tabs.remove(&rid);
+            self.hibernated_snapshots.remove(&rid);
+            self.last_tab_activity.remove(&rid);
+            self.pasted_terminal_images.remove(&rid);
+            if self.pasted_images_popover_tab == Some(rid) {
+                self.pasted_images_popover_tab = None;
+            }
+        }
+        // Destroy wry Child WebView immediately if zero Web/PDF tabs remain across all sessions!
+        if !self.has_any_web_tabs() {
+            self.webview_host.borrow_mut().destroy();
+        }
+        self.pending_focus_active_pane = true;
+        self.save_prefs();
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn close_active_tab(&mut self, cx: &mut Context<Self>) {
+        let key = self.active_tab_key();
+        let idx = self.session_tabs.get(&key).map(|s| s.active_index);
+        if let Some(i) = idx {
+            self.close_tab_at(i, cx);
+        }
+    }
+
+    pub fn close_active_tab_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.active_tab_key();
+        let target_idx = self.session_tabs.get(&key).and_then(|set| {
+            let right_widget_focused = set
+                .resolved_split_right_index()
+                .and_then(|sec_idx| set.tabs.get(sec_idx))
+                .is_some_and(|tab| match &tab.kind {
+                    TabKind::FilePreview {
+                        editor: Some(ed), ..
+                    } => ed.read(cx).focus_handle(cx).is_focused(window),
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    }
+                    | TabKind::Shell { terminal: tv, .. } => {
+                        tv.read(cx).focus_handle(cx).is_focused(window)
+                    }
+                    TabKind::Web { url_input, .. } => {
+                        url_input.read(cx).focus_handle(cx).is_focused(window)
+                    }
+                    _ => false,
+                });
+            set.resolve_cmd_w_target_index(right_widget_focused)
+        });
+        if let Some(idx) = target_idx {
+            self.close_tab_at(idx, cx);
+        }
+        self.pending_focus_active_pane = false;
+        self.focus_active_center_pane(window, cx);
+    }
+
+    pub fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.webview_host.borrow().yield_focus_to_parent();
+        let key = self.active_tab_key();
+        let mut agent_tab_member: Option<String> = None;
+        let mut activated_tid: Option<u64> = None;
+        if let Some(set) = self.session_tabs.get_mut(&key) {
+            if index < set.tabs.len() {
+                let tid = set.tabs[index].id;
+                let is_secondary = set.secondary_tab_ids.contains(&tid)
+                    || set.split_right_tab_id == Some(tid);
+                if is_secondary {
+                    set.secondary_tab_ids.insert(tid);
+                    set.split_right_tab_id = Some(tid);
+                    set.focused_pane_is_secondary = true;
+                } else {
+                    set.primary_active_tab_id = Some(tid);
+                    set.focused_pane_is_secondary = false;
+                }
+                set.active_index = index;
+                set.rebalance_pane_groups();
+                if let Some(tab) = set.tabs.get(index) {
+                    activated_tid = Some(tab.id);
+                    match &tab.kind {
+                        TabKind::AgentCli {
+                            member_name,
+                            terminal,
+                            ..
+                        } => {
+                            agent_tab_member = Some(member_name.clone());
+                            if let Some(tv) = terminal {
+                                tv.read(cx).session().touch_activity();
+                                let fh = tv.read(cx).focus_handle(cx);
+                                window.focus(&fh, cx);
+                            }
+                        }
+                        TabKind::Shell { terminal: tv, .. } => {
+                            tv.read(cx).session().touch_activity();
+                            let fh = tv.read(cx).focus_handle(cx);
+                            window.focus(&fh, cx);
+                        }
+                        TabKind::FilePreview {
+                            editor: Some(ed), ..
+                        } => {
+                            let fh = ed.read(cx).focus_handle(cx);
+                            window.focus(&fh, cx);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(tid) = activated_tid {
+            self.touch_tab_activity(tid);
+        }
+
+        if let Some(member_name) = agent_tab_member {
+            if sync_active_member_for_tab(
+                &mut self.active_member_name,
+                &mut self.plan_focused,
+                &member_name,
+            ) && !self.active_session_id.is_empty()
+            {
+                self.turn_events = self
+                    .daemon
+                    .turn_events(&self.active_session_id, &self.active_member_name, 120)
+                    .unwrap_or_default();
+                let work_dir = self.current_work_dir();
+                self.git_context = self.daemon.git_context(
+                    &self.active_session_id,
+                    &self.active_member_name,
+                    &work_dir,
+                    true,
+                );
+                self.rescan_explorer_entries(cx);
+            }
+        }
+        if self.find_bar_open {
+            self.find_match_index = 0;
+            self.sync_active_find_view(cx);
+        }
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub fn has_any_web_tabs(&self) -> bool {
+        self.session_tabs.values().any(|s| {
+            s.tabs
+                .iter()
+                .any(|t| matches!(t.kind, TabKind::Web { .. }))
+        })
+    }
+
+    pub fn active_web_tab_url(&self) -> Option<String> {
+        let key = self.active_tab_key();
+        let set = self.session_tabs.get(&key)?;
+        if let Some(TabKind::Web { url, .. }) = set.active_tab().map(|t| &t.kind) {
+            return Some(url.clone());
+        }
+        if let Some(sec_idx) = set.resolved_split_right_index() {
+            if let Some(TabKind::Web { url, .. }) = set.tabs.get(sec_idx).map(|t| &t.kind) {
+                return Some(url.clone());
+            }
+        }
+        None
+    }
+
+    pub fn open_modal(&mut self, modal: ModalState, cx: &mut Context<Self>) {
+        // Hard invariant: hide any active wry Child WebView immediately so GPUI modals are NEVER occluded!
+        self.webview_host.borrow_mut().hide();
+        self.quick_commands_open = false;
+        self.terminal_link_popover = None;
+        self.new_tab_menu_open = false;
+        self.context_menu = None;
+        self.modal = Some(modal);
+        cx.notify();
+    }
+
+    pub fn close_modal(&mut self, cx: &mut Context<Self>) {
+        self.modal = None;
+        self.pending_project_target_group_id = None;
+        self.pending_focus_active_pane = true;
+        cx.notify();
+    }
+
+    pub fn add_project_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        self.add_project_folder_dialog_with_group(None, cx);
+    }
+
+    pub fn add_project_folder_dialog_with_group(
+        &mut self,
+        target_group_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.webview_host.borrow_mut().hide();
+        self.pending_project_target_group_id = target_group_id;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = rx.await.ok().and_then(|r| r.ok()).flatten();
+            let _ = this.update(cx, |app, cx| {
+                if let Some(dir) = picked.and_then(|paths| paths.into_iter().next()) {
+                    let path_str = dir.to_string_lossy().to_string();
+                    app.add_project_path(path_str, cx);
+                } else {
+                    app.pending_project_target_group_id = None;
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn preferred_installed_driver(&self) -> String {
+        let installed = crate::workspace::settings_view::discover_installed_agent_clis();
+        for pref in ["agy", "claude", "codex"] {
+            if installed.iter().any(|c| c.name == pref && c.installed) {
+                return pref.to_string();
+            }
+        }
+        installed
+            .iter()
+            .find(|c| c.installed)
+            .map(|c| c.name.to_string())
+            .unwrap_or_else(|| "agy".to_string())
+    }
+
+    pub fn add_project_path(&mut self, path: String, cx: &mut Context<Self>) {
+        let norm = std::fs::canonicalize(&path)
+            .unwrap_or_else(|_| PathBuf::from(&path))
+            .to_string_lossy()
+            .to_string();
+
+        // If project already has an active session, simply jump straight into it.
+        let existing_sid = self
+            .sessions
+            .iter()
+            .find(|s| paths_refer_same_dir(&s.repo_root, &norm))
+            .map(|s| s.id.clone());
+        if let Some(sid) = existing_sid {
+            if !self.prefs.pinned_projects.contains(&norm) {
+                self.prefs.pinned_projects.push(norm.clone());
+            }
+            self.prefs.hidden_projects.retain(|h| h != &norm);
+            if let Some(gid) = self.pending_project_target_group_id.take() {
+                if let Some(g) = self.prefs.project_groups.iter_mut().find(|g| g.id == gid) {
+                    g.collapsed = false;
+                }
+                self.assign_project_to_group(&norm, Some(&gid), cx);
+            }
+            self.selected_project_root = norm.clone();
+            self.collapsed_projects
+                .retain(|p| !paths_refer_same_dir(p, &norm));
+            self.save_prefs();
+            self.select_session(sid, cx);
+            self.set_toast(
+                format!("已打开项目 {}", self.project_display_name(&norm)),
+                false,
+                cx,
+            );
+            return;
+        }
+
+        // Standalone single Git repo (e.g. `skj-action`): never treat internal folders as sub-repos.
+        if Path::new(&norm).join(".git").exists() {
+            self.finalize_add_project(norm, None, Vec::new(), cx);
+            return;
+        }
+
+        // Non-Git outer multi-folder directory: if 2+ child folders/Git repos exist, open the
+        // unified multi-select modal so the user can pick specific sub-repos/folders (or Select All).
+        let entries = self.daemon.scan_child_entries(&norm);
+        if entries.len() >= 2 {
+            self.open_import_project_modal(norm, entries, cx);
+        } else {
+            self.finalize_add_project(norm, None, entries, cx);
+        }
+    }
+
+    pub fn open_import_project_modal(
+        &mut self,
+        dir: String,
+        entries: Vec<SubRepoSpec>,
+        cx: &mut Context<Self>,
+    ) {
+        let p = self.palette;
+        let folder_name = Path::new(&dir)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| dir.clone());
+        let name_input =
+            cx.new(|cx| TextField::new("项目名称", p, cx).with_initial_value(folder_name));
+        let parent_dir_input =
+            cx.new(|cx| TextField::new("项目目录", p, cx).with_initial_value(dir.clone()));
+        let sub_filter_input = cx.new(|cx| TextField::new("筛选子目录或 Git 仓库...", p, cx));
+        let has_git_child = entries.iter().any(|e| e.is_git);
+        let sub_entries: Vec<SubRepoSelection> = entries
+            .into_iter()
+            .map(|spec| SubRepoSelection {
+                selected: if has_git_child { spec.is_git } else { true },
+                isolate_write: false,
+                spec,
+            })
+            .collect();
+        self.open_modal(
+            ModalState::CreateProject {
+                import_dir: Some(dir.clone()),
+                name_input,
+                parent_dir_input,
+                init_git: false,
+                scanned_dir: dir,
+                sub_entries,
+                sub_filter_input,
+            },
+            cx,
+        );
+    }
+
+    pub fn finalize_add_project(
+        &mut self,
+        path: String,
+        custom_alias: Option<String>,
+        selected_sub_repos: Vec<SubRepoSpec>,
+        cx: &mut Context<Self>,
+    ) {
+        let norm = std::fs::canonicalize(&path)
+            .unwrap_or_else(|_| PathBuf::from(&path))
+            .to_string_lossy()
+            .to_string();
+        if !self.prefs.pinned_projects.contains(&norm) {
+            self.prefs.pinned_projects.push(norm.clone());
+        }
+        self.prefs.hidden_projects.retain(|h| h != &norm);
+        if let Some(alias) = custom_alias {
+            let trimmed = alias.trim();
+            let raw_name = Path::new(&norm)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !trimmed.is_empty() && trimmed != raw_name {
+                self.prefs
+                    .project_aliases
+                    .insert(norm.clone(), trimmed.to_string());
+            }
+        }
+        if selected_sub_repos.is_empty() {
+            self.prefs.project_sub_dirs.remove(&norm);
+        } else {
+            self.prefs.project_sub_dirs.insert(
+                norm.clone(),
+                selected_sub_repos.iter().map(|s| s.path.clone()).collect(),
+            );
+        }
+        self.selected_project_root = norm.clone();
+        self.collapsed_projects
+            .retain(|p| !paths_refer_same_dir(p, &norm));
+        if let Some(gid) = self.pending_project_target_group_id.take() {
+            if let Some(g) = self.prefs.project_groups.iter_mut().find(|g| g.id == gid) {
+                g.collapsed = false;
+            }
+            self.assign_project_to_group(&norm, Some(&gid), cx);
+        }
+        self.save_prefs();
+
+        let existing_sid = self
+            .sessions
+            .iter()
+            .find(|s| paths_refer_same_dir(&s.repo_root, &norm))
+            .map(|s| s.id.clone());
+        if let Some(sid) = existing_sid {
+            self.select_session(sid, cx);
+            self.set_toast(
+                format!("已打开项目 {}", self.project_display_name(&norm)),
+                false,
+                cx,
+            );
+            return;
+        }
+
+        let folder_name = self.project_display_name(&norm);
+        let default_drv = self.preferred_installed_driver();
+        match self.daemon.create_session_ext(
+            &folder_name,
+            &norm,
+            &default_drv,
+            "",
+            "solo",
+            &selected_sub_repos,
+        ) {
+            Ok(res) => {
+                if let Ok(list) = self.daemon.list_sessions() {
+                    self.sessions = list;
+                }
+                let sid = res.session.id.clone();
+                let first_member = res
+                    .members
+                    .first()
+                    .map(|m| m.name.clone())
+                    .unwrap_or(default_drv);
+                self.select_session(sid.clone(), cx);
+                self.pending_auto_launch = Some((sid, first_member));
+                let suffix = if selected_sub_repos.is_empty() {
+                    String::new()
+                } else {
+                    format!("（已关联 {} 项）", selected_sub_repos.len())
+                };
+                self.set_toast(
+                    format!("已导入项目 {folder_name}{suffix} 并启动原生会话"),
+                    false,
+                    cx,
+                );
+            }
+            Err(_) => {
+                self.git_context = self.daemon.git_context("", "", &norm, true);
+                self.rescan_explorer_entries(cx);
+                self.set_toast(format!("已添加项目 {folder_name}"), false, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn count_project_open_terminals(&self, repo_root: &str, cx: &Context<Self>) -> usize {
+        let norm = std::fs::canonicalize(repo_root)
+            .unwrap_or_else(|_| PathBuf::from(repo_root))
+            .to_string_lossy()
+            .to_string();
+        let session_ids: HashSet<String> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                std::fs::canonicalize(&s.repo_root)
+                    .unwrap_or_else(|_| PathBuf::from(&s.repo_root))
+                    .to_string_lossy()
+                    == norm
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        let mut count = 0usize;
+        for sid in &session_ids {
+            if let Some(set) = self.session_tabs.get(sid) {
+                for tab in &set.tabs {
+                    match &tab.kind {
+                        TabKind::Shell { terminal: tv, .. }
+                        | TabKind::AgentCli {
+                            terminal: Some(tv), ..
+                        } => {
+                            if tv.read(cx).session().is_alive() {
+                                count += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    pub fn confirm_remove_project(&mut self, repo_root: &str, cx: &mut Context<Self>) {
+        let norm = std::fs::canonicalize(repo_root)
+            .unwrap_or_else(|_| PathBuf::from(repo_root))
+            .to_string_lossy()
+            .to_string();
+        let proj_name = self.project_display_name(&norm);
+
+        let matching_sids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                std::fs::canonicalize(&s.repo_root)
+                    .unwrap_or_else(|_| PathBuf::from(&s.repo_root))
+                    .to_string_lossy()
+                    == norm
+            })
+            .map(|s| s.id.clone())
+            .collect();
+
+        // 1. Close all open PTYs and tabs belonging to this project's sessions.
+        for sid in &matching_sids {
+            if let Some(set) = self.session_tabs.remove(sid) {
+                for tab in set.tabs {
+                    match tab.kind {
+                        TabKind::AgentCli {
+                            terminal: Some(tv), ..
+                        }
+                        | TabKind::Shell { terminal: tv, .. } => {
+                            tv.read(cx).session().close();
+                        }
+                        _ => {}
+                    }
+                    self.pinned_tab_ids.remove(&tab.id);
+                    self.hibernated_tabs.remove(&tab.id);
+                    self.last_tab_activity.remove(&tab.id);
+                }
+            }
+            self.prefs.session_tabs.remove(sid);
+            // 2. Delete Hive session record in hived (never touches user's disk project folder!).
+            let _ = self.daemon.delete_session(sid);
+        }
+
+        // 3. Remove project references from prefs (pinned, groups, aliases, hidden).
+        let is_same = |p: &str| {
+            std::fs::canonicalize(p)
+                .unwrap_or_else(|_| PathBuf::from(p))
+                .to_string_lossy()
+                == norm
+        };
+        self.prefs.pinned_projects.retain(|p| !is_same(p));
+        self.prefs.hidden_projects.retain(|p| !is_same(p));
+        self.prefs.project_aliases.retain(|k, _| !is_same(k));
+        for g in &mut self.prefs.project_groups {
+            g.projects.retain(|p| !is_same(p));
+        }
+        self.collapsed_projects.retain(|p| !is_same(p));
+        if is_same(&self.selected_project_root) {
+            self.selected_project_root.clear();
+        }
+        if matching_sids.iter().any(|id| id == &self.active_session_id) {
+            self.active_session_id.clear();
+            self.active_member_name.clear();
+            self.session_status = None;
+        }
+        if !self.has_any_web_tabs() {
+            self.webview_host.borrow_mut().destroy();
+        }
+        self.save_prefs();
+        self.refresh_all(cx);
+        self.set_toast(format!("已从 Hive 移除项目 {proj_name}"), false, cx);
+        cx.notify();
+    }
+
+    pub fn rename_project(&mut self, repo_root: &str, new_name: String, cx: &mut Context<Self>) {
+        let trimmed = new_name.trim().to_string();
+        if trimmed.is_empty() {
+            self.prefs.project_aliases.remove(repo_root);
+        } else {
+            self.prefs
+                .project_aliases
+                .insert(repo_root.to_string(), trimmed.clone());
+        }
+        self.save_prefs();
+        self.set_toast("已更新项目名称", false, cx);
+        cx.notify();
+    }
+
+    pub fn rename_project_group(
+        &mut self,
+        group_id: &str,
+        new_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = new_name.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(g) = self.prefs.project_groups.iter_mut().find(|g| g.id == group_id) {
+            g.name = trimmed.clone();
+            self.save_prefs();
+            self.set_toast(format!("已重命名项目组为 {trimmed}"), false, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn delete_project_group(&mut self, group_id: &str, cx: &mut Context<Self>) {
+        self.prefs.project_groups.retain(|g| g.id != group_id);
+        self.save_prefs();
+        self.set_toast("已删除项目组，组内项目仍保留在列表中", false, cx);
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn remove_project_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.prefs.pinned_projects.retain(|p| p != path);
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub fn submit_board_post(&mut self, cx: &mut Context<Self>) {
+        if self.active_session_id.is_empty() {
+            self.set_toast("请先选择或创建 Hive Session", true, cx);
+            return;
+        }
+        let body = self.post_body_input.read(cx).text().trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+        let mentions: Vec<String> = self
+            .post_mentions_input
+            .read(cx)
+            .text()
+            .split([',', '，', ' '])
+            .map(|s| s.trim().trim_start_matches('@').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let title = self.post_title_input.read(cx).text().trim().to_string();
+        let lock_to = self
+            .post_lock_input
+            .read(cx)
+            .text()
+            .trim()
+            .trim_start_matches('@')
+            .to_string();
+
+        match self.daemon.post_board(
+            &self.active_session_id,
+            &self.post_type,
+            mentions,
+            &title,
+            &body,
+            &lock_to,
+        ) {
+            Ok(_) => {
+                self.post_body_input.update(cx, |f, cx| f.clear(cx));
+                self.post_title_input.update(cx, |f, cx| f.clear(cx));
+                self.post_lock_input.update(cx, |f, cx| f.clear(cx));
+                self.refresh_active_data(false, cx);
+                self.set_toast("已发送 @human 留言并通知相关角色", false, cx);
+            }
+            Err(err) => {
+                self.set_toast(format!("发帖失败: {err}"), true, cx);
+            }
+        }
+    }
+
+    pub fn save_plan_changes(&mut self, cx: &mut Context<Self>) {
+        let Some(st) = &self.session_status else {
+            return;
+        };
+        let existing = st.session.parsed_plan();
+        let title = self.plan_title_input.read(cx).text().trim().to_string();
+        let line = self.plan_line_input.read(cx).text().trim().to_string();
+        match self.daemon.update_plan(
+            &self.active_session_id,
+            &title,
+            &line,
+            existing.tasks,
+            existing.threads,
+        ) {
+            Ok(_) => {
+                self.refresh_active_data(true, cx);
+                self.set_toast("全局计划 (PLAN) 已保存并广播全队", false, cx);
+            }
+            Err(err) => {
+                self.set_toast(format!("保存全局计划失败: {err}"), true, cx);
+            }
+        }
+    }
+
+    pub fn transfer_lock_to(&mut self, member: &str, cx: &mut Context<Self>) {
+        if self.active_session_id.is_empty() {
+            return;
+        }
+        match self.daemon.transfer_lock(
+            &self.active_session_id,
+            member,
+            "Hive Desktop 手动移交写锁",
+        ) {
+            Ok(_) => {
+                self.refresh_active_data(false, cx);
+                self.set_toast(format!("代码写锁已移交至 @{member}"), false, cx);
+            }
+            Err(err) => self.set_toast(format!("移交写锁失败: {err}"), true, cx),
+        }
+    }
+
+    pub fn toggle_member_pause(&mut self, member: &Member, cx: &mut Context<Self>) {
+        let (target_state, reason, msg) = if member.is_paused() {
+            ("waiting", "manual_resume", format!("已恢复 @{} 自动唤醒", member.name))
+        } else {
+            ("hibernated", "manual_pause", format!("已暂停 @{} 自动唤醒", member.name))
+        };
+        match self
+            .daemon
+            .set_worker_state(&self.active_session_id, &member.name, target_state, reason)
+        {
+            Ok(_) => {
+                self.refresh_active_data(false, cx);
+                self.set_toast(msg, false, cx);
+            }
+            Err(err) => self.set_toast(format!("切换角色状态失败: {err}"), true, cx),
+        }
+    }
+
+    pub fn remove_member(&mut self, member_name: &str, cx: &mut Context<Self>) {
+        if member_name == "coord" {
+            self.set_toast("@coord 受保护不可移除", true, cx);
+            return;
+        }
+        match self
+            .daemon
+            .remove_worker(&self.active_session_id, member_name)
+        {
+            Ok(_) => {
+                self.refresh_active_data(false, cx);
+                self.set_toast(format!("已移除角色 @{member_name}"), false, cx);
+            }
+            Err(err) => self.set_toast(format!("移除角色失败: {err}"), true, cx),
+        }
+    }
+
+    pub fn open_command_palette(
+        &mut self,
+        files_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let p = self.palette;
+        let placeholder = if files_only {
+            "搜索当前工作区文件..."
+        } else {
+            "输入命令、Session、@成员、文件名或主题名..."
+        };
+        let query = cx.new(|cx| TextField::new(placeholder, p, cx));
+        let fh = query.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.subscribe_in(&query, window, |this, _, ev: &TextFieldEvent, window, cx| match ev {
+            TextFieldEvent::Changed(_) => {
+                if let Some(ModalState::CommandPalette { selected_idx, .. }) = &mut this.modal {
+                    *selected_idx = 0;
+                }
+                cx.notify();
+            }
+            TextFieldEvent::Submit(_) => {
+                let idx = match &this.modal {
+                    Some(ModalState::CommandPalette { selected_idx, .. }) => *selected_idx,
+                    _ => 0,
+                };
+                this.execute_command_palette_index(idx, window, cx);
+            }
+            TextFieldEvent::Escape => {
+                this.close_modal(cx);
+            }
+        })
+        .detach();
+        self.open_modal(
+            ModalState::CommandPalette {
+                query,
+                selected_idx: 0,
+                files_only,
+            },
+            cx,
+        );
+    }
+
+    pub fn open_create_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_create_project_modal_for_group(None, window, cx);
+    }
+
+    pub fn open_create_project_modal_for_group(
+        &mut self,
+        target_group_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let p = self.palette;
+        let default_parent = if !self.selected_project_root.is_empty() {
+            Path::new(&self.selected_project_root)
+                .parent()
+                .map(|d| d.to_string_lossy().to_string())
+                .unwrap_or_else(|| self.current_work_dir())
+        } else {
+            std::env::var("HOME")
+                .map(|h| format!("{h}/Documents/git"))
+                .unwrap_or_else(|_| "/tmp".to_string())
+        };
+        let name_input = cx.new(|cx| TextField::new("项目名称", p, cx));
+        let parent_dir_input = cx.new(|cx| {
+            TextField::new("父目录路径", p, cx).with_initial_value(default_parent.clone())
+        });
+        let sub_filter_input = cx.new(|cx| TextField::new("筛选子目录或 Git 仓库...", p, cx));
+        let norm_parent = std::fs::canonicalize(&default_parent)
+            .unwrap_or_else(|_| PathBuf::from(&default_parent))
+            .to_string_lossy()
+            .to_string();
+        let sub_entries: Vec<SubRepoSelection> = self
+            .daemon
+            .scan_child_entries(&norm_parent)
+            .into_iter()
+            .map(|spec| SubRepoSelection {
+                selected: false,
+                isolate_write: false,
+                spec,
+            })
+            .collect();
+        let fh = name_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        self.open_modal(
+            ModalState::CreateProject {
+                import_dir: None,
+                name_input,
+                parent_dir_input,
+                init_git: false,
+                scanned_dir: norm_parent,
+                sub_entries,
+                sub_filter_input,
+            },
+            cx,
+        );
+        self.pending_project_target_group_id = target_group_id;
+    }
+
+    pub fn open_rename_project_modal(
+        &mut self,
+        repo_root: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let p = self.palette;
+        let cur = self.project_display_name(&repo_root);
+        let name_input = cx.new(|cx| TextField::new("项目名称", p, cx).with_initial_value(cur));
+        let fh = name_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        self.open_modal(
+            ModalState::RenameProject {
+                repo_root,
+                name_input,
+            },
+            cx,
+        );
+    }
+
+    pub fn open_rename_project_group_modal(
+        &mut self,
+        group_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let p = self.palette;
+        let cur = self
+            .prefs
+            .project_groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        let name_input =
+            cx.new(|cx| TextField::new("项目组名称", p, cx).with_initial_value(cur));
+        let fh = name_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        self.open_modal(
+            ModalState::RenameProjectGroup {
+                group_id,
+                name_input,
+            },
+            cx,
+        );
+    }
+
+    pub fn open_confirm_delete_project_modal(
+        &mut self,
+        repo_root: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_modal(ModalState::ConfirmDeleteProject { repo_root }, cx);
+    }
+
+    pub fn open_confirm_delete_project_group_modal(
+        &mut self,
+        group_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let group_name = self
+            .prefs
+            .project_groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| "该项目组".to_string());
+        self.open_modal(
+            ModalState::ConfirmDeleteProjectGroup {
+                group_id,
+                group_name,
+            },
+            cx,
+        );
+    }
+
+    pub fn open_new_session_modal(
+        &mut self,
+        repo_root: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let p = self.palette;
+        let name_input = cx.new(|cx| TextField::new("会话名称", p, cx));
+        let model_input = cx.new(|cx| TextField::new("留空继承默认模型", p, cx));
+        let target_branch_input = cx.new(|cx| TextField::new("输入新分支名称", p, cx));
+        let default_driver = self.preferred_installed_driver();
+        let norm_root = std::fs::canonicalize(&repo_root)
+            .unwrap_or_else(|_| PathBuf::from(&repo_root))
+            .to_string_lossy()
+            .to_string();
+        let saved_sub_paths: Vec<String> = self
+            .prefs
+            .project_sub_dirs
+            .iter()
+            .find(|(k, _)| paths_refer_same_dir(k, &norm_root))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+
+        let sub_repos: Vec<SubRepoSelection> = if Path::new(&norm_root).join(".git").exists() {
+            Vec::new()
+        } else {
+            let mut scanned = self.daemon.scan_child_entries(&norm_root);
+            // Merge any saved external/sibling sub-repos configured when this project was created.
+            for sp in &saved_sub_paths {
+                if scanned
+                    .iter()
+                    .any(|e| paths_refer_same_dir(&e.path, sp))
+                {
+                    continue;
+                }
+                let p_path = Path::new(sp);
+                if !p_path.is_dir() {
+                    continue;
+                }
+                let is_git = p_path.join(".git").exists();
+                let base_branch = if is_git {
+                    std::process::Command::new("git")
+                        .args(["-C", sp, "rev-parse", "--abbrev-ref", "HEAD"])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .filter(|b| !b.is_empty() && b != "HEAD")
+                        .unwrap_or_else(|| "main".to_string())
+                } else {
+                    String::new()
+                };
+                let name = p_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| sp.clone());
+                scanned.push(SubRepoSpec {
+                    name,
+                    path: sp.clone(),
+                    is_git,
+                    base_branch,
+                    isolation_mode: "none".to_string(),
+                    target_branch: String::new(),
+                    effective_path: sp.clone(),
+                });
+            }
+            if !saved_sub_paths.is_empty() {
+                scanned
+                    .into_iter()
+                    .map(|spec| {
+                        let sel = saved_sub_paths
+                            .iter()
+                            .any(|sp| paths_refer_same_dir(sp, &spec.path));
+                        SubRepoSelection {
+                            selected: sel,
+                            isolate_write: false,
+                            spec,
+                        }
+                    })
+                    .collect()
+            } else if scanned.len() >= 2 {
+                let has_git = scanned.iter().any(|s| s.is_git);
+                scanned
+                    .into_iter()
+                    .map(|spec| SubRepoSelection {
+                        selected: if has_git { spec.is_git } else { true },
+                        isolate_write: false,
+                        spec,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        let fh = name_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        self.open_modal(
+            ModalState::NewSession {
+                repo_root,
+                name_input,
+                mode: "solo".to_string(),
+                driver: default_driver,
+                model_input,
+                sub_repos,
+                enable_isolation: false,
+                isolation_kind: "branch".to_string(),
+                target_branch_input,
+            },
+            cx,
+        );
+    }
+
+    pub fn open_add_worker_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_session_id.is_empty() {
+            self.set_toast("请先创建或选择一个 Hive Session", true, cx);
+            return;
+        }
+        let p = self.palette;
+        let name_input = cx.new(|cx| TextField::new("角色名 (如 gpt / verifier)", p, cx));
+        let model_input = cx.new(|cx| TextField::new("模型 (留空默认)", p, cx));
+        let ext_path_input = cx.new(|cx| TextField::new("仅 external 模式需填外部路径", p, cx));
+        let fh = name_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        self.open_modal(
+            ModalState::AddWorker {
+                name_input,
+                role: "worker".to_string(),
+                driver: "codex".to_string(),
+                model_input,
+                workspace_mode: "inherit".to_string(),
+                ext_path_input,
+            },
+            cx,
+        );
+    }
+
+    pub fn open_web_url_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let p = self.palette;
+        let url_input = cx.new(|cx| {
+            TextField::new("输入网址 (如 localhost:3000 / github.com)", p, cx)
+                .with_initial_value("https://github.com")
+        });
+        let fh = url_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.subscribe_in(&url_input, window, |this, _, ev: &TextFieldEvent, _, cx| match ev {
+            TextFieldEvent::Submit(raw) => {
+                let url = raw.trim().to_string();
+                this.close_modal(cx);
+                if !url.is_empty() {
+                    let is_pdf = url.to_lowercase().ends_with(".pdf");
+                    this.open_web_tab(url, None, is_pdf, cx);
+                }
+            }
+            TextFieldEvent::Escape => this.close_modal(cx),
+            _ => {}
+        })
+        .detach();
+        self.open_modal(ModalState::OpenWebUrl { url_input }, cx);
+    }
+
+    fn is_any_text_input_or_terminal_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        let inputs = [
+            &self.settings_search_input,
+            &self.sidebar_search_input,
+            &self.new_tab_search_input,
+            &self.activity_search_input,
+            &self.history_search_input,
+            &self.file_filter_input,
+            &self.commit_msg_input,
+            &self.post_mentions_input,
+            &self.post_lock_input,
+            &self.post_title_input,
+            &self.post_body_input,
+            &self.plan_title_input,
+            &self.plan_line_input,
+            &self.find_query_input,
+        ];
+        if inputs
+            .iter()
+            .any(|f| f.read(cx).focus_handle(cx).is_focused(window))
+        {
+            return true;
+        }
+        let key = self.active_tab_key();
+        if let Some(set) = self.session_tabs.get(&key) {
+            for tab in &set.tabs {
+                match &tab.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    }
+                    | TabKind::Shell { terminal: tv, .. } => {
+                        if tv.read(cx).focus_handle(cx).is_focused(window) {
+                            return true;
+                        }
+                    }
+                    TabKind::FilePreview {
+                        editor: Some(ed), ..
+                    } => {
+                        if ed.read(cx).focus_handle(cx).is_focused(window) {
+                            return true;
+                        }
+                    }
+                    TabKind::Web { url_input, .. } => {
+                        if url_input.read(cx).focus_handle(cx).is_focused(window) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    fn on_global_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let cmd = ks.modifiers.platform;
+        let shift = ks.modifiers.shift;
+
+        // Command palette keyboard navigation when open.
+        if matches!(self.modal, Some(ModalState::CommandPalette { .. })) {
+            let count = self.command_palette_items(cx).len();
+            match ks.key.as_str() {
+                "escape" => {
+                    self.close_modal(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "down" => {
+                    if let Some(ModalState::CommandPalette { selected_idx, .. }) = &mut self.modal {
+                        if count > 0 {
+                            *selected_idx = (*selected_idx + 1) % count;
+                        }
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" => {
+                    if let Some(ModalState::CommandPalette { selected_idx, .. }) = &mut self.modal {
+                        if count > 0 {
+                            *selected_idx = if *selected_idx == 0 {
+                                count - 1
+                            } else {
+                                *selected_idx - 1
+                            };
+                        }
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" => {
+                    let idx = match &self.modal {
+                        Some(ModalState::CommandPalette { selected_idx, .. }) => *selected_idx,
+                        _ => 0,
+                    };
+                    self.execute_command_palette_index(idx, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        } else if self.modal.is_some() && ks.key == "escape" {
+            self.close_modal(cx);
+            cx.stop_propagation();
+            return;
+        } else if ks.key == "escape"
+            && (self.terminal_link_popover.is_some()
+                || self.new_tab_menu_open
+                || self.context_menu.is_some())
+        {
+            self.terminal_link_popover = None;
+            self.new_tab_menu_open = false;
+            self.context_menu = None;
+            self.focus_active_center_pane(window, cx);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        } else if self.modal.is_none()
+            && !self.settings_open
+            && !self.find_bar_open
+            && !cmd
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && ks.key == "enter"
+            && !self.is_any_text_input_or_terminal_focused(window, cx)
+        {
+            let key = self.active_tab_key();
+            let hib_tid = self
+                .session_tabs
+                .get(&key)
+                .and_then(|s| s.active_tab())
+                .map(|t| t.id)
+                .filter(|tid| self.hibernated_tabs.contains(tid));
+            if let Some(tid) = hib_tid {
+                self.wake_hibernated_tab(tid, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if !self.active_session_id.is_empty()
+                && !self.active_member_name.is_empty()
+                && !self.plan_focused
+            {
+                let sid = self.active_session_id.clone();
+                let mname = self.active_member_name.clone();
+                self.open_or_launch_member_terminal(sid, mname, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        if cmd && ks.modifiers.alt && !ks.modifiers.control && ks.key == "t" {
+            let drv = self.preferred_installed_driver();
+            self.open_standalone_agent_tab(None, &drv, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if cmd && !ks.modifiers.control && !ks.modifiers.alt {
+            match ks.key.as_str() {
+                "k" => {
+                    self.open_command_palette(false, window, cx);
+                    cx.stop_propagation();
+                }
+                "p" if !shift => {
+                    self.open_command_palette(true, window, cx);
+                    cx.stop_propagation();
+                }
+                "b" if shift => {
+                    self.open_web_url_modal(window, cx);
+                    cx.stop_propagation();
+                }
+                "b" | "l" => {
+                    self.right_collapsed = !self.right_collapsed;
+                    self.save_prefs();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "\\" => {
+                    self.left_collapsed = !self.left_collapsed;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "w" => {
+                    self.close_active_tab_in_window(window, cx);
+                    cx.stop_propagation();
+                }
+                "s" => {
+                    self.save_active_file_tab(cx);
+                    cx.stop_propagation();
+                }
+                "t" => {
+                    self.open_shell_tab(None, None, window, cx);
+                    cx.stop_propagation();
+                }
+                "n" => {
+                    let root = self.current_work_dir();
+                    self.open_new_session_modal(root, window, cx);
+                    cx.stop_propagation();
+                }
+                "o" => {
+                    self.add_project_folder_dialog(cx);
+                    cx.stop_propagation();
+                }
+                "d" => {
+                    self.toggle_split_pane(cx);
+                    cx.stop_propagation();
+                }
+                "f" => {
+                    self.toggle_find_bar(window, cx);
+                    cx.stop_propagation();
+                }
+                "," => {
+                    if self.settings_open {
+                        self.close_settings(cx);
+                    } else {
+                        self.open_settings(None, cx);
+                    }
+                    cx.stop_propagation();
+                }
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                    if let Ok(n) = ks.key.parse::<usize>() {
+                        if shift && n <= 5 {
+                            let tab = match n {
+                                1 => RightInspectorTab::Explorer,
+                                2 => RightInspectorTab::SourceControl,
+                                3 => RightInspectorTab::AgentHistory,
+                                4 => RightInspectorTab::BoardPlan,
+                                _ => RightInspectorTab::PortsLive,
+                            };
+                            self.right_collapsed = false;
+                            self.right_tab = tab;
+                            if tab == RightInspectorTab::PortsLive {
+                                self.refresh_listening_ports(cx);
+                            } else if tab == RightInspectorTab::AgentHistory {
+                                self.refresh_agent_history_async(cx);
+                            } else if tab == RightInspectorTab::SourceControl {
+                                self.refresh_git_context_now(cx);
+                            }
+                            self.save_prefs();
+                            cx.notify();
+                        } else if !shift {
+                            self.activate_tab(n - 1, window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(splitter) = self.dragging_splitter else {
+            return;
+        };
+        let win_w = f32::from(window.bounds().size.width);
+        let x = f32::from(event.position.x);
+        match splitter {
+            DragSplitter::Left => {
+                self.left_width = (x - APP_RAIL_WIDTH).clamp(220.0, 420.0);
+            }
+            DragSplitter::Right => {
+                self.right_width = (win_w - x).clamp(220.0, 520.0);
+            }
+            DragSplitter::CenterSplit => {
+                let left_offset = if self.left_collapsed {
+                    0.0
+                } else {
+                    APP_RAIL_WIDTH + self.left_width
+                };
+                let right_offset = if self.right_collapsed {
+                    0.0
+                } else {
+                    self.right_width
+                };
+                let center_w = (win_w - left_offset - right_offset).max(320.0);
+                let ratio = ((x - left_offset) / center_w).clamp(0.25, 0.75);
+                let key = self.active_tab_key();
+                if let Some(set) = self.session_tabs.get_mut(&key) {
+                    set.split_ratio = ratio;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dragging_splitter.take().is_some() {
+            self.save_prefs();
+            cx.notify();
+        }
+    }
+}
+
+impl Focusable for WorkspaceApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl WorkspaceApp {
+    fn active_focused_terminal(&self) -> Option<Entity<TerminalView>> {
+        let key = self.active_tab_key();
+        let set = self.session_tabs.get(&key)?;
+        let extract = |idx: usize| -> Option<Entity<TerminalView>> {
+            match set.tabs.get(idx).map(|t| &t.kind)? {
+                TabKind::AgentCli {
+                    terminal: Some(tv), ..
+                }
+                | TabKind::Shell { terminal: tv, .. } => Some(tv.clone()),
+                _ => None,
+            }
+        };
+        if set.focused_pane_is_secondary {
+            if let Some(sec_idx) = set.resolved_split_right_index() {
+                if let Some(tv) = extract(sec_idx) {
+                    return Some(tv);
+                }
+            }
+        }
+        if let Some(pri_idx) = set.resolved_primary_index() {
+            if let Some(tv) = extract(pri_idx) {
+                return Some(tv);
+            }
+        }
+        set.tabs.get(set.active_index).and_then(|t| match &t.kind {
+            TabKind::AgentCli {
+                terminal: Some(tv), ..
+            }
+            | TabKind::Shell { terminal: tv, .. } => Some(tv.clone()),
+            _ => None,
+        })
+    }
+
+    pub fn trigger_check_for_updates(&mut self, user_initiated: bool, cx: &mut Context<Self>) {
+        if self.update_busy {
+            return;
+        }
+        if user_initiated {
+            self.set_toast("正在检查 Hive 更新...", false, cx);
+        }
+        let current_ver = env!("CARGO_PKG_VERSION").to_string();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::updater::check_for_updates(&current_ver) })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Some(upd)) => {
+                    if user_initiated {
+                        app.update_dismissed_tag = None;
+                        app.set_toast(format!("发现新版本 Hive v{}", upd.version), false, cx);
+                    }
+                    app.available_update = Some(upd);
+                    cx.notify();
+                }
+                Ok(None) => {
+                    if user_initiated {
+                        app.set_toast(
+                            format!("当前已是最新版本 (v{})", env!("CARGO_PKG_VERSION")),
+                            false,
+                            cx,
+                        );
+                    }
+                }
+                Err(err) => {
+                    if user_initiated {
+                        app.set_toast(format!("检查更新失败: {err}"), true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn apply_available_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_busy {
+            return;
+        }
+        let Some(upd) = self.available_update.clone() else {
+            return;
+        };
+        if upd.asset_url.is_none() {
+            open_external_url(&upd.release_url);
+            return;
+        }
+        let Some(target_app) = crate::updater::current_app_bundle_path() else {
+            open_external_url(&upd.release_url);
+            self.set_toast("当前非 .app 启动模式，已打开版本发布页", false, cx);
+            return;
+        };
+        self.update_busy = true;
+        self.set_toast(
+            format!("正在后台下载并校验 Hive v{}（终端会话不会中断）...", upd.version),
+            false,
+            cx,
+        );
+        let hive_home = self.daemon.hive_home().to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let stage_res = cx
+                .background_executor()
+                .spawn(async move { crate::updater::stage_macos_update(&hive_home, &upd) })
+                .await;
+            let _ = this.update(cx, |app, cx| match stage_res {
+                Ok(staged_app) => {
+                    app.reconcile_live_agent_tab_identities(cx);
+                    app.persist_live_tab_snapshots(cx);
+                    app.save_prefs();
+                    match crate::updater::spawn_atomic_swap_and_relaunch(&staged_app, &target_app) {
+                        Ok(()) => {
+                            // Never kill hive-pty-host or hived: terminals & agent chats stay live!
+                            app.webview_host.borrow_mut().destroy();
+                            cx.quit();
+                        }
+                        Err(err) => {
+                            app.update_busy = false;
+                            app.set_toast(format!("启动热更新替换器失败: {err}"), true, cx);
+                            cx.notify();
+                        }
+                    }
+                }
+                Err(err) => {
+                    app.update_busy = false;
+                    app.set_toast(format!("更新包校验失败: {err}"), true, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_update_card(
+        &self,
+        bottom_offset: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let upd = self.available_update.as_ref()?;
+        if self.update_dismissed_tag.as_deref() == Some(upd.tag.as_str()) {
+            return None;
+        }
+        let p = self.palette;
+        let version = upd.version.clone();
+        let tag = upd.tag.clone();
+        let release_url = upd.release_url.clone();
+        let busy = self.update_busy;
+
+        Some(
+            div()
+                .id("lossless-update-card")
+                .absolute()
+                .right(px(14.0))
+                .bottom(px(bottom_offset))
+                .w(px(300.0))
+                .p_3()
+                .rounded(px(10.0))
+                .bg(p.bg_elevated)
+                .border_1()
+                .border_color(p.border_strong)
+                .shadow_lg()
+                .occlude()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(crate::theme::ui_px(11.0))
+                        .text_color(p.text_muted)
+                        .child("更新期间，你的终端会话和智能体聊天不会中断。"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::ui_px(12.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child("可用更新"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::ui_px(11.5))
+                                        .text_color(p.text_secondary)
+                                        .child(format!("Hive v{version} 已准备就绪")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("update-card-dismiss")
+                                .px_1p5()
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(crate::theme::ui_px(11.0))
+                                .text_color(p.text_muted)
+                                .hover(move |s| s.bg(p.bg_hover).text_color(p.text_primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |app, _, _, cx| {
+                                        app.update_dismissed_tag = Some(tag.clone());
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("稍后"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("update-card-notes")
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(crate::theme::ui_px(11.5))
+                                .text_color(p.accent)
+                                .hover(move |s| s.underline())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |_, _, _, cx| {
+                                        open_external_url(&release_url);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("发行说明"),
+                        )
+                        .child(
+                            div()
+                                .id("update-card-apply")
+                                .h(crate::theme::ui_button_h())
+                                .px_4()
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(if busy { p.bg_active } else { p.accent })
+                                .text_color(if busy { p.text_muted } else { p.bg_canvas })
+                                .text_size(crate::theme::ui_px(12.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |app, _, _, cx| {
+                                        if !busy {
+                                            app.apply_available_update(cx);
+                                        }
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(if busy { "更新中..." } else { "更新" }),
+                        ),
+                ),
+        )
+    }
+}
+
+impl Render for WorkspaceApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((sid, mname)) = self.pending_auto_launch.take() {
+            self.open_or_launch_member_terminal(sid, mname, window, cx);
+        }
+        if self.pending_focus_active_pane {
+            self.pending_focus_active_pane = false;
+            self.focus_active_center_pane(window, cx);
+        }
+        let p = self.palette;
+
+        // Immediately enforce on-demand wry Child WebView visibility invariants:
+        // - If no web/PDF tab exists across all sessions -> 0 resident WebViews (destroy)
+        // - If switching away from web/PDF tab OR any modal / Quick Commands popover is open -> set_visible(false)!
+        let has_any_web = self.has_any_web_tabs();
+        let active_web_url = self.active_web_tab_url();
+        let overlay_active = self.modal.is_some()
+            || self.quick_commands_open
+            || self.settings_open
+            || self.new_tab_menu_open
+            || self.project_add_menu_open
+            || self.context_menu.is_some()
+            || self.terminal_link_popover.is_some()
+            || self.pasted_images_popover_tab.is_some()
+            || self.find_bar_open
+            || self.quota_popover_open
+            || self.history_filter_dropdown_open;
+        if !has_any_web {
+            self.webview_host.borrow_mut().destroy();
+        } else if overlay_active || active_web_url.is_none() {
+            self.webview_host.borrow_mut().hide();
+        }
+        if !self.webview_host.borrow().is_visible() {
+            restore_gpui_first_responder(window);
+        }
+
+        let show_statusbar = self.prefs.show_statusbar;
+        let main_workspace_row: gpui::AnyElement = if self.settings_open {
+            self.render_settings_view(window, cx).into_any_element()
+        } else {
+            let left_col_total_w = APP_RAIL_WIDTH + self.left_width;
+            div()
+                .relative()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                // Left Column (starts at y = 0, full-height 1px border on right with zero gap)
+                .when(!self.left_collapsed, |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w(px(left_col_total_w))
+                            .min_w(px(APP_RAIL_WIDTH + 220.0))
+                            .h_full()
+                            .min_h_0()
+                            .bg(p.bg_sidebar)
+                            .border_r_1()
+                            .border_color(if self.dragging_splitter == Some(DragSplitter::Left) {
+                                p.accent
+                            } else {
+                                p.border
+                            })
+                            .overflow_hidden()
+                            .child(self.render_left_column_header(window, cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .child(self.render_app_rail(window, cx))
+                                    .child(self.render_left_sidebar(window, cx)),
+                            ),
+                    )
+                })
+                // Center Column (starts at y = 0: single pane OR two full-height split pane columns
+                // with independent 36px tab headers reaching y = 0!)
+                .child(self.render_center_workspace_panes(window, cx))
+                // Right Column (starts at y = 0: full-height 1px border on left + 36px inspector header + right inspector)
+                .when(!self.right_collapsed, |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w(px(self.right_width))
+                            .min_w(px(220.0))
+                            .h_full()
+                            .min_h_0()
+                            .bg(p.bg_sidebar)
+                            .border_l_1()
+                            .border_color(if self.dragging_splitter == Some(DragSplitter::Right) {
+                                p.accent
+                            } else {
+                                p.border
+                            })
+                            .overflow_hidden()
+                            .child(self.render_right_column_header(window, cx))
+                            .child(self.render_right_inspector(window, cx)),
+                    )
+                })
+                // Zero-layout-width overlay drag hitboxes (6px wide, centered on the 1px borders)
+                .when(!self.left_collapsed, |this| {
+                    this.child(
+                        div()
+                            .id("left-splitter")
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(left_col_total_w - 3.0))
+                            .w(px(6.0))
+                            .cursor(CursorStyle::ResizeLeftRight)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|app, _, _, cx| {
+                                    app.dragging_splitter = Some(DragSplitter::Left);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
+                })
+                .when(!self.right_collapsed, |this| {
+                    this.child(
+                        div()
+                            .id("right-splitter")
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right(px(self.right_width - 3.0))
+                            .w(px(6.0))
+                            .cursor(CursorStyle::ResizeLeftRight)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|app, _, _, cx| {
+                                    app.dragging_splitter = Some(DragSplitter::Right);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
+                })
+                .into_any_element()
+        };
+
+        let mut root = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(p.bg_canvas)
+            .text_color(p.text_primary)
+            .font_family(SharedString::from(".SystemUIFont"))
+            .text_size(crate::theme::ui_px(12.5))
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|app, _: &crate::EditPaste, window, cx| {
+                if let Some(tv) = app.active_focused_terminal() {
+                    let fh = tv.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                    tv.update(cx, |v, cx| v.paste_from_clipboard(cx));
+                }
+            }))
+            .on_action(cx.listener(|app, _: &crate::EditCopy, window, cx| {
+                if let Some(tv) = app.active_focused_terminal() {
+                    let fh = tv.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                    tv.update(cx, |v, cx| v.copy_selection_to_clipboard(cx));
+                }
+            }))
+            .on_key_down(cx.listener(Self::on_global_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, ev: &gpui::MouseDownEvent, window, _| {
+                    // Any click on GPUI canvas outside a visible WKWebView restores AppKit
+                    // firstResponder to GPUIView so terminals/editors/inputs never lose keystrokes.
+                    let web_visible = app.webview_host.borrow().is_visible();
+                    let in_web = web_visible
+                        && app
+                            .last_web_bounds
+                            .borrow()
+                            .is_some_and(|b| b.contains(&ev.position));
+                    if !in_web {
+                        app.webview_host.borrow().yield_focus_to_parent();
+                        restore_gpui_first_responder(window);
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .child(main_workspace_row)
+            .when(show_statusbar, |this| {
+                this.child(self.render_statusbar(window, cx))
+            });
+
+        if self.quota_popover_open {
+            root = root.child(self.render_quota_popover(cx));
+        }
+
+        // Toast feedback pill
+        if let Some((msg, is_err)) = &self.toast {
+            let toast_bottom = if show_statusbar {
+                STATUSBAR_HEIGHT + 10.0
+            } else {
+                14.0
+            };
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(toast_bottom))
+                    .left(px(APP_RAIL_WIDTH + 12.0))
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(8.0))
+                    .bg(if *is_err { p.danger_bg } else { p.bg_elevated })
+                    .border_1()
+                    .border_color(if *is_err { p.danger } else { p.border_strong })
+                    .text_color(if *is_err { p.danger } else { p.text_primary })
+                    .text_size(crate::theme::ui_px(12.0))
+                    .shadow_md()
+                    .child(msg.clone()),
+            );
+        }
+
+        // Lossless in-app update banner (bottom-right above status bar)
+        let update_bottom = if show_statusbar {
+            STATUSBAR_HEIGHT + 12.0
+        } else {
+            14.0
+        };
+        if let Some(card) = self.render_update_card(update_bottom, cx) {
+            root = root.child(card);
+        }
+
+        // Top-level modal overlay (Cmd+K command palette, dialogs, theme picker)
+        if self.modal.is_some() {
+            root = root.child(self.render_modal_overlay(window, cx));
+        }
+
+        root
+    }
+}
+
+pub fn classify_board_post_category(post_type: &str) -> ActivityCategory {
+    match post_type.trim().to_ascii_uppercase().as_str() {
+        "BLOCKER" | "HUMAN_GATE" | "SYSTEM_ALERT" | "ERROR" => ActivityCategory::NeedsAttention,
+        "DONE" | "TASK_DONE" | "SUMMARY" | "REPORT" | "RESULT" | "VERDICT" | "REVIEW_PASS" => {
+            ActivityCategory::SessionCompleted
+        }
+        _ => ActivityCategory::BoardDynamic,
+    }
+}
+
+/// Strips interior NUL bytes so strings passed to Objective-C C APIs never panic.
+pub fn sanitize_notif_cstr(s: &str) -> std::ffi::CString {
+    let cleaned: String = s.chars().filter(|&c| c != '\0').collect();
+    std::ffi::CString::new(cleaned).unwrap_or_else(|_| std::ffi::CString::new("").unwrap())
+}
+
+#[cfg(target_os = "macos")]
+mod macos_native_notif {
+    use super::sanitize_notif_cstr;
+    use std::ffi::{c_char, c_void};
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn objc_allocateClassPair(
+            superclass: *mut c_void,
+            name: *const c_char,
+            extra_bytes: usize,
+        ) -> *mut c_void;
+        fn objc_registerClassPair(cls: *mut c_void);
+        fn class_addMethod(
+            cls: *mut c_void,
+            name: *mut c_void,
+            imp: *const c_void,
+            types: *const c_char,
+        ) -> bool;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    struct NotifPayload {
+        title: String,
+        subtitle: String,
+        body: String,
+        play_sound: bool,
+    }
+
+    static DELEGATE_ONCE: Once = Once::new();
+    static DELEGATE_PTR: std::sync::atomic::AtomicPtr<c_void> =
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+    static NOTIF_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    unsafe extern "C" fn should_present_notification(
+        _this: *mut c_void,
+        _sel: *mut c_void,
+        _center: *mut c_void,
+        _notification: *mut c_void,
+    ) -> u8 {
+        1 // Always display banner even while Hive.app is the active foreground application.
+    }
+
+    unsafe extern "C" fn did_activate_notification(
+        _this: *mut c_void,
+        _sel: *mut c_void,
+        _center: *mut c_void,
+        _notification: *mut c_void,
+    ) {
+        unsafe {
+            let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_bool: unsafe extern "C" fn(*mut c_void, *mut c_void, u8) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let app_cls = objc_getClass(c"NSApplication".as_ptr());
+            if !app_cls.is_null() {
+                let shared = msg0(app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+                if !shared.is_null() {
+                    msg_bool(
+                        shared,
+                        sel_registerName(c"activateIgnoringOtherApps:".as_ptr()),
+                        1,
+                    );
+                }
+            }
+        }
+    }
+
+    unsafe fn attach_delegate_on_main(center: *mut c_void) {
+        DELEGATE_ONCE.call_once(|| unsafe {
+            let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let mut cls = objc_getClass(c"HiveNotificationCenterDelegate".as_ptr());
+            if cls.is_null() {
+                let ns_obj = objc_getClass(c"NSObject".as_ptr());
+                if !ns_obj.is_null() {
+                    cls = objc_allocateClassPair(
+                        ns_obj,
+                        c"HiveNotificationCenterDelegate".as_ptr(),
+                        0,
+                    );
+                    if !cls.is_null() {
+                        let _ = class_addMethod(
+                            cls,
+                            sel_registerName(
+                                c"userNotificationCenter:shouldPresentNotification:".as_ptr(),
+                            ),
+                            should_present_notification as *const c_void,
+                            c"c@:@@".as_ptr(),
+                        );
+                        let _ = class_addMethod(
+                            cls,
+                            sel_registerName(
+                                c"userNotificationCenter:didActivateNotification:".as_ptr(),
+                            ),
+                            did_activate_notification as *const c_void,
+                            c"v@:@@".as_ptr(),
+                        );
+                        objc_registerClassPair(cls);
+                    }
+                }
+            }
+            if !cls.is_null() {
+                let allocd = msg0(cls, sel_registerName(c"alloc".as_ptr()));
+                let inst = msg0(allocd, sel_registerName(c"init".as_ptr()));
+                DELEGATE_PTR.store(inst, Ordering::Release);
+            }
+        });
+
+        let delegate = DELEGATE_PTR.load(Ordering::Acquire);
+        if !delegate.is_null() && !center.is_null() {
+            unsafe {
+                let msg_void1: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                msg_void1(center, sel_registerName(c"setDelegate:".as_ptr()), delegate);
+            }
+        }
+    }
+
+    unsafe extern "C" fn init_delegate_work(_ctx: *mut c_void) {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let center_cls = objc_getClass(c"NSUserNotificationCenter".as_ptr());
+            if !center_cls.is_null() {
+                let center = msg0(
+                    center_cls,
+                    sel_registerName(c"defaultUserNotificationCenter".as_ptr()),
+                );
+                if !center.is_null() {
+                    attach_delegate_on_main(center);
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+        }
+    }
+
+    unsafe extern "C" fn deliver_notif_work(ctx: *mut c_void) {
+        if ctx.is_null() {
+            return;
+        }
+        let payload = unsafe { Box::from_raw(ctx as *mut NotifPayload) };
+        let delivered = unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_void0: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_void1: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_cstr: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *const c_char,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+
+            let ns_str_cls = objc_getClass(c"NSString".as_ptr());
+            let center_cls = objc_getClass(c"NSUserNotificationCenter".as_ptr());
+            let notif_cls = objc_getClass(c"NSUserNotification".as_ptr());
+            let mut ok = false;
+
+            if !ns_str_cls.is_null() && !center_cls.is_null() && !notif_cls.is_null() {
+                let center = msg0(
+                    center_cls,
+                    sel_registerName(c"defaultUserNotificationCenter".as_ptr()),
+                );
+                if !center.is_null() {
+                    attach_delegate_on_main(center);
+                    let allocd = msg0(notif_cls, sel_registerName(c"alloc".as_ptr()));
+                    let notif = msg0(allocd, sel_registerName(c"init".as_ptr()));
+                    if !notif.is_null() {
+                        let sel_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
+                        let mk_str = |s: &str| {
+                            let c = sanitize_notif_cstr(s);
+                            msg_cstr(ns_str_cls, sel_utf8, c.as_ptr())
+                        };
+                        let title_ns = mk_str(&payload.title);
+                        msg_void1(notif, sel_registerName(c"setTitle:".as_ptr()), title_ns);
+                        if !payload.subtitle.is_empty() {
+                            let sub_ns = mk_str(&payload.subtitle);
+                            msg_void1(notif, sel_registerName(c"setSubtitle:".as_ptr()), sub_ns);
+                        }
+                        let body_ns = mk_str(&payload.body);
+                        msg_void1(
+                            notif,
+                            sel_registerName(c"setInformativeText:".as_ptr()),
+                            body_ns,
+                        );
+                        let seq = NOTIF_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let ident = format!(
+                            "hive-notif-{}-{}",
+                            chrono::Utc::now().timestamp_millis(),
+                            seq
+                        );
+                        let ident_ns = mk_str(&ident);
+                        msg_void1(
+                            notif,
+                            sel_registerName(c"setIdentifier:".as_ptr()),
+                            ident_ns,
+                        );
+                        if payload.play_sound {
+                            let snd_ns = mk_str("Glass");
+                            msg_void1(notif, sel_registerName(c"setSoundName:".as_ptr()), snd_ns);
+                        }
+                        msg_void1(
+                            center,
+                            sel_registerName(c"deliverNotification:".as_ptr()),
+                            notif,
+                        );
+                        msg_void0(notif, sel_registerName(c"release".as_ptr()));
+                        ok = true;
+                    }
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+            ok
+        };
+
+        // Fallback to osascript ONLY when running an unpackaged raw CLI binary without `.app` bundle.
+        if !delivered {
+            let title = payload.title;
+            let subtitle = payload.subtitle;
+            let body = payload.body;
+            let sound_arg = if payload.play_sound { "1" } else { "0" }.to_string();
+            std::thread::spawn(move || {
+                let script = r#"on run argv
+set t to item 1 of argv
+set s to item 2 of argv
+set b to item 3 of argv
+set snd to item 4 of argv
+if snd is "1" then
+    display notification b with title t subtitle s sound name "Glass"
+else
+    display notification b with title t subtitle s
+end if
+end run"#;
+                let _ = std::process::Command::new("/usr/bin/osascript")
+                    .arg("-e")
+                    .arg(script)
+                    .arg("--")
+                    .arg(&title)
+                    .arg(&subtitle)
+                    .arg(&body)
+                    .arg(&sound_arg)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            });
+        }
+    }
+
+    pub fn ensure_delegate() {
+        unsafe {
+            dispatch_async_f(
+                &raw const _dispatch_main_q as *const c_void,
+                std::ptr::null_mut(),
+                init_delegate_work,
+            );
+        }
+    }
+
+    pub fn deliver(title: String, subtitle: String, body: String, play_sound: bool) {
+        let boxed = Box::new(NotifPayload {
+            title,
+            subtitle,
+            body,
+            play_sound,
+        });
+        unsafe {
+            dispatch_async_f(
+                &raw const _dispatch_main_q as *const c_void,
+                Box::into_raw(boxed) as *mut c_void,
+                deliver_notif_work,
+            );
+        }
+    }
+}
+
+pub fn ensure_macos_notification_delegate() {
+    #[cfg(target_os = "macos")]
+    macos_native_notif::ensure_delegate();
+}
+
+/// Dispatches a native macOS desktop notification directly from `Hive.app` via
+/// `NSUserNotificationCenter` so macOS displays Hive's own `AppIcon.icns` app logo (rather than
+/// Script Editor's icon from `osascript`), stays visible in the foreground, and activates Hive on click.
+pub fn send_macos_notification(title: &str, subtitle: &str, body: &str, play_sound: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let title = title.trim().to_string();
+        let subtitle = subtitle.trim().to_string();
+        let body: String = body.trim().chars().take(180).collect();
+        macos_native_notif::deliver(title, subtitle, body, play_sound);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (title, subtitle, body, play_sound);
+    }
+}
+
+pub fn format_relative_ts(ts: i64) -> String {
+    if ts <= 0 {
+        return "-".to_string();
+    }
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_opt(ts, 0).single() {
+        Some(dt) => dt.format("%H:%M:%S").to_string(),
+        None => "-".to_string(),
+    }
+}
+
+/// Scans locally listening TCP ports (`lsof -nP -iTCP -sTCP:LISTEN -F pcn` on Unix).
+pub fn scan_local_listening_ports() -> Vec<ListeningPort> {
+    #[cfg(unix)]
+    {
+        let Ok(out) = std::process::Command::new("lsof")
+            .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"])
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        parse_lsof_listening_ports(&String::from_utf8_lossy(&out.stdout))
+    }
+    #[cfg(not(unix))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn parse_lsof_listening_ports(raw: &str) -> Vec<ListeningPort> {
+    let mut ports = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cur_pid: u32 = 0;
+    let mut cur_proc = String::new();
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            cur_pid = rest.trim().parse().unwrap_or(0);
+            cur_proc.clear();
+        } else if let Some(rest) = line.strip_prefix('c') {
+            cur_proc = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix('n') {
+            let addr = rest.trim();
+            let port_part = addr
+                .rsplit(':')
+                .next()
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|s| s.parse::<u16>().ok());
+            if let Some(port) = port_part {
+                if seen.insert(port) {
+                    ports.push(ListeningPort {
+                        port,
+                        pid: cur_pid,
+                        process: if cur_proc.is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            cur_proc.clone()
+                        },
+                        addr: addr.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    ports.sort_by_key(|p| p.port);
+    ports
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberSelectTabAction {
+    KeepCurrent,
+    ActivateExisting(usize),
+    OpenWorkingStream,
+}
+
+#[derive(Debug, Clone)]
+pub struct TabSnapshotForMemberSelect {
+    pub agent_member: Option<String>,
+    pub has_live_or_attached_pty: bool,
+    pub is_hibernated: bool,
+}
+
+/// Decides how single-click `select_member` updates center tabs without disturbing active previews:
+/// - Activates an existing `AgentCli` tab for `member_name` ONLY if it has a live/attached or
+///   hibernated PTY (or the member is currently `working`).
+/// - Opens a live-follow stream tab ONLY if the session has zero open tabs AND the member is `working`.
+/// - Otherwise preserves the current center tab (`FilePreview` / `Diff` / `Web` / `Shell` / other live
+///   terminals) and never force-inserts a blank `AgentCli { terminal: None }` landing card.
+pub fn resolve_member_select_tab_action(
+    tabs: &[TabSnapshotForMemberSelect],
+    member_name: &str,
+    is_working: bool,
+) -> MemberSelectTabAction {
+    if let Some(pos) = tabs.iter().position(|t| {
+        t.agent_member.as_deref() == Some(member_name)
+            && (t.has_live_or_attached_pty || t.is_hibernated || is_working)
+    }) {
+        return MemberSelectTabAction::ActivateExisting(pos);
+    }
+    if tabs.is_empty() && is_working {
+        return MemberSelectTabAction::OpenWorkingStream;
+    }
+    MemberSelectTabAction::KeepCurrent
+}
+
+pub fn should_hibernate_idle_tab(
+    is_protected: bool,
+    is_working_member: bool,
+    idle_for: Duration,
+    sleep_mins: u32,
+) -> bool {
+    if sleep_mins == 0 || is_protected || is_working_member {
+        return false;
+    }
+    idle_for >= Duration::from_secs(u64::from(sleep_mins) * 60)
+}
+
+/// Matches an unbound Agent CLI tab (live or restored from legacy prefs without `native_session_id`)
+/// to its native provider conversation record using normalized driver, workspace directory match,
+/// uniqueness against already-bound IDs, and either live timestamp proximity or historical fallback.
+pub fn match_unbound_agent_tab_session_id(
+    driver: &str,
+    work_dir: &str,
+    started_at: i64,
+    title_hint: &str,
+    allow_historical_fallback: bool,
+    bound_ids: &HashSet<String>,
+    history: &[AgentHistoryEntry],
+) -> Option<AgentHistoryEntry> {
+    let wd = work_dir.trim();
+    let mut candidates: Vec<&AgentHistoryEntry> = history
+        .iter()
+        .filter(|e| {
+            if !drivers_match(&e.driver, driver) {
+                return false;
+            }
+            if bound_ids.contains(e.session_id.trim()) {
+                return false;
+            }
+            if !wd.is_empty() && !e.workspace.trim().is_empty() {
+                let same_dir = paths_refer_same_dir(&e.workspace, wd)
+                    || path_is_within_root(&e.workspace, wd);
+                if !same_dir {
+                    return false;
+                }
+            } else if !wd.is_empty() && e.workspace.trim().is_empty() {
+                return false;
+            }
+            if allow_historical_fallback {
+                true
+            } else {
+                let f_ok = e.first_ts > 0 && e.first_ts >= started_at.saturating_sub(15);
+                let l_ok = e.last_ts > 0 && e.last_ts >= started_at.saturating_sub(5);
+                f_ok || l_ok
+            }
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    if allow_historical_fallback {
+        // Extract title suffix after `" · "` (e.g. `"Antigravity · /resume"` -> `"/resume"`)
+        let hint_suffix = title_hint
+            .split_once(" · ")
+            .map(|(_, r)| r.trim().to_lowercase())
+            .filter(|s| s.len() >= 3);
+        if let Some(hint) = hint_suffix {
+            if let Some(exact) = candidates.iter().find(|e| {
+                e.session_id.to_lowercase().starts_with(&hint)
+                    || e.title.to_lowercase().contains(&hint)
+            }) {
+                return Some((*exact).clone());
+            }
+        }
+        candidates.sort_by(|a, b| b.last_ts.cmp(&a.last_ts));
+        return candidates.first().map(|e| (*e).clone());
+    }
+
+    // Live binding: prefer the session created closest to `started_at`, tie-break by newest `last_ts`.
+    candidates.sort_by(|a, b| {
+        let a_ref = if a.first_ts > 0 { a.first_ts } else { a.last_ts };
+        let b_ref = if b.first_ts > 0 { b.first_ts } else { b.last_ts };
+        let a_dist = (a_ref - started_at).abs();
+        let b_dist = (b_ref - started_at).abs();
+        a_dist
+            .cmp(&b_dist)
+            .then_with(|| b.last_ts.cmp(&a.last_ts))
+    });
+    candidates.first().map(|e| (*e).clone())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedTerminalPath {
+    File { root_dir: String, rel_path: String },
+    Directory(PathBuf),
+}
+
+fn expand_tilde_path(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return format!("{}/{}", home.trim_end_matches('/'), rest);
+            }
+        }
+    }
+    raw.to_string()
+}
+
+/// Resolves a clicked terminal path (relative, `~/`, or absolute file/directory) against `work_dir`,
+/// `repo_root`, and `extra_dirs`. Rejects relative `..` traversal outside workspace boundaries while
+/// allowing explicit existing absolute local files (e.g. `/Volumes/.../REPORT.md`) and directories.
+pub fn resolve_terminal_link_target(
+    work_dir: &str,
+    repo_root: &str,
+    extra_dirs: &[String],
+    raw_path: &str,
+) -> Option<ResolvedTerminalPath> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let expanded = expand_tilde_path(trimmed);
+    let mut roots: Vec<&str> = Vec::new();
+    if !work_dir.trim().is_empty() {
+        roots.push(work_dir.trim());
+    }
+    if !repo_root.trim().is_empty() && !roots.contains(&repo_root.trim()) {
+        roots.push(repo_root.trim());
+    }
+    for d in extra_dirs {
+        let dt = d.trim();
+        if !dt.is_empty() && !roots.contains(&dt) {
+            roots.push(dt);
+        }
+    }
+
+    let is_abs = Path::new(&expanded).is_absolute();
+    for root in &roots {
+        let Ok(canon_root) = std::fs::canonicalize(Path::new(root)) else {
+            continue;
+        };
+        let candidate_rel = if is_abs {
+            let Ok(canon_target) = std::fs::canonicalize(&expanded) else {
+                continue;
+            };
+            let Ok(stripped) = canon_target.strip_prefix(&canon_root) else {
+                continue;
+            };
+            stripped
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/")
+        } else {
+            expanded.trim_start_matches("./").to_string()
+        };
+        if candidate_rel.is_empty() && is_abs {
+            return Some(ResolvedTerminalPath::Directory(canon_root));
+        }
+        if let Ok((abs_path, norm_rel)) =
+            crate::fs_browser::resolve_safe_path(&canon_root, &candidate_rel)
+        {
+            if abs_path.is_file() {
+                return Some(ResolvedTerminalPath::File {
+                    root_dir: canon_root.to_string_lossy().to_string(),
+                    rel_path: norm_rel,
+                });
+            }
+            if abs_path.is_dir() {
+                return Some(ResolvedTerminalPath::Directory(abs_path));
+            }
+        }
+    }
+
+    // For explicit local absolute paths (or expanded `~/` paths) outside the workspace roots,
+    // allow opening real existing files (e.g. external report/log files) or directories directly.
+    if is_abs {
+        if let Ok(canon_target) = std::fs::canonicalize(&expanded) {
+            if canon_target.is_file() {
+                if let (Some(parent), Some(fname)) = (canon_target.parent(), canon_target.file_name())
+                {
+                    return Some(ResolvedTerminalPath::File {
+                        root_dir: parent.to_string_lossy().to_string(),
+                        rel_path: fname.to_string_lossy().to_string(),
+                    });
+                }
+            } else if canon_target.is_dir() {
+                return Some(ResolvedTerminalPath::Directory(canon_target));
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a `path/to/file` link clicked inside a terminal against `work_dir` (and fallback `repo_root`).
+/// Relative traversal (`..`) outside workspace roots is strictly rejected, while real existing absolute
+/// files outside the workspace resolve to `(parent_dir, file_name)` for direct preview/editing.
+#[allow(dead_code)]
+pub fn resolve_terminal_link_path(
+    work_dir: &str,
+    repo_root: &str,
+    raw_path: &str,
+) -> Option<(String, String)> {
+    match resolve_terminal_link_target(work_dir, repo_root, &[], raw_path) {
+        Some(ResolvedTerminalPath::File { root_dir, rel_path }) => Some((root_dir, rel_path)),
+        _ => None,
+    }
+}
+
+pub fn recent_member_turn_events(
+    events: &[TurnEvent],
+    member_name: &str,
+    max_count: usize,
+) -> Vec<TurnEvent> {
+    if max_count == 0 {
+        return Vec::new();
+    }
+    let filtered: Vec<TurnEvent> = events
+        .iter()
+        .filter(|ev| ev.member_name.is_empty() || ev.member_name == member_name)
+        .cloned()
+        .collect();
+    if filtered.len() <= max_count {
+        filtered
+    } else {
+        filtered[filtered.len() - max_count..].to_vec()
+    }
+}
+
+pub fn takeover_pending_key(session_id: &str, member_name: &str) -> String {
+    format!("{session_id}:{member_name}")
+}
+
+pub fn sync_active_member_for_tab(
+    active_member_name: &mut String,
+    plan_focused: &mut bool,
+    tab_member_name: &str,
+) -> bool {
+    let trimmed = tab_member_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let changed = active_member_name.as_str() != trimmed || *plan_focused;
+    if changed {
+        *active_member_name = trimmed.to_string();
+        *plan_focused = false;
+    }
+    changed
+}
+
+pub fn should_restore_after_takeover(member: &Member) -> bool {
+    member.state.trim().eq_ignore_ascii_case("hibernated")
+        && member.state_reason.trim() == HUMAN_TAKEOVER_REASON
+}
+
+pub fn restore_waiting_if_human_takeover(
+    daemon: &DaemonClient,
+    session_id: &str,
+    member_name: &str,
+) -> bool {
+    let Ok(st) = daemon.session_status(session_id) else {
+        return false;
+    };
+    let Some(mem) = st.members.iter().find(|m| m.name == member_name) else {
+        return false;
+    };
+    if !should_restore_after_takeover(mem) {
+        return false;
+    }
+    daemon
+        .set_worker_state(session_id, member_name, "waiting", "")
+        .is_ok()
+}
+
+pub fn interrupt_and_wait_member_settled(
+    daemon: &DaemonClient,
+    session_id: &str,
+    member_name: &str,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> anyhow::Result<(SessionStatus, Member)> {
+    daemon.set_worker_state(session_id, member_name, "hibernated", HUMAN_TAKEOVER_REASON)?;
+
+    let deadline = Instant::now() + timeout;
+    let mut last_result: Option<(SessionStatus, Member)> = None;
+
+    loop {
+        if let Ok(st) = daemon.session_status(session_id) {
+            if let Some(mem) = st.members.iter().find(|m| m.name == member_name).cloned() {
+                let settled = !mem.state.trim().eq_ignore_ascii_case("working")
+                    && mem.active_turn_id.trim().is_empty();
+                last_result = Some((st, mem));
+                if settled {
+                    break;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(poll_interval);
+    }
+
+    if let Some(pair) = last_result {
+        return Ok(pair);
+    }
+    let st = daemon.session_status(session_id)?;
+    let mem = st
+        .members
+        .iter()
+        .find(|m| m.name == member_name)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("未找到成员 @{member_name}"))?;
+    Ok((st, mem))
+}
+
+pub fn wait_for_bridge_and_restore_waiting<F>(
+    daemon: &DaemonClient,
+    session_id: &str,
+    member_name: &str,
+    base_live_terminals: i32,
+    is_alive: F,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> bool
+where
+    F: Fn() -> bool,
+{
+    let start = Instant::now();
+    let deadline = start + timeout;
+
+    while is_alive() {
+        if let Ok(st) = daemon.session_status(session_id) {
+            if let Some(mem) = st.members.iter().find(|m| m.name == member_name) {
+                if !should_restore_after_takeover(mem) {
+                    return false;
+                }
+                let bridge_ready = mem.live_terminals > base_live_terminals
+                    || (mem.live_terminals > 0 && start.elapsed() >= Duration::from_millis(300));
+                if bridge_ready {
+                    return daemon
+                        .set_worker_state(session_id, member_name, "waiting", "")
+                        .is_ok();
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(poll_interval);
+    }
+    // Guarded fallback: if the terminal exited before bridge registration or timed out,
+    // restore `waiting` ONLY when still in `hibernated (human_takeover)` (never overrides manual_pause).
+    restore_waiting_if_human_takeover(daemon, session_id, member_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_recent_member_turn_events_filters_and_keeps_tail() {
+        let events = vec![
+            TurnEvent {
+                id: 1,
+                member_name: "gpt".into(),
+                kind: "thinking".into(),
+                summary: "old-1".into(),
+                ..Default::default()
+            },
+            TurnEvent {
+                id: 2,
+                member_name: "other".into(),
+                kind: "tool_call".into(),
+                summary: "skip-me".into(),
+                ..Default::default()
+            },
+            TurnEvent {
+                id: 3,
+                member_name: "gpt".into(),
+                kind: "tool_call".into(),
+                summary: "mid-2".into(),
+                ..Default::default()
+            },
+            TurnEvent {
+                id: 4,
+                member_name: "gpt".into(),
+                kind: "tool_result".into(),
+                summary: "new-3".into(),
+                ..Default::default()
+            },
+        ];
+
+        let got = recent_member_turn_events(&events, "gpt", 2);
+        let summaries: Vec<&str> = got.iter().map(|e| e.summary.as_str()).collect();
+        assert_eq!(summaries, vec!["mid-2", "new-3"]);
+    }
+
+    #[test]
+    fn test_should_restore_after_takeover_guard() {
+        let takeover = Member {
+            name: "gpt".into(),
+            state: "hibernated".into(),
+            state_reason: HUMAN_TAKEOVER_REASON.into(),
+            ..Default::default()
+        };
+        assert!(should_restore_after_takeover(&takeover));
+
+        let manual_pause = Member {
+            name: "gpt".into(),
+            state: "hibernated".into(),
+            state_reason: "manual_pause".into(),
+            ..Default::default()
+        };
+        assert!(!should_restore_after_takeover(&manual_pause));
+
+        let waiting = Member {
+            name: "gpt".into(),
+            state: "waiting".into(),
+            state_reason: String::new(),
+            ..Default::default()
+        };
+        assert!(!should_restore_after_takeover(&waiting));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_interrupt_settle_and_restore_after_bridge_sequence() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Mutex;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("hive.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        #[derive(Default)]
+        struct MockState {
+            state: String,
+            reason: String,
+            active_turn_id: String,
+            native_session_id: String,
+            live_terminals: i32,
+            status_polls_after_hibernate: usize,
+            calls: Vec<(String, String, String)>,
+        }
+
+        let shared = Arc::new(Mutex::new(MockState {
+            state: "working".into(),
+            reason: String::new(),
+            active_turn_id: "turn_99".into(),
+            native_session_id: String::new(),
+            live_terminals: 0,
+            status_polls_after_hibernate: 0,
+            calls: Vec::new(),
+        }));
+        let shared_srv = shared.clone();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = stop_srv.clone();
+        listener.set_nonblocking(true).unwrap();
+
+        let srv_handle = std::thread::spawn(move || {
+            while !stop_srv_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut line = String::new();
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].as_str().unwrap_or("1").to_string();
+                        let method = req["method"].as_str().unwrap_or("").to_string();
+                        let mut st = shared_srv.lock().unwrap();
+                        let resp = match method.as_str() {
+                            "worker.state" => {
+                                let new_state =
+                                    req["params"]["state"].as_str().unwrap_or("").to_string();
+                                let new_reason =
+                                    req["params"]["reason"].as_str().unwrap_or("").to_string();
+                                st.calls.push((method, new_state.clone(), new_reason.clone()));
+                                st.state = new_state;
+                                st.reason = new_reason;
+                                serde_json::json!({ "id": id, "ok": true, "result": {} })
+                            }
+                            "session.status" => {
+                                if st.state == "hibernated" {
+                                    st.status_polls_after_hibernate += 1;
+                                    // Simulate headless driver finishing & binding native_session_id on 2nd poll
+                                    if st.status_polls_after_hibernate >= 2 {
+                                        st.active_turn_id.clear();
+                                        st.native_session_id = "codex-sess-fresh-777".into();
+                                    }
+                                    // Simulate terminal_bridge registering on 4th poll
+                                    if st.status_polls_after_hibernate >= 4 {
+                                        st.live_terminals = 1;
+                                    }
+                                }
+                                serde_json::json!({
+                                    "id": id,
+                                    "ok": true,
+                                    "result": {
+                                        "session": { "id": "hs_takeover_1", "name": "demo", "repo_root": "/tmp" },
+                                        "lease": { "session_id": "hs_takeover_1" },
+                                        "members": [{
+                                            "session_id": "hs_takeover_1",
+                                            "name": "gpt",
+                                            "role": "worker",
+                                            "driver": "codex",
+                                            "state": st.state,
+                                            "state_reason": st.reason,
+                                            "active_turn_id": st.active_turn_id,
+                                            "native_session_id": st.native_session_id,
+                                            "live_terminals": st.live_terminals
+                                        }]
+                                    }
+                                })
+                            }
+                            _ => serde_json::json!({ "id": id, "ok": true, "result": {} }),
+                        };
+                        let mut out = serde_json::to_string(&resp).unwrap();
+                        out.push('\n');
+                        let _ = stream.write_all(out.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = DaemonClient::new(tmp.path().to_path_buf());
+        let (_st, mem) = interrupt_and_wait_member_settled(
+            &client,
+            "hs_takeover_1",
+            "gpt",
+            Duration::from_secs(2),
+            Duration::from_millis(15),
+        )
+        .unwrap();
+        assert_eq!(mem.state, "hibernated");
+        assert_eq!(mem.state_reason, HUMAN_TAKEOVER_REASON);
+        assert_eq!(mem.active_turn_id, "");
+        assert_eq!(mem.native_session_id, "codex-sess-fresh-777");
+
+        let restored = wait_for_bridge_and_restore_waiting(
+            &client,
+            "hs_takeover_1",
+            "gpt",
+            mem.live_terminals,
+            || true,
+            Duration::from_secs(2),
+            Duration::from_millis(15),
+        );
+        assert!(restored, "expected worker.state restored to waiting after bridge registered");
+
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = srv_handle.join();
+
+        let final_st = shared.lock().unwrap();
+        assert_eq!(final_st.state, "waiting");
+        assert_eq!(final_st.calls.len(), 2);
+        assert_eq!(
+            final_st.calls[0],
+            (
+                "worker.state".into(),
+                "hibernated".into(),
+                HUMAN_TAKEOVER_REASON.into()
+            )
+        );
+        assert_eq!(
+            final_st.calls[1],
+            ("worker.state".into(), "waiting".into(), String::new())
+        );
+    }
+
+    #[test]
+    fn test_sync_active_member_for_tab_and_takeover_key() {
+        let mut active = "coord".to_string();
+        let mut plan_focused = true;
+        assert!(sync_active_member_for_tab(&mut active, &mut plan_focused, "gpt"));
+        assert_eq!(active, "gpt");
+        assert!(!plan_focused);
+        // Repeating the same member without plan_focused returns false (no redundant fetch).
+        assert!(!sync_active_member_for_tab(&mut active, &mut plan_focused, "gpt"));
+        // Switching to another member updates cleanly.
+        assert!(sync_active_member_for_tab(
+            &mut active,
+            &mut plan_focused,
+            "verifier"
+        ));
+        assert_eq!(active, "verifier");
+        assert_eq!(takeover_pending_key("hs_1", "gpt"), "hs_1:gpt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_fast_exit_fallback_restores_human_takeover_but_preserves_manual_pause() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Mutex;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("hive.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        #[derive(Default)]
+        struct St {
+            state: String,
+            reason: String,
+            calls: Vec<(String, String)>,
+        }
+        let shared = Arc::new(Mutex::new(St {
+            state: "hibernated".into(),
+            reason: HUMAN_TAKEOVER_REASON.into(),
+            calls: Vec::new(),
+        }));
+        let shared_srv = shared.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut line = String::new();
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].as_str().unwrap_or("1").to_string();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let mut st = shared_srv.lock().unwrap();
+                        let resp = match method {
+                            "worker.state" => {
+                                let ns = req["params"]["state"].as_str().unwrap_or("").to_string();
+                                let nr = req["params"]["reason"].as_str().unwrap_or("").to_string();
+                                st.calls.push((ns.clone(), nr.clone()));
+                                st.state = ns;
+                                st.reason = nr;
+                                serde_json::json!({ "id": id, "ok": true, "result": {} })
+                            }
+                            "session.status" => serde_json::json!({
+                                "id": id,
+                                "ok": true,
+                                "result": {
+                                    "session": { "id": "hs_fb", "name": "fb", "repo_root": "/tmp" },
+                                    "lease": { "session_id": "hs_fb" },
+                                    "members": [{
+                                        "session_id": "hs_fb",
+                                        "name": "gpt",
+                                        "role": "worker",
+                                        "driver": "codex",
+                                        "state": st.state,
+                                        "state_reason": st.reason,
+                                        "live_terminals": 0
+                                    }]
+                                }
+                            }),
+                            _ => serde_json::json!({ "id": id, "ok": true, "result": {} }),
+                        };
+                        let mut out = serde_json::to_string(&resp).unwrap();
+                        out.push('\n');
+                        let _ = stream.write_all(out.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = DaemonClient::new(tmp.path().to_path_buf());
+        // Case 1: Terminal exits immediately (`is_alive == false`) before bridge ever connects -> fallback restores waiting!
+        let restored = wait_for_bridge_and_restore_waiting(
+            &client,
+            "hs_fb",
+            "gpt",
+            0,
+            || false,
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+        );
+        assert!(restored, "fast-exit terminal must fallback-restore human_takeover to waiting");
+        assert_eq!(shared.lock().unwrap().state, "waiting");
+
+        // Case 2: If state was changed to manual_pause, fallback MUST NOT override it.
+        {
+            let mut st = shared.lock().unwrap();
+            st.state = "hibernated".into();
+            st.reason = "manual_pause".into();
+            st.calls.clear();
+        }
+        let restored_manual = restore_waiting_if_human_takeover(&client, "hs_fb", "gpt");
+        assert!(!restored_manual);
+        assert!(shared.lock().unwrap().calls.is_empty());
+        assert_eq!(shared.lock().unwrap().state, "hibernated");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn test_should_hibernate_idle_tab_policy() {
+        let long_idle = Duration::from_secs(45 * 60);
+        let short_idle = Duration::from_secs(10 * 60);
+        // sleep_mins == 0 disables auto-sleep
+        assert!(!should_hibernate_idle_tab(false, false, long_idle, 0));
+        // Active / split-visible (protected) tabs never hibernate
+        assert!(!should_hibernate_idle_tab(true, false, long_idle, 30));
+        // Working agent members never hibernate
+        assert!(!should_hibernate_idle_tab(false, true, long_idle, 30));
+        // Idle below threshold does not hibernate
+        assert!(!should_hibernate_idle_tab(false, false, short_idle, 30));
+        // Unprotected, non-working tab at or over threshold hibernates
+        assert!(should_hibernate_idle_tab(
+            false,
+            false,
+            Duration::from_secs(30 * 60),
+            30
+        ));
+        assert!(should_hibernate_idle_tab(false, false, long_idle, 30));
+    }
+
+    #[test]
+    fn test_resolve_terminal_link_path_boundary_security() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work_dir = tmp.path().join("workspace");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(work_dir.join("src/nested")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let target_file = work_dir.join("src/nested/main.rs");
+        std::fs::write(&target_file, "fn main() {}\n").unwrap();
+        let outside_file = outside_dir.join("secret.txt");
+        std::fs::write(&outside_file, "secret\n").unwrap();
+
+        let work_str = work_dir.to_string_lossy().to_string();
+        let canon_work = std::fs::canonicalize(&work_dir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        // Relative path inside workspace resolves cleanly
+        let got_rel = resolve_terminal_link_path(&work_str, &work_str, "src/nested/main.rs");
+        assert_eq!(got_rel, Some((canon_work.clone(), "src/nested/main.rs".into())));
+
+        // ./ prefixed relative path resolves cleanly
+        let got_dot = resolve_terminal_link_path(&work_str, &work_str, "./src/nested/main.rs");
+        assert_eq!(got_dot, Some((canon_work.clone(), "src/nested/main.rs".into())));
+
+        // Absolute path inside workspace resolves cleanly
+        let got_abs = resolve_terminal_link_path(
+            &work_str,
+            &work_str,
+            &target_file.to_string_lossy(),
+        );
+        assert_eq!(got_abs, Some((canon_work, "src/nested/main.rs".into())));
+
+        // Traversal escape attempt must be rejected
+        assert_eq!(
+            resolve_terminal_link_path(&work_str, &work_str, "../outside/secret.txt"),
+            None
+        );
+        assert_eq!(
+            resolve_terminal_link_path(&work_str, &work_str, "../../etc/passwd"),
+            None
+        );
+
+        // Explicit existing absolute file outside workspace resolves to `(parent_dir, file_name)`
+        // so reports/logs outside the git repo can also be opened directly on click.
+        let canon_outside = std::fs::canonicalize(&outside_dir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(
+            resolve_terminal_link_path(&work_str, &work_str, &outside_file.to_string_lossy()),
+            Some((canon_outside, "secret.txt".into()))
+        );
+
+        // Non-existent file or empty path returns None
+        assert_eq!(
+            resolve_terminal_link_path(&work_str, &work_str, "src/missing.rs"),
+            None
+        );
+        assert_eq!(resolve_terminal_link_path(&work_str, &work_str, "   "), None);
+    }
+
+    #[test]
+    fn test_resolve_member_select_tab_action_preserves_preview_and_handles_working_or_live_pty() {
+        let preview_tab = TabSnapshotForMemberSelect {
+            agent_member: None,
+            has_live_or_attached_pty: false,
+            is_hibernated: false,
+        };
+        let coord_live_tab = TabSnapshotForMemberSelect {
+            agent_member: Some("coord".into()),
+            has_live_or_attached_pty: true,
+            is_hibernated: false,
+        };
+        let gpt_hibernated_tab = TabSnapshotForMemberSelect {
+            agent_member: Some("gpt".into()),
+            has_live_or_attached_pty: false,
+            is_hibernated: true,
+        };
+        let verifier_blank_tab = TabSnapshotForMemberSelect {
+            agent_member: Some("verifier".into()),
+            has_live_or_attached_pty: false,
+            is_hibernated: false,
+        };
+
+        // 1. Viewing FilePreview/Diff and clicking a waiting member with no PTY -> KeepCurrent
+        assert_eq!(
+            resolve_member_select_tab_action(&[preview_tab.clone()], "gpt", false),
+            MemberSelectTabAction::KeepCurrent
+        );
+
+        // 2. Viewing FilePreview/Diff and clicking a member with a live PTY -> ActivateExisting
+        assert_eq!(
+            resolve_member_select_tab_action(
+                &[preview_tab.clone(), coord_live_tab.clone()],
+                "coord",
+                false
+            ),
+            MemberSelectTabAction::ActivateExisting(1)
+        );
+
+        // 3. Viewing FilePreview/Diff and clicking a member with a hibernated PTY -> ActivateExisting
+        assert_eq!(
+            resolve_member_select_tab_action(
+                &[preview_tab.clone(), gpt_hibernated_tab],
+                "gpt",
+                false
+            ),
+            MemberSelectTabAction::ActivateExisting(1)
+        );
+
+        // 4. Residual blank (unlaunched, non-hibernated, non-working) AgentCli tab does NOT hijack preview
+        assert_eq!(
+            resolve_member_select_tab_action(
+                &[preview_tab.clone(), verifier_blank_tab.clone()],
+                "verifier",
+                false
+            ),
+            MemberSelectTabAction::KeepCurrent
+        );
+
+        // 5. Empty tab bar + working member -> OpenWorkingStream
+        assert_eq!(
+            resolve_member_select_tab_action(&[], "gpt", true),
+            MemberSelectTabAction::OpenWorkingStream
+        );
+
+        // 6. Empty tab bar + waiting member -> KeepCurrent (no blank intro card inserted)
+        assert_eq!(
+            resolve_member_select_tab_action(&[], "gpt", false),
+            MemberSelectTabAction::KeepCurrent
+        );
+
+        // 7. Existing preview + working member without tab -> KeepCurrent (preserve preview until double-click/Enter)
+        assert_eq!(
+            resolve_member_select_tab_action(&[preview_tab], "gpt", true),
+            MemberSelectTabAction::KeepCurrent
+        );
+    }
+
+    #[test]
+    fn test_classify_board_post_category_mapping() {
+        assert_eq!(
+            classify_board_post_category("BLOCKER"),
+            ActivityCategory::NeedsAttention
+        );
+        assert_eq!(
+            classify_board_post_category("HUMAN_GATE"),
+            ActivityCategory::NeedsAttention
+        );
+        assert_eq!(
+            classify_board_post_category("SYSTEM_ALERT"),
+            ActivityCategory::NeedsAttention
+        );
+        assert_eq!(
+            classify_board_post_category("SUMMARY"),
+            ActivityCategory::SessionCompleted
+        );
+        assert_eq!(
+            classify_board_post_category("VERDICT"),
+            ActivityCategory::SessionCompleted
+        );
+        assert_eq!(
+            classify_board_post_category("STATUS"),
+            ActivityCategory::BoardDynamic
+        );
+        assert_eq!(ActivityCategory::ALL.len(), 4);
+    }
+
+    #[test]
+    fn test_session_local_right_split_and_auto_close_without_fallback() {
+        let mut sess_a = SessionTabSet::default();
+        sess_a.tabs.push(WorkspaceTab {
+            id: 1,
+            title: "@agy".into(),
+            kind: TabKind::AgentCli {
+                member_name: "agy".into(),
+                terminal: None,
+                native_session_id: None,
+                started_at: 0,
+            },
+        });
+        sess_a.tabs.push(WorkspaceTab {
+            id: 2,
+            title: "other.rs".into(),
+            kind: TabKind::Diff {
+                work_dir: "/tmp".into(),
+                rel_path: "other.rs".into(),
+                raw_diff: String::new(),
+                lines: Vec::new(),
+            },
+        });
+        sess_a.tabs.push(WorkspaceTab {
+            id: 3,
+            title: "opened.rs".into(),
+            kind: TabKind::Diff {
+                work_dir: "/tmp".into(),
+                rel_path: "opened.rs".into(),
+                raw_diff: String::new(),
+                lines: Vec::new(),
+            },
+        });
+        // Terminal stays on left (0), opened file on right (tab id 3 -> index 2)
+        sess_a.active_index = 0;
+        sess_a.split_right_tab_id = Some(3);
+        assert_eq!(sess_a.resolved_split_right_index(), Some(2));
+
+        // Another session B remains completely unaffected (local split state!)
+        let mut sess_b = SessionTabSet::default();
+        sess_b.tabs.push(WorkspaceTab {
+            id: 10,
+            title: "@coord".into(),
+            kind: TabKind::AgentCli {
+                member_name: "coord".into(),
+                terminal: None,
+                native_session_id: None,
+                started_at: 0,
+            },
+        });
+        sess_b.tabs.push(WorkspaceTab {
+            id: 11,
+            title: "readme.md".into(),
+            kind: TabKind::Diff {
+                work_dir: "/tmp".into(),
+                rel_path: "readme.md".into(),
+                raw_diff: String::new(),
+                lines: Vec::new(),
+            },
+        });
+        assert_eq!(sess_b.resolved_split_right_index(), None);
+
+        // Closing the opened right-split file (id 3) auto-closes split even though 2 tabs remain (no fallback!)
+        sess_a.tabs.remove(2);
+        assert_eq!(sess_a.tabs.len(), 2);
+        assert_eq!(sess_a.resolved_split_right_index(), None);
+    }
+
+    #[test]
+    fn test_match_unbound_agent_tab_session_id_live_and_restart_fallback() {
+        let history = vec![
+            AgentHistoryEntry {
+                driver: "agy".into(),
+                session_id: "conv-other-proj".into(),
+                title: "unrelated".into(),
+                workspace: "/tmp/other".into(),
+                project_name: "other".into(),
+                first_ts: 1005,
+                last_ts: 1020,
+                turn_count: 2,
+                hive_session_id: None,
+                hive_member_name: None,
+            },
+            AgentHistoryEntry {
+                driver: "agy".into(),
+                session_id: "conv-already-bound".into(),
+                title: "old bound".into(),
+                workspace: "/tmp/proj".into(),
+                project_name: "proj".into(),
+                first_ts: 1002,
+                last_ts: 1050,
+                turn_count: 4,
+                hive_session_id: None,
+                hive_member_name: None,
+            },
+            AgentHistoryEntry {
+                driver: "agy".into(),
+                session_id: "conv-fresh-live".into(),
+                title: "new chat".into(),
+                workspace: "/tmp/proj".into(),
+                project_name: "proj".into(),
+                first_ts: 1004,
+                last_ts: 1010,
+                turn_count: 1,
+                hive_session_id: None,
+                hive_member_name: None,
+            },
+            AgentHistoryEntry {
+                driver: "agy".into(),
+                session_id: "conv-legacy-resume".into(),
+                title: "/resume previous task".into(),
+                workspace: "/tmp/proj".into(),
+                project_name: "proj".into(),
+                first_ts: 500,
+                last_ts: 800,
+                turn_count: 6,
+                hive_session_id: None,
+                hive_member_name: None,
+            },
+        ];
+
+        let mut bound = HashSet::new();
+        bound.insert("conv-already-bound".to_string());
+
+        // Live binding ignores other project, ignores already-bound, ignores old pre-launch session, binds fresh one.
+        let live = match_unbound_agent_tab_session_id(
+            "antigravity",
+            "/tmp/proj",
+            1000,
+            "Antigravity",
+            false,
+            &bound,
+            &history,
+        )
+        .expect("should bind live session");
+        assert_eq!(live.session_id, "conv-fresh-live");
+
+        // Restart fallback for legacy tab `"Antigravity · /resume"` prefers matching title hint!
+        let legacy = match_unbound_agent_tab_session_id(
+            "agy",
+            "/tmp/proj",
+            0,
+            "Antigravity · /resume",
+            true,
+            &bound,
+            &history,
+        )
+        .expect("should recover legacy resumed session");
+        assert_eq!(legacy.session_id, "conv-legacy-resume");
+    }
+
+    #[test]
+    fn test_dual_pane_independent_tab_groups_and_notif_cstr_sanitize() {
+        let mut set = SessionTabSet::default();
+        for (id, title) in [(1, "@agy"), (2, "a.png"), (3, "b.rs")] {
+            set.tabs.push(WorkspaceTab {
+                id,
+                title: title.into(),
+                kind: TabKind::Diff {
+                    work_dir: "/tmp".into(),
+                    rel_path: title.into(),
+                    raw_diff: String::new(),
+                    lines: Vec::new(),
+                },
+            });
+        }
+        set.primary_active_tab_id = Some(1);
+        set.assign_tab_to_secondary(2, false);
+        set.assign_tab_to_secondary(3, true);
+        assert_eq!(set.primary_tab_indices(), vec![0]);
+        assert_eq!(set.secondary_tab_indices(), vec![1, 2]);
+        assert_eq!(set.resolved_primary_index(), Some(0));
+        assert_eq!(set.resolved_split_right_index(), Some(2));
+
+        // Closing one right-pane tab switches right pane to remaining right-pane tab (id 2 -> idx 1).
+        set.tabs.remove(2);
+        set.secondary_tab_ids.remove(&3);
+        set.split_right_tab_id = None;
+        set.rebalance_pane_groups();
+        assert_eq!(set.secondary_tab_indices(), vec![1]);
+        assert_eq!(set.resolved_split_right_index(), Some(1));
+
+        // Closing the last right-pane tab auto-collapses the right split pane.
+        set.tabs.remove(1);
+        set.secondary_tab_ids.remove(&2);
+        set.split_right_tab_id = None;
+        set.rebalance_pane_groups();
+        assert!(set.secondary_tab_indices().is_empty());
+        assert_eq!(set.resolved_split_right_index(), None);
+
+        // NUL-byte sanitization for native macOS notification CString
+        let clean = sanitize_notif_cstr("Hive\0通知\0测试");
+        assert_eq!(clean.to_str().unwrap(), "Hive通知测试");
+    }
+
+    #[test]
+    fn test_cmd_w_closes_right_split_preview_and_protects_left_terminal() {
+        let mut set = SessionTabSet::default();
+        set.tabs.push(WorkspaceTab {
+            id: 1,
+            title: "@agy".into(),
+            kind: TabKind::AgentCli {
+                member_name: "agy".into(),
+                terminal: None,
+                native_session_id: None,
+                started_at: 0,
+            },
+        });
+        set.tabs.push(WorkspaceTab {
+            id: 2,
+            title: "report.md".into(),
+            kind: TabKind::Diff {
+                work_dir: "/tmp".into(),
+                rel_path: "report.md".into(),
+                raw_diff: String::new(),
+                lines: Vec::new(),
+            },
+        });
+        set.primary_active_tab_id = Some(1);
+        // Hyperlink opens right preview with secondary focus active
+        set.assign_tab_to_secondary(2, true);
+        assert_eq!(set.resolve_cmd_w_target_index(false), Some(1));
+
+        // Even if user clicks back into left terminal while right preview stays open,
+        // Cmd+W still closes the right preview tab instead of killing the left Agent CLI!
+        set.focused_pane_is_secondary = false;
+        set.rebalance_pane_groups();
+        assert_eq!(set.resolve_cmd_w_target_index(false), Some(1));
+
+        // Closing right preview collapses split back to left terminal
+        set.tabs.remove(1);
+        set.secondary_tab_ids.remove(&2);
+        set.split_right_tab_id = None;
+        set.rebalance_pane_groups();
+        assert_eq!(set.resolved_split_right_index(), None);
+        assert_eq!(set.resolve_cmd_w_target_index(false), Some(0));
+
+        // When BOTH sides are terminals (e.g. split terminal right), Cmd+W strictly follows focused pane
+        let mut two_terms = SessionTabSet::default();
+        two_terms.tabs.push(WorkspaceTab {
+            id: 10,
+            title: "@agy".into(),
+            kind: TabKind::AgentCli {
+                member_name: "agy".into(),
+                terminal: None,
+                native_session_id: None,
+                started_at: 0,
+            },
+        });
+        two_terms.tabs.push(WorkspaceTab {
+            id: 11,
+            title: "@codex".into(),
+            kind: TabKind::AgentCli {
+                member_name: "codex".into(),
+                terminal: None,
+                native_session_id: None,
+                started_at: 0,
+            },
+        });
+        two_terms.primary_active_tab_id = Some(10);
+        two_terms.assign_tab_to_secondary(11, false);
+        assert_eq!(two_terms.resolve_cmd_w_target_index(false), Some(0));
+        assert_eq!(two_terms.resolve_cmd_w_target_index(true), Some(1));
+        two_terms.focused_pane_is_secondary = true;
+        assert_eq!(two_terms.resolve_cmd_w_target_index(false), Some(1));
+    }
+}

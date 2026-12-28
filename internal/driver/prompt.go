@@ -1,0 +1,263 @@
+package driver
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/wanyakun/hive/internal/config"
+	"github.com/wanyakun/hive/internal/store"
+)
+
+const (
+	// MaxInlineUnreadPosts caps how many unread posts are inlined directly into a turn prompt.
+	MaxInlineUnreadPosts = 20
+	// MaxSinglePostBodyBytes caps the inline body size of any single post in a turn prompt (8 KiB).
+	MaxSinglePostBodyBytes = 8 * 1024
+	// MaxTurnPromptBytes caps the total rendered turn prompt size (48 KiB).
+	MaxTurnPromptBytes = 48 * 1024
+)
+
+type PromptInput struct {
+	Session          store.Session
+	Member           store.Member
+	Lease            store.WriteLease
+	WorkDir          string
+	CharterRules     []string
+	UnreadPosts      []store.BoardPost
+	ReviewRound      int
+	Gates            config.GatesConfig
+	ForceFixOnReview bool
+}
+
+// BuildTurnPrompt assembles the per-turn payload fed to headless Worker/Verifier/Monitor turns.
+// It enforces bounded unread windowing, per-post body truncation, and a hard UTF-8-safe 48 KiB cap.
+func BuildTurnPrompt(in PromptInput) string {
+	var header strings.Builder
+
+	isFirstTurn := strings.TrimSpace(in.Member.NativeSessionID) == ""
+	if isFirstTurn {
+		fmt.Fprintf(&header, "# Hive 角色宪章与隔离声明\n")
+		fmt.Fprintf(&header, "- Hive Session: `%s` (%s)\n", in.Session.ID, in.Session.Name)
+		fmt.Fprintf(&header, "- 你的身份: `@%s`（角色: `%s`，驱动: `%s`，工作区: `%s`）\n",
+			in.Member.Name, in.Member.Role, in.Member.Driver, in.Member.WorkspaceMode)
+		fmt.Fprintf(&header, "- 工作目录: `%s`\n", in.WorkDir)
+		fmt.Fprintf(&header, "- 严格隔离: 你仅可读写本 Hive Session (`%s`) 的留言板与工作区，严禁越权访问其他 Session。\n", in.Session.ID)
+		if len(in.CharterRules) > 0 {
+			header.WriteString("\n## 项目硬红线\n")
+			for _, r := range in.CharterRules {
+				fmt.Fprintf(&header, "- %s\n", r)
+			}
+		}
+		header.WriteString("\n## 协作工具协议\n")
+		header.WriteString("- 优先使用已绑定的 MCP 工具（`hive_status`、`hive_read`、`hive_post`、`hive_lock_transfer`）；\n")
+		fmt.Fprintf(&header, "- 若 MCP 工具暂不可用，可回退执行 CLI：`hive post -s %s --from %s --mention <targets> --type <TYPE> --title \"...\" --body \"...\" --lock-to <target|keep>`。\n",
+			in.Session.ID, in.Member.Name)
+		if in.Member.Role == "worker" || in.Member.Role == "verifier" {
+			header.WriteString("- 发 `PATCH` 前必须先在本地完成 `git commit` 并携带 `--commit <sha>`，同时将 `--lock-to` 原子移交给被点名的复审对象。\n")
+		}
+		header.WriteString("\n")
+	}
+
+	ownsLock := in.Lease.OwnerMember == in.Member.Name
+	fmt.Fprintf(&header, "# 本轮任务快照\n")
+	fmt.Fprintf(&header, "- Session: `%s` (%s) | Phase: `%s` | Verdict: `%s` | Review Round: `%d`\n",
+		in.Session.ID, in.Session.Name, in.Session.Phase, in.Session.Verdict, in.ReviewRound)
+	lockHolder := in.Lease.OwnerMember
+	if lockHolder == "" {
+		lockHolder = "(无)"
+	}
+	fmt.Fprintf(&header, "- 当前代码写锁: `@%s`（你当前是否持锁: `%v`）\n", lockHolder, ownsLock)
+
+	if in.ForceFixOnReview && ownsLock {
+		maxLOC := in.Gates.FixOnReviewMaxLOC
+		if maxLOC <= 0 {
+			maxLOC = 100
+		}
+		fmt.Fprintf(&header, "\n> **[MANDATORY FIX-ON-REVIEW]**\n")
+		fmt.Fprintf(&header, "> 当前评审已进入第 %d 轮（达到阈值 %d 轮），且你目前持有代码写锁。\n",
+			in.ReviewRound, in.Gates.FixOnReviewAfterRounds)
+		fmt.Fprintf(&header, "> 凡属局部可收敛缺陷（改动 ≤ %d LOC），你必须在当前工作树中**直接修改代码、跑通验证并完成本地 git commit**，再携 SHA 发帖交锁；严禁只发评论空手打回造成无效乒乓！\n",
+			maxLOC)
+	}
+
+	header.WriteString("\n# 本轮未读留言板增量\n")
+
+	footer := "\n请基于以上增量完成本轮职责，并务必通过 `hive_post`（或 `hive post`）向团队发布清晰简洁的中文结论。\n"
+	headerStr := header.String()
+
+	var bodySection strings.Builder
+	if len(in.UnreadPosts) == 0 {
+		bodySection.WriteString("（无新增未读帖，请结合当前写锁状态检查待办并通过 `hive_post` 汇报进展。）\n")
+	} else {
+		totalPosts := len(in.UnreadPosts)
+		inlineStart := 0
+		if totalPosts > MaxInlineUnreadPosts {
+			inlineStart = totalPosts - MaxInlineUnreadPosts
+		}
+		candidates := in.UnreadPosts[inlineStart:]
+		rendered := make([]string, len(candidates))
+		for i, p := range candidates {
+			rendered[i] = renderUnreadPost(in.Session.ID, in.Member.Name, p)
+		}
+
+		// Reserve budget so newest posts (especially the latest post) are always preserved
+		// within MaxTurnPromptBytes without getting chopped off from the tail.
+		const foldReserveBytes = 512
+		postsBudget := MaxTurnPromptBytes - len(headerStr) - len(footer) - foldReserveBytes
+		if postsBudget < 0 {
+			postsBudget = 0
+		}
+
+		// Pick the largest suffix of rendered posts that fits within postsBudget, always keeping the latest post.
+		keepFrom := len(rendered) - 1
+		used := len(rendered[keepFrom])
+		if used > postsBudget && postsBudget > 0 {
+			// Latest post itself exceeds remaining budget; truncate its body safely to fit.
+			rendered[keepFrom] = truncateRenderedPost(in.Session.ID, in.Member.Name, candidates[keepFrom], postsBudget)
+			used = len(rendered[keepFrom])
+		}
+		for i := keepFrom - 1; i >= 0; i-- {
+			if used+len(rendered[i]) > postsBudget {
+				break
+			}
+			used += len(rendered[i])
+			keepFrom = i
+		}
+
+		omittedCount := inlineStart + keepFrom
+		if omittedCount > 0 {
+			startSeq := in.UnreadPosts[0].Seq
+			endSeq := in.UnreadPosts[omittedCount-1].Seq
+			sinceSeq := startSeq - 1
+			if sinceSeq < 0 {
+				sinceSeq = 0
+			}
+			fmt.Fprintf(&bodySection,
+				"> **[历史未读已自动折叠]** 本轮共有 %d 条未读帖，为控制上下文与命令行体积，已折叠较早的 %d 条（`#%d..#%d`），下方仅内联展示最新 %d 条。如需查阅更早上下文，请按需调用 MCP `hive_read(session_id=%q, agent=%q, since_seq=%d, limit=%d, mark_read=false)`。\n",
+				totalPosts, omittedCount, startSeq, endSeq, totalPosts-omittedCount,
+				in.Session.ID, in.Member.Name, sinceSeq, MaxInlineUnreadPosts,
+			)
+		}
+		for i := keepFrom; i < len(rendered); i++ {
+			bodySection.WriteString(rendered[i])
+		}
+	}
+
+	out := headerStr + bodySection.String() + footer
+	if len(out) <= MaxTurnPromptBytes {
+		return out
+	}
+
+	// Final hard safety floor (e.g., if CharterRules itself was extraordinarily large):
+	// guarantee UTF-8-safe truncation <= MaxTurnPromptBytes while preserving the tail guidance.
+	truncNotice := "\n[... Prompt 已触发 48 KiB 安全上限自动截断，完整历史请通过 MCP `hive_read` 按需查阅 ...]\n"
+	tail := truncNotice + footer
+	if len(tail) >= MaxTurnPromptBytes {
+		return truncateUTF8Bytes(footer, MaxTurnPromptBytes)
+	}
+	prefix := truncateUTF8Bytes(headerStr+bodySection.String(), MaxTurnPromptBytes-len(tail))
+	return prefix + tail
+}
+
+func renderUnreadPost(sessionID, memberName string, p store.BoardPost) string {
+	var sb strings.Builder
+	mentions := "-"
+	if len(p.Mentions) > 0 {
+		mentions = "@" + strings.Join(p.Mentions, ", @")
+	}
+	fmt.Fprintf(&sb, "\n## #%d [%s] @%s -> %s | %s\n", p.Seq, p.Type, p.Author, mentions, p.Title)
+	fmt.Fprintf(&sb, "- Verdict: `%s` | Commit: `%s` | Lock After: `%s` | Round: `%d`\n\n",
+		p.Verdict, p.CommitSHA, p.LockAfter, p.ReviewRound)
+	if strings.TrimSpace(p.Body) != "" {
+		body := p.Body
+		if len(body) > MaxSinglePostBodyBytes {
+			body = truncatePostBody(sessionID, memberName, p.Seq, body, MaxSinglePostBodyBytes)
+		}
+		sb.WriteString(body)
+		sb.WriteString("\n")
+	}
+	return sb.String()
+}
+
+func truncateRenderedPost(sessionID, memberName string, p store.BoardPost, maxBytes int) string {
+	var head strings.Builder
+	mentions := "-"
+	if len(p.Mentions) > 0 {
+		mentions = "@" + strings.Join(p.Mentions, ", @")
+	}
+	fmt.Fprintf(&head, "\n## #%d [%s] @%s -> %s | %s\n", p.Seq, p.Type, p.Author, mentions, p.Title)
+	fmt.Fprintf(&head, "- Verdict: `%s` | Commit: `%s` | Lock After: `%s` | Round: `%d`\n\n",
+		p.Verdict, p.CommitSHA, p.LockAfter, p.ReviewRound)
+	headStr := head.String()
+	if maxBytes <= len(headStr)+1 {
+		return truncateUTF8Bytes(headStr, maxBytes)
+	}
+	bodyBudget := maxBytes - len(headStr) - 1
+	if bodyBudget > MaxSinglePostBodyBytes {
+		bodyBudget = MaxSinglePostBodyBytes
+	}
+	body := p.Body
+	if len(body) > bodyBudget {
+		body = truncatePostBody(sessionID, memberName, p.Seq, body, bodyBudget)
+	}
+	return headStr + body + "\n"
+}
+
+func truncatePostBody(sessionID, memberName string, seq int, body string, maxBytes int) string {
+	sinceSeq := seq - 1
+	if sinceSeq < 0 {
+		sinceSeq = 0
+	}
+	suffix := fmt.Sprintf("\n[... 正文已截断，完整内容请调用 hive_read(session_id=%q, agent=%q, since_seq=%d, limit=1, mark_read=false, full_body=true) 查阅 #%d]",
+		sessionID, memberName, sinceSeq, seq)
+	if len(suffix) >= maxBytes {
+		return truncateUTF8Bytes(suffix, maxBytes)
+	}
+	kept := strings.TrimRight(truncateUTF8Bytes(body, maxBytes-len(suffix)), "\r\n")
+	return kept + suffix
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	lastValid := 0
+	for idx := range s {
+		if idx > maxBytes {
+			break
+		}
+		lastValid = idx
+	}
+	return s[:lastValid]
+}
+
+// BuildCoordBootstrapPrompt builds the concise initial check-in prompt passed to native interactive `agy` / `codex` @coord.
+func BuildCoordBootstrapPrompt(sess store.Session, coord store.Member) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "你是当前 Hive Session `%s` (%s) 的总协调官 `@coord`（仅统筹规划、按需派单与写锁调拨，严禁直接持写锁改业务代码）。\n\n",
+		sess.ID, sess.Name)
+	sb.WriteString("请先静默完成 1 步签到，然后仅用 1-2 句简短简体中文向用户确认就位并等待指令：\n")
+	if coord.Driver == "agy" {
+		if coord.CheckinToken != "" {
+			fmt.Fprintf(&sb, "1. 调用 `hive_checkin`：参数 `session_id=\"%s\"`, `agent=\"coord\"`, `checkin_token=\"%s\"`, `native_session_id=\"<你系统上下文 user_information 中的 Conversation ID>\"`（务必原样填入 Conversation ID 以便后续断线续接）。\n",
+				sess.ID, coord.CheckinToken)
+		} else {
+			fmt.Fprintf(&sb, "1. 调用 `hive_checkin`：参数 `session_id=\"%s\"`, `agent=\"coord\"`, `checkin_token=\"\"`, `native_session_id=\"<你系统上下文 user_information 中的 Conversation ID>\"`。\n",
+				sess.ID)
+		}
+		fmt.Fprintf(&sb, "2. 新建 Session 默认仅包含 `@coord` 单角色；收到任务后按需调用 `hive_worker_spawn` 创建角色，派单后可用后台命令 `hive wait --session %s --agent coord` 等待里程碑回调。\n", sess.ID)
+	} else {
+		if coord.CheckinToken != "" {
+			fmt.Fprintf(&sb, "1. 调用 `hive_checkin`：参数 `session_id=\"%s\"`, `agent=\"coord\"`, `checkin_token=\"%s\"`（如知晓 `$CODEX_THREAD_ID` 可一并填入 `native_session_id`，否则可省略由 MCP 自动补全）。\n",
+				sess.ID, coord.CheckinToken)
+		} else {
+			fmt.Fprintf(&sb, "1. 调用 `hive_status(session_id=\"%s\")` 同步当前 Session 状态。\n", sess.ID)
+		}
+		fmt.Fprintf(&sb, "2. 新建 Session 默认仅包含 `@coord` 单角色；收到任务后按需调用 `hive_worker_spawn` 创建角色，后台里程碑将自动唤醒你（收到后调 `hive_read(session_id=\"%s\", agent=\"coord\", mark_read=true)` 审阅汇报）。\n", sess.ID)
+	}
+	sb.WriteString("3. 完成签到后不要输出长篇说明，简短告知用户已就位即可。")
+	return sb.String()
+}

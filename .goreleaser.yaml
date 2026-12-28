@@ -1,0 +1,66 @@
+version: 2
+
+project_name: hive
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: hive
+    main: ./cmd/hive
+    binary: hive
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.Version={{.Version}}
+    goos:
+      - darwin
+      - linux
+      - windows
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - id: hive-archive
+    builds:
+      - hive
+    format: tar.gz
+    name_template: "hive_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - docs/*
+
+checksum:
+  name_template: "checksums.txt"
+
+brews:
+  - name: hive
+    ids:
+      - hive-archive
+    repository:
+      owner: wanyakun
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    directory: Formula
+    homepage: "https://github.com/wanyakun/hive"
+    description: "Native multi-agent workbench & session orchestrator for heterogeneous AI CLIs (Antigravity, Claude Code, Codex)"
+    license: "Apache-2.0"
+    install: |
+      bin.install "hive"
+    caveats: |
+      首次运行 `hive` 将自动初始化全局配置、~/.agents/skills 技能与 agy/codex MCP 注册，
+      你也可以随时运行 `hive install --skip-binary && hive doctor` 检查环境就绪状态。
+    test: |
+      assert_match version.to_s, shell_output("#{bin}/hive --version")
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"

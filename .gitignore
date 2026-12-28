@@ -1,0 +1,13 @@
+/bin/
+/dist/
+.build-cache/
+.hive/*.db*
+.hive/*.sock
+*.test
+coverage.out
+.DS_Store
+*.p12
+*.cer
+*.key
+*.pem
+desktop/hive-gpui/target/

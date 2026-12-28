@@ -1,0 +1,581 @@
+mod agent_catalog;
+mod agent_history;
+mod brand_logos;
+mod code_editor;
+mod daemon_client;
+mod fs_browser;
+mod icons;
+mod llm_quota;
+mod models;
+mod terminal;
+mod text_input;
+mod theme;
+mod updater;
+mod webview_host;
+mod workspace;
+
+use gpui::{
+    App, Bounds, Context, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, actions, point, prelude::*, px, size,
+};
+use gpui_platform::application;
+
+use crate::daemon_client::{DaemonClient, resolve_hive_home};
+use crate::models::SettingsCategory;
+use crate::theme::ThemeId;
+use crate::workspace::WorkspaceApp;
+
+actions!(
+    hive_desktop,
+    [
+        AboutHive,
+        CheckForUpdates,
+        OpenSettings,
+        OpenAppearanceSettings,
+        HideApp,
+        Quit,
+        QuitCompletely,
+        AddProjectFolder,
+        NewSession,
+        NewAgentTab,
+        NewShellTab,
+        NewWebTab,
+        SaveActiveFile,
+        CloseActiveTab,
+        EditUndo,
+        EditRedo,
+        EditCut,
+        EditCopy,
+        EditPaste,
+        EditSelectAll,
+        OpenCommandPalette,
+        ToggleLeftSidebar,
+        ToggleRightSidebar,
+        ToggleStatusBar,
+        ToggleFindBar,
+        ToggleSplitPane,
+        CycleTheme,
+        MinimizeWindow,
+        ZoomWindow,
+        ToggleFullScreen,
+        ShowShortcuts,
+    ]
+);
+
+struct CliArgs {
+    hive_home: Option<String>,
+    session_id: Option<String>,
+    member_name: Option<String>,
+}
+
+fn parse_cli_args() -> CliArgs {
+    let args: Vec<String> = std::env::args().collect();
+    let mut hive_home = None;
+    let mut session_id = None;
+    let mut member_name = None;
+    let mut i = 1;
+    while i < args.len() {
+        let cur = args[i].as_str();
+        match cur {
+            "--hive-home" if i + 1 < args.len() => {
+                hive_home = Some(args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            "--session" | "-s" if i + 1 < args.len() => {
+                session_id = Some(args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            "--member" | "-m" if i + 1 < args.len() => {
+                member_name = Some(args[i + 1].trim_start_matches('@').to_string());
+                i += 2;
+                continue;
+            }
+            "--url" if i + 1 < args.len() => {
+                // Backward-compatible URL parameter from `hive desktop`: extract `?session=...` if present.
+                if let Ok(parsed) = url::Url::parse(&args[i + 1]) {
+                    for (k, v) in parsed.query_pairs() {
+                        if k == "session" && !v.is_empty() && session_id.is_none() {
+                            session_id = Some(v.into_owned());
+                        }
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            _ => {
+                if let Some(v) = cur.strip_prefix("--hive-home=") {
+                    hive_home = Some(v.to_string());
+                } else if let Some(v) = cur.strip_prefix("--session=") {
+                    session_id = Some(v.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    CliArgs {
+        hive_home,
+        session_id,
+        member_name,
+    }
+}
+
+struct StderrLogger;
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            eprintln!("[{} {}] {}", record.level(), record.target(), record.args());
+        }
+    }
+    fn flush(&self) {}
+}
+static LOGGER: StderrLogger = StderrLogger;
+
+fn with_workspace<F>(cx: &mut App, f: F)
+where
+    F: FnOnce(&mut WorkspaceApp, &mut Window, &mut Context<WorkspaceApp>),
+{
+    let handle = cx
+        .active_window()
+        .and_then(|w| w.downcast::<WorkspaceApp>())
+        .or_else(|| {
+            cx.windows()
+                .into_iter()
+                .find_map(|w| w.downcast::<WorkspaceApp>())
+        });
+    if let Some(h) = handle {
+        let _ = h.update(cx, f);
+    }
+}
+
+fn build_app_menus() -> Vec<Menu> {
+    vec![
+        Menu {
+            name: "Hive".into(),
+            items: vec![
+                MenuItem::action("关于 Hive", AboutHive),
+                MenuItem::action("检查更新…", CheckForUpdates),
+                MenuItem::separator(),
+                MenuItem::action("设置…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::os_submenu("服务", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("隐藏 Hive", HideApp),
+                MenuItem::separator(),
+                MenuItem::action("退出 Hive", Quit),
+                MenuItem::action("完全退出…", QuitCompletely),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "文件".into(),
+            items: vec![
+                MenuItem::action("添加项目…", AddProjectFolder),
+                MenuItem::action("新建会话…", NewSession),
+                MenuItem::separator(),
+                MenuItem::action("新建智能体会话", NewAgentTab),
+                MenuItem::action("新建终端", NewShellTab),
+                MenuItem::action("新建网页标签…", NewWebTab),
+                MenuItem::separator(),
+                MenuItem::action("保存文件", SaveActiveFile),
+                MenuItem::action("关闭标签页", CloseActiveTab),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "编辑".into(),
+            items: vec![
+                MenuItem::os_action("撤销", EditUndo, OsAction::Undo),
+                MenuItem::os_action("重做", EditRedo, OsAction::Redo),
+                MenuItem::separator(),
+                MenuItem::os_action("剪切", EditCut, OsAction::Cut),
+                MenuItem::os_action("拷贝", EditCopy, OsAction::Copy),
+                MenuItem::os_action("粘贴", EditPaste, OsAction::Paste),
+                MenuItem::os_action("全选", EditSelectAll, OsAction::SelectAll),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "查看".into(),
+            items: vec![
+                MenuItem::action("命令面板…", OpenCommandPalette),
+                MenuItem::separator(),
+                MenuItem::action("切换左侧栏", ToggleLeftSidebar),
+                MenuItem::action("切换右侧栏", ToggleRightSidebar),
+                MenuItem::action("切换状态栏", ToggleStatusBar),
+                MenuItem::separator(),
+                MenuItem::action("查找", ToggleFindBar),
+                MenuItem::action("左右分屏", ToggleSplitPane),
+                MenuItem::separator(),
+                MenuItem::action("切换主题", CycleTheme),
+                MenuItem::action("外观设置…", OpenAppearanceSettings),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "窗口".into(),
+            items: vec![
+                MenuItem::action("最小化", MinimizeWindow),
+                MenuItem::action("缩放", ZoomWindow),
+                MenuItem::separator(),
+                MenuItem::action("进入全屏", ToggleFullScreen),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "帮助".into(),
+            items: vec![
+                MenuItem::action("键盘快捷键", ShowShortcuts),
+                MenuItem::separator(),
+                MenuItem::action("关于 Hive", AboutHive),
+            ],
+            disabled: false,
+        },
+    ]
+}
+
+fn register_keybindings_and_menus(cx: &mut App, _daemon: DaemonClient) {
+    // Bind shortcuts BEFORE calling `set_menus` so macOS renders native menu key equivalents.
+    cx.bind_keys([
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-h", HideApp, None),
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("alt-cmd-q", QuitCompletely, None),
+        KeyBinding::new("cmd-o", AddProjectFolder, None),
+        KeyBinding::new("cmd-n", NewSession, None),
+        KeyBinding::new("alt-cmd-t", NewAgentTab, None),
+        KeyBinding::new("cmd-t", NewShellTab, None),
+        KeyBinding::new("shift-cmd-b", NewWebTab, None),
+        KeyBinding::new("cmd-s", SaveActiveFile, None),
+        KeyBinding::new("cmd-w", CloseActiveTab, None),
+        KeyBinding::new("cmd-z", EditUndo, None),
+        KeyBinding::new("shift-cmd-z", EditRedo, None),
+        KeyBinding::new("cmd-x", EditCut, None),
+        KeyBinding::new("cmd-c", EditCopy, None),
+        KeyBinding::new("cmd-v", EditPaste, None),
+        KeyBinding::new("cmd-a", EditSelectAll, None),
+        KeyBinding::new("cmd-k", OpenCommandPalette, None),
+        KeyBinding::new("cmd-\\", ToggleLeftSidebar, None),
+        KeyBinding::new("cmd-b", ToggleRightSidebar, None),
+        KeyBinding::new("cmd-f", ToggleFindBar, None),
+        KeyBinding::new("cmd-d", ToggleSplitPane, None),
+        KeyBinding::new("cmd-m", MinimizeWindow, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
+    ]);
+
+    cx.on_action(|_: &AboutHive, cx| {
+        with_workspace(cx, |app, _, cx| {
+            app.set_toast(
+                format!(
+                    "Hive Desktop v{} · 原生协作工作台（HIVE_HOME: {}）",
+                    env!("CARGO_PKG_VERSION"),
+                    app.daemon.hive_home().display()
+                ),
+                false,
+                cx,
+            );
+        });
+    });
+
+    cx.on_action(|_: &CheckForUpdates, cx| {
+        with_workspace(cx, |app, _, cx| {
+            app.trigger_check_for_updates(true, cx);
+        });
+    });
+
+    cx.on_action(|_: &OpenSettings, cx| {
+        with_workspace(cx, |app, _, cx| {
+            if app.settings_open {
+                app.close_settings(cx);
+            } else {
+                app.open_settings(None, cx);
+            }
+        });
+    });
+
+    cx.on_action(|_: &OpenAppearanceSettings, cx| {
+        with_workspace(cx, |app, _, cx| {
+            app.open_settings(Some(SettingsCategory::Appearance), cx);
+        });
+    });
+
+    cx.on_action(|_: &HideApp, cx| cx.hide());
+
+    cx.on_action(|_: &Quit, cx| {
+        with_workspace(cx, |app, _, cx| {
+            app.reconcile_live_agent_tab_identities(cx);
+            app.persist_live_tab_snapshots(cx);
+            app.save_prefs();
+        });
+        cx.quit();
+    });
+
+    cx.on_action(|_: &QuitCompletely, cx| {
+        let mut handled = false;
+        with_workspace(cx, |app, _, cx| {
+            handled = true;
+            app.request_quit_completely(cx);
+        });
+        if !handled {
+            cx.quit();
+        }
+    });
+
+    cx.on_action(|_: &AddProjectFolder, cx| {
+        with_workspace(cx, |app, _, cx| {
+            app.add_project_folder_dialog(cx);
+        });
+    });
+
+    cx.on_action(|_: &NewSession, cx| {
+        with_workspace(cx, |app, window, cx| {
+            let root = app.current_work_dir();
+            app.open_new_session_modal(root, window, cx);
+        });
+    });
+
+    cx.on_action(|_: &NewAgentTab, cx| {
+        with_workspace(cx, |app, window, cx| {
+            let drv = app.preferred_installed_driver();
+            app.open_standalone_agent_tab(None, &drv, window, cx);
+        });
+    });
+
+    cx.on_action(|_: &NewShellTab, cx| {
+        with_workspace(cx, |app, window, cx| {
+            app.open_shell_tab(None, None, window, cx);
+        });
+    });
+
+    cx.on_action(|_: &NewWebTab, cx| {
+        with_workspace(cx, |app, window, cx| {
+            app.open_web_url_modal(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &SaveActiveFile, cx| {
+        with_workspace(cx, |app, _, cx| {
+            app.save_active_file_tab(cx);
+        });
+    });
+
+    cx.on_action(|_: &CloseActiveTab, cx| {
+        with_workspace(cx, |app, window, cx| {
+            app.close_active_tab_in_window(window, cx);
+        });
+    });
+
+    // NOTE: EditUndo / EditRedo / EditCut / EditCopy / EditPaste / EditSelectAll are handled
+    // directly by the focused TerminalView / TextField / CodeEditorView (via element `.on_action`),
+    // with a WorkspaceApp root fallback for EditPaste/EditCopy when focus sits on the window shell.
+    // Do NOT register swallowing global `cx.on_action` handlers here or they will hijack Cmd+V/C/X/A/Z!
+
+    cx.on_action(|_: &OpenCommandPalette, cx| {
+        with_workspace(cx, |app, window, cx| {
+            app.open_command_palette(false, window, cx);
+        });
+    });
+
+    cx.on_action(|_: &ToggleLeftSidebar, cx| {
+        with_workspace(cx, |app, _, cx| {
+            app.left_collapsed = !app.left_collapsed;
+            cx.notify();
+        });
+    });
+
+    cx.on_action(|_: &ToggleRightSidebar, cx| {
+        with_workspace(cx, |app, _, cx| {
+            app.right_collapsed = !app.right_collapsed;
+            app.save_prefs();
+            cx.notify();
+        });
+    });
+
+    cx.on_action(|_: &ToggleStatusBar, cx| {
+        with_workspace(cx, |app, _, cx| {
+            app.toggle_statusbar(cx);
+        });
+    });
+
+    cx.on_action(|_: &ToggleFindBar, cx| {
+        with_workspace(cx, |app, window, cx| {
+            app.toggle_find_bar(window, cx);
+        });
+    });
+
+    cx.on_action(|_: &ToggleSplitPane, cx| {
+        with_workspace(cx, |app, _, cx| {
+            app.toggle_split_pane(cx);
+        });
+    });
+
+    cx.on_action(|_: &CycleTheme, cx| {
+        with_workspace(cx, |app, window, cx| {
+            let next: ThemeId = app.prefs.theme.next();
+            app.set_theme(next, window, cx);
+        });
+    });
+
+    cx.on_action(|_: &MinimizeWindow, cx| {
+        with_workspace(cx, |_, window, _| {
+            window.minimize_window();
+        });
+    });
+
+    cx.on_action(|_: &ZoomWindow, cx| {
+        with_workspace(cx, |_, window, _| {
+            window.zoom_window();
+        });
+    });
+
+    cx.on_action(|_: &ToggleFullScreen, cx| {
+        with_workspace(cx, |_, window, _| {
+            window.toggle_fullscreen();
+        });
+    });
+
+    cx.on_action(|_: &ShowShortcuts, cx| {
+        with_workspace(cx, |app, _, cx| {
+            app.open_settings(Some(SettingsCategory::Shortcuts), cx);
+        });
+    });
+
+    cx.set_menus(build_app_menus());
+}
+
+fn install_panic_hook(hive_home: &std::path::Path) {
+    let log_path = hive_home.join("desktop-panic.log");
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic payload".to_string()
+        };
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown location>".to_string());
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bt = std::backtrace::Backtrace::force_capture();
+        let entry = format!(
+            "=== HiveDesktop panic ts={ts} ===\nlocation: {loc}\npayload: {payload}\nbacktrace:\n{bt}\n\n"
+        );
+        eprintln!("{entry}");
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = f.write_all(entry.as_bytes());
+            let _ = f.flush();
+        }
+    }));
+}
+
+fn main() {
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(log::LevelFilter::Warn);
+
+    // Out-of-process headless PTY host mode: survives GUI exits & hot updates with zero GUI overhead.
+    if std::env::args().any(|a| a == "--pty-host") {
+        let cli = parse_cli_args();
+        let hive_home = resolve_hive_home(cli.hive_home.as_deref());
+        if let Err(err) = crate::terminal::pty_host::run_pty_host_server(&hive_home) {
+            eprintln!("hive-pty-host error: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let cli = parse_cli_args();
+    let hive_home = resolve_hive_home(cli.hive_home.as_deref());
+    install_panic_hook(&hive_home);
+    let daemon = DaemonClient::new(hive_home);
+
+    application().run(move |cx: &mut App| {
+        register_keybindings_and_menus(cx, daemon.clone());
+
+        let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(960.0), px(620.0))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Hive".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(12.0), px(11.0))),
+            }),
+            ..Default::default()
+        };
+
+        let daemon_clone = daemon.clone();
+        let initial_session = cli.session_id.clone();
+        let initial_member = cli.member_name.clone();
+
+        cx.open_window(options, move |window, cx| {
+            cx.new(|cx| WorkspaceApp::new(daemon_clone, initial_session, initial_member, window, cx))
+        })
+        .detach_and_log_err(cx);
+
+        cx.activate(true);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_six_native_macos_menus_registered() {
+        let menus = build_app_menus();
+        let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
+        assert_eq!(names, vec!["Hive", "文件", "编辑", "查看", "窗口", "帮助"]);
+
+        // Verify concise Quit & Quit Completely menu labels (never stops shared hived).
+        let hive_labels: Vec<&str> = menus[0]
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                MenuItem::Action { name, .. } => Some(name.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert!(hive_labels.contains(&"退出 Hive"));
+        assert!(hive_labels.contains(&"完全退出…"));
+        assert!(hive_labels.iter().all(|l| !l.contains("守护进程")));
+
+        // Verify Edit menu includes all 6 standard OS actions.
+        let edit_menu = &menus[2];
+        let os_actions: Vec<OsAction> = edit_menu
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                MenuItem::Action { os_action, .. } => *os_action,
+                _ => None,
+            })
+            .collect();
+        assert!(
+            os_actions
+                == vec![
+                    OsAction::Undo,
+                    OsAction::Redo,
+                    OsAction::Cut,
+                    OsAction::Copy,
+                    OsAction::Paste,
+                    OsAction::SelectAll,
+                ]
+        );
+    }
+}

@@ -1,0 +1,1250 @@
+use anyhow::{Context as _, Result, anyhow};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+
+use crate::models::{
+    BoardPost, CreateSessionResult, GitCommitSummary, GitContext, GitFileStatus, Member,
+    PlanThread, Session, SessionStatus, StreamEvent, SubRepoSpec, TerminalWakeEvent, TurnEvent,
+    WriteLease,
+};
+
+#[derive(Debug, Serialize)]
+struct RpcRequest<P: Serialize> {
+    id: String,
+    method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<P>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RpcError {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RpcResponse {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    error: Option<RpcError>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DaemonClient {
+    hive_home: PathBuf,
+    req_seq: Arc<AtomicU64>,
+}
+
+impl DaemonClient {
+    pub fn new(hive_home: PathBuf) -> Self {
+        Self {
+            hive_home,
+            req_seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn hive_home(&self) -> &Path {
+        &self.hive_home
+    }
+
+    pub fn socket_path(&self) -> PathBuf {
+        self.hive_home.join("hive.sock")
+    }
+
+    fn next_id(&self, prefix: &str) -> String {
+        let n = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{n}")
+    }
+
+    #[cfg(unix)]
+    fn dial(&self) -> Result<UnixStream> {
+        let sock = self.socket_path();
+        let stream = UnixStream::connect(&sock)
+            .with_context(|| format!("连接 hived 失败 ({})", sock.display()))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        Ok(stream)
+    }
+
+    #[cfg(not(unix))]
+    fn dial(&self) -> Result<std::net::TcpStream> {
+        let ep_path = self.hive_home.join("hive.endpoint");
+        let addr = std::fs::read_to_string(&ep_path)
+            .with_context(|| format!("读取 {} 失败", ep_path.display()))?;
+        let stream = std::net::TcpStream::connect(addr.trim())
+            .with_context(|| format!("连接 hived {} 失败", addr.trim()))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        Ok(stream)
+    }
+
+    pub fn call<P: Serialize, R: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        params: Option<P>,
+    ) -> Result<R> {
+        let mut stream = self.dial()?;
+        let req = RpcRequest {
+            id: self.next_id("gpui"),
+            method: method.to_string(),
+            params,
+        };
+        let mut line = serde_json::to_string(&req)?;
+        line.push('\n');
+        stream.write_all(line.as_bytes())?;
+        stream.flush()?;
+
+        let mut reader = BufReader::new(stream);
+        let mut resp_line = String::new();
+        let n = reader.read_line(&mut resp_line)?;
+        if n == 0 {
+            return Err(anyhow!("hived 关闭了连接 (method={method})"));
+        }
+        let resp: RpcResponse = serde_json::from_str(&resp_line)
+            .with_context(|| format!("解析 hived 响应失败 (method={method})"))?;
+        if !resp.ok {
+            if let Some(err) = resp.error {
+                return Err(anyhow!("[{}] {}", err.code, err.message));
+            }
+            return Err(anyhow!("RPC {method} 返回失败"));
+        }
+        let val = resp.result.unwrap_or(Value::Null);
+        serde_json::from_value(val).with_context(|| format!("反序列化 {method} 结果失败"))
+    }
+
+    pub fn ping(&self) -> bool {
+        self.call::<Value, Value>("daemon.ping", None).is_ok()
+    }
+
+    /// Ensures the global `hived` daemon is reachable, silently launching `hive daemon run`
+    /// in an independent process group when not yet running (works even when Hive.app is
+    /// opened from Finder/Spotlight where `~/.local/bin` is absent from PATH).
+    pub fn ensure_running(&self) -> bool {
+        if self.ping() {
+            return true;
+        }
+        let Some(hive_bin) = locate_hive_binary() else {
+            return false;
+        };
+        let _ = std::fs::create_dir_all(&self.hive_home);
+        let log_path = self.hive_home.join("hived.log");
+        let stdout_cfg = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map(std::process::Stdio::from)
+            .unwrap_or_else(|_| std::process::Stdio::null());
+        let stderr_cfg = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map(std::process::Stdio::from)
+            .unwrap_or_else(|_| std::process::Stdio::null());
+
+        let mut cmd = Command::new(&hive_bin);
+        cmd.args(["daemon", "run"])
+            .env("HIVE_HOME", &self.hive_home)
+            .stdin(std::process::Stdio::null())
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        if cmd.spawn().is_err() {
+            return false;
+        }
+        for _ in 0..40 {
+            if self.ping() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.ping()
+    }
+
+    #[allow(dead_code)]
+    pub fn stop_daemon(&self) -> Result<()> {
+        let _: Value = self.call("daemon.stop", None::<Value>)?;
+        Ok(())
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<Session>> {
+        let res: Option<Vec<Session>> = self.call(
+            "session.list",
+            Some(json!({ "repo_root": "", "include_all": true })),
+        )?;
+        Ok(res.unwrap_or_default())
+    }
+
+    pub fn session_status(&self, session_id: &str) -> Result<SessionStatus> {
+        self.call("session.status", Some(json!({ "session_id": session_id })))
+    }
+
+    #[allow(dead_code)]
+    pub fn create_session(
+        &self,
+        name: &str,
+        repo_root: &str,
+        coord_driver: &str,
+        coord_model: &str,
+    ) -> Result<CreateSessionResult> {
+        self.create_session_ext(name, repo_root, coord_driver, coord_model, "team", &[])
+    }
+
+    pub fn create_session_ext(
+        &self,
+        name: &str,
+        repo_root: &str,
+        coord_driver: &str,
+        coord_model: &str,
+        mode: &str,
+        sub_repos: &[SubRepoSpec],
+    ) -> Result<CreateSessionResult> {
+        self.call(
+            "session.create",
+            Some(json!({
+                "name": name,
+                "repo_root": repo_root,
+                "mode": mode,
+                "sub_repos": sub_repos,
+                "coord_driver": coord_driver,
+                "coord_model": coord_model,
+                "phase": "PLANNING",
+                "empty": false
+            })),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn scan_child_repos(&self, dir: &str) -> Vec<SubRepoSpec> {
+        let root_path = Path::new(dir);
+        if root_path.join(".git").exists() {
+            return Vec::new();
+        }
+        let raw = self
+            .call::<Value, Option<Vec<SubRepoSpec>>>(
+                "worktree.scan_children",
+                Some(json!({ "dir": dir })),
+            )
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| crate::fs_browser::scan_child_repos_local(root_path));
+        raw.into_iter()
+            .filter_map(|mut spec| {
+                let p = spec.path.trim();
+                if p.is_empty() || !Path::new(p).join(".git").exists() {
+                    return None;
+                }
+                spec.is_git = true;
+                Some(spec)
+            })
+            .collect()
+    }
+
+    /// Scans direct child Git repositories and plain subfolders under an outer non-Git directory
+    /// locally, avoiding any legacy daemon `IsGitRepo` parent-git bubbling.
+    pub fn scan_child_entries(&self, dir: &str) -> Vec<SubRepoSpec> {
+        let root_path = Path::new(dir);
+        if root_path.join(".git").exists() {
+            return Vec::new();
+        }
+        crate::fs_browser::scan_child_entries_local(root_path)
+    }
+
+    pub fn delete_session(&self, session_id: &str) -> Result<()> {
+        let _: Value = self.call(
+            "session.delete",
+            Some(json!({ "session_id": session_id, "force": true })),
+        )?;
+        Ok(())
+    }
+
+    pub fn read_board(&self, session_id: &str, limit: i32) -> Result<Vec<BoardPost>> {
+        let res: Option<Vec<BoardPost>> = self.call(
+            "board.read",
+            Some(json!({
+                "session_id": session_id,
+                "agent": "human",
+                "since_seq": 0,
+                "limit": limit,
+                "mark_read": false,
+                "full_body": true
+            })),
+        )?;
+        Ok(res.unwrap_or_default())
+    }
+
+    pub fn post_board(
+        &self,
+        session_id: &str,
+        post_type: &str,
+        mentions: Vec<String>,
+        title: &str,
+        body: &str,
+        lock_to: &str,
+    ) -> Result<Value> {
+        self.call(
+            "board.post",
+            Some(json!({
+                "session_id": session_id,
+                "author": "human",
+                "mentions": mentions,
+                "type": post_type,
+                "title": title,
+                "body": body,
+                "lock_to": lock_to,
+            })),
+        )
+    }
+
+    pub fn turn_events(
+        &self,
+        session_id: &str,
+        member_name: &str,
+        limit: i32,
+    ) -> Result<Vec<TurnEvent>> {
+        let res: Option<Vec<TurnEvent>> = self.call(
+            "turn.events",
+            Some(json!({
+                "session_id": session_id,
+                "member_name": member_name,
+                "limit": limit
+            })),
+        )?;
+        Ok(res.unwrap_or_default())
+    }
+
+    /// Queries hived `git.context`, with automatic faithful local linked-worktree fallback
+    /// for zero-restart compatibility with older running hived processes.
+    pub fn git_context(
+        &self,
+        session_id: &str,
+        member_name: &str,
+        fallback_dir: &str,
+        include_diff: bool,
+    ) -> GitContext {
+        if !session_id.is_empty() {
+            let rpc = self.call::<Value, GitContext>(
+                "git.context",
+                Some(json!({
+                    "session_id": session_id,
+                    "member_name": member_name,
+                    "dir": fallback_dir,
+                    "include_diff": include_diff
+                })),
+            );
+            if let Ok(mut ctx) = rpc {
+                if !ctx.work_dir.is_empty() {
+                    if ctx.is_git && ctx.recent_commits.is_empty() {
+                        let wd_buf = PathBuf::from(&ctx.work_dir);
+                        populate_git_remote_and_history(&wd_buf, &mut ctx);
+                    }
+                    return ctx;
+                }
+            }
+        }
+        inspect_git_context_local(fallback_dir, include_diff)
+    }
+
+    pub fn update_plan(
+        &self,
+        session_id: &str,
+        goal_title: &str,
+        goal_line: &str,
+        tasks: BTreeMap<String, String>,
+        threads: Vec<PlanThread>,
+    ) -> Result<()> {
+        let _: Value = self.call(
+            "session.plan_update",
+            Some(json!({
+                "session_id": session_id,
+                "actor": "human",
+                "goal_title": goal_title,
+                "goal_line": goal_line,
+                "tasks": tasks,
+                "threads": threads
+            })),
+        )?;
+        Ok(())
+    }
+
+    pub fn transfer_lock(&self, session_id: &str, to_member: &str, reason: &str) -> Result<WriteLease> {
+        self.call(
+            "lock.transfer",
+            Some(json!({
+                "session_id": session_id,
+                "actor": "human",
+                "to_member": to_member,
+                "reason": reason
+            })),
+        )
+    }
+
+    pub fn add_worker(
+        &self,
+        session_id: &str,
+        name: &str,
+        role: &str,
+        driver: &str,
+        model: &str,
+        workspace_mode: &str,
+        worktree_path: &str,
+    ) -> Result<Member> {
+        self.call(
+            "worker.add",
+            Some(json!({
+                "session_id": session_id,
+                "name": name,
+                "role": role,
+                "driver": driver,
+                "model": model,
+                "workspace_mode": workspace_mode,
+                "worktree_path": worktree_path,
+                "created_by": "human"
+            })),
+        )
+    }
+
+    pub fn rename_worker(&self, session_id: &str, old_name: &str, new_name: &str) -> Result<()> {
+        let _: Value = self.call(
+            "worker.rename",
+            Some(json!({
+                "session_id": session_id,
+                "old_name": old_name,
+                "new_name": new_name
+            })),
+        )?;
+        Ok(())
+    }
+
+    pub fn set_worker_state(&self, session_id: &str, name: &str, state: &str, reason: &str) -> Result<()> {
+        let normalized = match state {
+            "paused" => "hibernated",
+            "idle" => "waiting",
+            other => other,
+        };
+        let _: Value = self.call(
+            "worker.state",
+            Some(json!({
+                "session_id": session_id,
+                "name": name,
+                "state": normalized,
+                "reason": reason
+            })),
+        )?;
+        Ok(())
+    }
+
+    pub fn set_worker_model(&self, session_id: &str, name: &str, model: &str) -> Result<()> {
+        let _: Value = self.call(
+            "worker.model",
+            Some(json!({
+                "session_id": session_id,
+                "name": name,
+                "model": model
+            })),
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_worker(&self, session_id: &str, name: &str) -> Result<()> {
+        let _: Value = self.call(
+            "worker.remove",
+            Some(json!({
+                "session_id": session_id,
+                "name": name,
+                "force": true
+            })),
+        )?;
+        Ok(())
+    }
+
+    pub fn checkin_native_session(
+        &self,
+        session_id: &str,
+        agent: &str,
+        checkin_token: &str,
+        native_session_id: &str,
+    ) -> Result<()> {
+        let _: Value = self.call(
+            "worker.checkin",
+            Some(json!({
+                "session_id": session_id,
+                "agent": agent,
+                "checkin_token": checkin_token,
+                "native_session_id": native_session_id
+            })),
+        )?;
+        Ok(())
+    }
+
+    /// Subscribes to `hived` streaming events with automatic 400ms backoff reconnect and resync emission.
+    pub fn spawn_subscribe_loop(
+        &self,
+        session_id: String,
+        stop: Arc<AtomicBool>,
+        on_event: impl Fn(StreamEvent) + Send + 'static,
+    ) {
+        let client = self.clone();
+        std::thread::spawn(move || {
+            let mut is_reconnect = false;
+            while !stop.load(Ordering::Relaxed) {
+                let res = client.subscribe_once(&session_id, is_reconnect, &stop, &on_event);
+                is_reconnect = true;
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if res.is_err() {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+            }
+        });
+    }
+
+    fn subscribe_once(
+        &self,
+        session_id: &str,
+        is_reconnect: bool,
+        stop: &Arc<AtomicBool>,
+        on_event: &impl Fn(StreamEvent),
+    ) -> Result<()> {
+        let mut stream = self.dial()?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+
+        let req = RpcRequest {
+            id: self.next_id("sub"),
+            method: "events.subscribe".to_string(),
+            params: Some(json!({ "session_id": session_id })),
+        };
+        let mut line = serde_json::to_string(&req)?;
+        line.push('\n');
+        stream.write_all(line.as_bytes())?;
+        stream.flush()?;
+
+        let mut reader = BufReader::new(stream);
+        let mut ack_line = String::new();
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            match reader.read_line(&mut ack_line) {
+                Ok(0) => return Err(anyhow!("subscribe eof")),
+                Ok(_) => break,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let ack: RpcResponse = serde_json::from_str(&ack_line)?;
+        if !ack.ok {
+            return Err(anyhow!("subscribe rejected"));
+        }
+
+        if is_reconnect {
+            on_event(StreamEvent {
+                session_id: session_id.to_string(),
+                kind: "resync".to_string(),
+                summary: "reconnected".to_string(),
+                ..Default::default()
+            });
+        }
+
+        let mut buf = String::new();
+        while !stop.load(Ordering::Relaxed) {
+            buf.clear();
+            match reader.read_line(&mut buf) {
+                Ok(0) => return Err(anyhow!("subscribe stream closed")),
+                Ok(_) => {
+                    let trimmed = buf.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(ev) = serde_json::from_str::<StreamEvent>(trimmed) {
+                        on_event(ev);
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers a live co-pilot `worker.terminal_bridge` connection with `hived`
+    /// (auto-reconnecting on disconnect; automatically unregisters when `stop` is set).
+    pub fn spawn_terminal_bridge(
+        &self,
+        session_id: String,
+        member_name: String,
+        pid: u32,
+        stop: Arc<AtomicBool>,
+        on_wake: impl Fn(TerminalWakeEvent) + Send + 'static,
+    ) {
+        let client = self.clone();
+        std::thread::spawn(move || {
+            let mut last_seq: i32 = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let _ = client.terminal_bridge_once(
+                    &session_id,
+                    &member_name,
+                    pid,
+                    &stop,
+                    &mut last_seq,
+                    &on_wake,
+                );
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+    }
+
+    fn terminal_bridge_once(
+        &self,
+        session_id: &str,
+        member_name: &str,
+        pid: u32,
+        stop: &Arc<AtomicBool>,
+        last_seq: &mut i32,
+        on_wake: &impl Fn(TerminalWakeEvent),
+    ) -> Result<()> {
+        let mut stream = self.dial()?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+
+        let req = RpcRequest {
+            id: self.next_id("tb"),
+            method: "worker.terminal_bridge".to_string(),
+            params: Some(json!({
+                "session_id": session_id,
+                "member_name": member_name,
+                "source": "hive-desktop-gpui",
+                "pid": pid
+            })),
+        };
+        let mut line = serde_json::to_string(&req)?;
+        line.push('\n');
+        stream.write_all(line.as_bytes())?;
+        stream.flush()?;
+
+        let mut reader = BufReader::new(stream);
+        let mut ack_line = String::new();
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            match reader.read_line(&mut ack_line) {
+                Ok(0) => return Err(anyhow!("terminal bridge eof")),
+                Ok(_) => break,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let ack: RpcResponse = serde_json::from_str(&ack_line)?;
+        if !ack.ok {
+            return Err(anyhow!("terminal bridge rejected"));
+        }
+
+        let mut buf = String::new();
+        while !stop.load(Ordering::Relaxed) {
+            buf.clear();
+            match reader.read_line(&mut buf) {
+                Ok(0) => return Err(anyhow!("terminal bridge closed")),
+                Ok(_) => {
+                    let trimmed = buf.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(ev) = serde_json::from_str::<TerminalWakeEvent>(trimmed) {
+                        if ev.trigger_seq > 0 && ev.trigger_seq <= *last_seq {
+                            continue;
+                        }
+                        if ev.trigger_seq > *last_seq {
+                            *last_seq = ev.trigger_seq;
+                        }
+                        on_wake(ev);
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Faithfully inspects `dir` for its true Git worktree folder, active branch, linked-worktree
+/// badge, HEAD commit, changed files, and bounded diff (never jumping from a linked worktree
+/// back to the main repo's folder or branch).
+pub fn inspect_git_context_local(dir: &str, include_diff: bool) -> GitContext {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return GitContext::default();
+    }
+    let path = PathBuf::from(trimmed);
+    let norm = std::fs::canonicalize(&path).unwrap_or(path);
+    let mut ctx = GitContext {
+        work_dir: norm.to_string_lossy().to_string(),
+        folder_name: norm
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| norm.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    if !norm.is_dir() {
+        return ctx;
+    }
+
+    let Some(top_raw) = run_git(&norm, &["rev-parse", "--show-toplevel"]) else {
+        return ctx;
+    };
+    let top_trimmed = top_raw.trim();
+    if top_trimmed.is_empty() {
+        return ctx;
+    }
+    let top_path = std::fs::canonicalize(top_trimmed).unwrap_or_else(|_| PathBuf::from(top_trimmed));
+    ctx.work_dir = top_path.to_string_lossy().to_string();
+    ctx.folder_name = top_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| ctx.work_dir.clone());
+    ctx.is_git = true;
+
+    // A linked worktree has a regular `.git` file (not a directory) pointing to common `.git/worktrees/<name>`.
+    if let Ok(meta) = std::fs::symlink_metadata(top_path.join(".git")) {
+        if !meta.is_dir() {
+            ctx.is_linked_worktree = true;
+        }
+    }
+
+    if let Some(common_raw) = run_git(&top_path, &["rev-parse", "--git-common-dir"]) {
+        let c = common_raw.trim();
+        if !c.is_empty() {
+            let common_path = if Path::new(c).is_absolute() {
+                PathBuf::from(c)
+            } else {
+                top_path.join(c)
+            };
+            if let Some(parent) = std::fs::canonicalize(&common_path)
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            {
+                let parent_str = parent.to_string_lossy().to_string();
+                if parent_str != ctx.work_dir {
+                    ctx.common_repo_root = parent_str;
+                }
+            }
+        }
+    }
+
+    if let Some(branch) = run_git(&top_path, &["rev-parse", "--abbrev-ref", "HEAD"]) {
+        let b = branch.trim();
+        if b == "HEAD" {
+            ctx.branch = run_git(&top_path, &["rev-parse", "--short", "HEAD"])
+                .map(|s| format!("detached@{}", s.trim()))
+                .unwrap_or_else(|| "HEAD".into());
+        } else {
+            ctx.branch = b.to_string();
+        }
+    }
+
+    if let Some(head_line) = run_git(&top_path, &["log", "-1", "--format=%h\t%s"]) {
+        let mut parts = head_line.trim().splitn(2, '\t');
+        if let Some(sha) = parts.next() {
+            ctx.head_sha = sha.trim().to_string();
+        }
+        if let Some(subj) = parts.next() {
+            ctx.head_subject = subj.trim().to_string();
+        }
+    }
+
+    if let Some(status_out) = run_git(&top_path, &["status", "--porcelain"]) {
+        for line in status_out.lines() {
+            if line.len() < 4 || !line.is_char_boundary(2) || !line.is_char_boundary(3) {
+                continue;
+            }
+            let xy = &line[..2];
+            let path_part = line[3..].trim().to_string();
+            if xy == "??" {
+                ctx.untracked_count += 1;
+            } else {
+                let bytes = xy.as_bytes();
+                if bytes[0] != b' ' && bytes[0] != b'?' {
+                    ctx.staged_count += 1;
+                }
+                if bytes[1] != b' ' && bytes[1] != b'?' {
+                    ctx.modified_count += 1;
+                }
+            }
+            if ctx.changed_files.len() < 80 {
+                ctx.changed_files.push(GitFileStatus {
+                    code: xy.to_string(),
+                    path: path_part,
+                });
+            }
+        }
+    }
+
+    if include_diff {
+        let mut combined = String::new();
+        if let Some(d1) = run_git(&top_path, &["diff", "--no-color"]) {
+            if !d1.trim().is_empty() {
+                combined.push_str(&d1);
+            }
+        }
+        if let Some(d2) = run_git(&top_path, &["diff", "--cached", "--no-color"]) {
+            if !d2.trim().is_empty() {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(&d2);
+            }
+        }
+        let trimmed_diff = combined.trim_end_matches('\n');
+        if !trimmed_diff.is_empty() {
+            let lines: Vec<&str> = trimmed_diff.lines().collect();
+            if lines.len() > 240 {
+                let mut out = lines[..240].join("\n");
+                out.push_str("\n... (diff 已截断，点击文件可查看单文件完整 Diff)");
+                ctx.diff_text = out;
+            } else {
+                ctx.diff_text = trimmed_diff.to_string();
+            }
+        }
+    }
+
+    populate_git_remote_and_history(&top_path, &mut ctx);
+
+    ctx
+}
+
+fn populate_git_remote_and_history(top_path: &Path, ctx: &mut GitContext) {
+    if !top_path.is_dir() {
+        return;
+    }
+    if let Some(ab_raw) = run_git(
+        top_path,
+        &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+    ) {
+        let mut parts = ab_raw.trim().split_whitespace();
+        if let Some(a) = parts.next().and_then(|s| s.parse::<i32>().ok()) {
+            ctx.ahead_count = a;
+        }
+        if let Some(b) = parts.next().and_then(|s| s.parse::<i32>().ok()) {
+            ctx.behind_count = b;
+        }
+    }
+    if let Some(log_raw) = run_git(
+        top_path,
+        &["log", "-n", "12", "--pretty=format:%h%x09%s%x09%an%x09%cr"],
+    ) {
+        let mut commits = Vec::new();
+        for line in log_raw.lines() {
+            let mut cols = line.splitn(4, '\t');
+            let sha = cols.next().unwrap_or("").trim().to_string();
+            if sha.is_empty() {
+                continue;
+            }
+            let subject = cols.next().unwrap_or("").trim().to_string();
+            let author = cols.next().unwrap_or("").trim().to_string();
+            let rel_time = cols.next().unwrap_or("").trim().to_string();
+            commits.push(GitCommitSummary {
+                sha,
+                subject,
+                author,
+                rel_time,
+            });
+        }
+        ctx.recent_commits = commits;
+    }
+}
+
+/// Inspects a single commit's unified patch safely (validates strict hexadecimal SHA).
+pub fn inspect_commit_diff(work_dir: &str, sha: &str) -> String {
+    let trimmed = sha.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return format!("非法提交哈希: {sha}");
+    }
+    let dir = Path::new(work_dir);
+    let Some(raw) = run_git(dir, &["show", "--no-color", "--stat", "--patch", trimmed]) else {
+        return format!("无法读取提交 {trimmed} 的 Diff 内容");
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.len() > 800 {
+        let mut out = lines[..800].join("\n");
+        out.push_str("\n... (提交 Diff 已截断至前 800 行)");
+        out
+    } else {
+        raw
+    }
+}
+
+/// Executes non-interactive Git remote operations (`fetch` / `pull` / `push`).
+pub fn run_git_remote_command(work_dir: &str, subcmd: &str) -> Result<String, String> {
+    let args: &[&str] = match subcmd {
+        "fetch" => &["fetch", "--prune"],
+        "pull" => &["pull", "--autostash"],
+        "push" => &["push"],
+        other => return Err(format!("不支持的远端 Git 操作: {other}")),
+    };
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(work_dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| format!("执行 git {subcmd} 失败: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.success() {
+        let summary = if !stdout.is_empty() {
+            stdout
+        } else if !stderr.is_empty() {
+            stderr
+        } else {
+            format!("git {subcmd} 完成")
+        };
+        Ok(summary)
+    } else {
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        Err(if detail.is_empty() {
+            format!("git {subcmd} 退出码 {}", out.status)
+        } else {
+            detail
+        })
+    }
+}
+
+/// Computes single-file unified diff (unstaged + staged, or synthetic `+` diff for untracked files).
+pub fn inspect_file_diff(work_dir: &str, rel_path: &str) -> String {
+    let dir = Path::new(work_dir);
+    let mut parts = Vec::new();
+    if let Some(d1) = run_git(dir, &["diff", "--no-color", "--", rel_path]) {
+        if !d1.trim().is_empty() {
+            parts.push(d1);
+        }
+    }
+    if let Some(d2) = run_git(dir, &["diff", "--cached", "--no-color", "--", rel_path]) {
+        if !d2.trim().is_empty() {
+            parts.push(d2);
+        }
+    }
+    if !parts.is_empty() {
+        return parts.join("\n");
+    }
+    // Untracked file: render synthetic unified diff so users get crisp green preview.
+    let full = dir.join(rel_path);
+    if let Ok(content) = std::fs::read_to_string(&full) {
+        let mut out = format!("--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{} @@\n", content.lines().count());
+        for line in content.lines().take(500) {
+            out.push('+');
+            out.push_str(line);
+            out.push('\n');
+        }
+        return out;
+    }
+    format!("(暂无可展示的文本变更: {rel_path})")
+}
+
+pub fn locate_hive_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("HIVE_BIN") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("hive");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+            // Support `<repo>/bin/Hive.app/Contents/MacOS/HiveDesktop` -> `<repo>/bin/hive`
+            if let Some(bin_dir) = dir
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+            {
+                let bundle_sibling = bin_dir.join("hive");
+                if bundle_sibling.is_file() {
+                    return Some(bundle_sibling);
+                }
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let local_bin = PathBuf::from(home).join(".local").join("bin").join("hive");
+        if local_bin.is_file() {
+            return Some(local_bin);
+        }
+    }
+    for fixed in ["/opt/homebrew/bin/hive", "/usr/local/bin/hive"] {
+        let p = PathBuf::from(fixed);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("hive");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_hive_home(explicit: Option<&str>) -> PathBuf {
+    if let Some(dir) = explicit {
+        let t = dir.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    if let Ok(env_dir) = std::env::var("HIVE_HOME") {
+        let t = env_dir.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home).join(".hive")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_local_linked_worktree_faithful_branch_and_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("main-repo");
+        let linked_wt = tmp.path().join("linked-feature-wt");
+        std::fs::create_dir_all(&main_repo).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+
+        git(&main_repo, &["init", "-b", "main"]);
+        git(&main_repo, &["config", "user.email", "test@hive.local"]);
+        git(&main_repo, &["config", "user.name", "HiveTest"]);
+        std::fs::write(main_repo.join("README.md"), "hello\n").unwrap();
+        git(&main_repo, &["add", "README.md"]);
+        git(&main_repo, &["commit", "-m", "initial commit"]);
+        git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/linked-branch",
+                linked_wt.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+
+        std::fs::write(linked_wt.join("README.md"), "hello linked\n").unwrap();
+
+        let ctx = inspect_git_context_local(linked_wt.to_str().unwrap(), true);
+        assert!(ctx.is_git);
+        assert!(ctx.is_linked_worktree);
+        assert_eq!(ctx.folder_name, "linked-feature-wt");
+        assert_eq!(ctx.branch, "feat/linked-branch");
+        assert_eq!(ctx.modified_count, 1);
+        assert!(ctx.diff_text.contains("+hello linked"));
+    }
+
+    #[test]
+    fn test_non_git_folder_zero_error_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain-notes");
+        std::fs::create_dir_all(&plain).unwrap();
+        let ctx = inspect_git_context_local(plain.to_str().unwrap(), false);
+        assert!(!ctx.is_git);
+        assert!(!ctx.is_linked_worktree);
+        assert_eq!(ctx.folder_name, "plain-notes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_daemon_ping_and_events_subscribe_reconnect_resync() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        // Use a short socket path under /tmp to stay well within macOS SUN_LEN (104 bytes).
+        let tmp = tempfile::Builder::new()
+            .prefix("hgp-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock_path = tmp.path().join("hive.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = stop_srv.clone();
+        let sub_conns = Arc::new(AtomicU64::new(0));
+        let sub_conns_bg = sub_conns.clone();
+
+        let srv_handle = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_srv_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.set_nonblocking(false);
+                        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(conn.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].as_str().unwrap_or("").to_string();
+                        let method = req["method"].as_str().unwrap_or("");
+                        match method {
+                            "daemon.ping" => {
+                                let resp = json!({
+                                    "id": id,
+                                    "ok": true,
+                                    "result": { "pid": 12345 }
+                                });
+                                let _ = writeln!(conn, "{resp}");
+                                let _ = conn.flush();
+                            }
+                            "events.subscribe" => {
+                                let seq_conn = sub_conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                                let sid = req["params"]["session_id"].as_str().unwrap_or("");
+                                let ack = json!({ "id": id, "ok": true });
+                                let _ = writeln!(conn, "{ack}");
+                                let ev = json!({
+                                    "session_id": sid,
+                                    "kind": "post",
+                                    "summary": format!("msg-from-conn-{seq_conn}")
+                                });
+                                let _ = writeln!(conn, "{ev}");
+                                let _ = conn.flush();
+                                // Drop first connection cleanly to force automatic 400ms reconnect + resync!
+                                if seq_conn == 1 {
+                                    drop(conn);
+                                } else {
+                                    std::thread::sleep(Duration::from_millis(300));
+                                }
+                            }
+                            other => {
+                                let err = json!({
+                                    "id": id,
+                                    "ok": false,
+                                    "error": { "code": "UNKNOWN_METHOD", "message": other }
+                                });
+                                let _ = writeln!(conn, "{err}");
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = DaemonClient::new(tmp.path().to_path_buf());
+        // 1. Verify daemon.ping returns true.
+        assert!(client.ping(), "daemon.ping should succeed");
+
+        // 2. Verify events.subscribe receives initial event, reconnects after EOF, emits resync, and receives post-reconnect event.
+        let (tx, rx) = mpsc::channel::<StreamEvent>();
+        let stop_sub = Arc::new(AtomicBool::new(false));
+        client.spawn_subscribe_loop("hs_test_sub".into(), stop_sub.clone(), move |ev| {
+            let _ = tx.send(ev);
+        });
+
+        let mut received = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                received.push(ev);
+                let has_first = received.iter().any(|e| e.summary == "msg-from-conn-1");
+                let has_resync = received.iter().any(|e| e.kind == "resync");
+                let has_second = received.iter().any(|e| e.summary == "msg-from-conn-2");
+                if has_first && has_resync && has_second {
+                    break;
+                }
+            }
+        }
+
+        stop_sub.store(true, Ordering::Release);
+        stop_srv.store(true, Ordering::Release);
+        let _ = srv_handle.join();
+
+        assert!(
+            received.iter().any(|e| e.summary == "msg-from-conn-1"),
+            "missing first subscribed event: {received:?}"
+        );
+        assert!(
+            received.iter().any(|e| e.kind == "resync"),
+            "missing reconnect resync event: {received:?}"
+        );
+        assert!(
+            received.iter().any(|e| e.summary == "msg-from-conn-2"),
+            "missing post-reconnect event: {received:?}"
+        );
+    }
+}

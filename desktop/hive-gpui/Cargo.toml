@@ -1,0 +1,38 @@
+[package]
+name = "hive-gpui"
+version = "0.3.0"
+edition = "2024"
+description = "Native GPU-accelerated Hive Desktop workbench powered by GPUI, alacritty_terminal, syntect, image, and on-demand wry child WebView"
+
+[[bin]]
+name = "hive-desktop"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
+alacritty_terminal = "0.26"
+portable-pty = "0.9"
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+wry = "0.58"
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+parking_lot = "0.12"
+anyhow = "1"
+smallvec = "1"
+unicode-width = "0.2"
+unicode-segmentation = "1"
+url = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+log = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
