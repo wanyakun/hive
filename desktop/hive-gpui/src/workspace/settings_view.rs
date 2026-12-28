@@ -1048,7 +1048,76 @@ impl WorkspaceApp {
                         .child("$ hive status --session hs_demo  # ◉ @coord ready · 中文对齐预览"),
                 ),
             )
-            // 4. Window, sidebars & status bar toggles
+            // 4. Markdown reading width & code/source editor word-wrap settings
+            .child(
+                settings_card(
+                    "编辑器与阅读视图",
+                    "配置 Markdown 阅读模式的版心宽度（默认随中间面板自适应），以及代码和 Markdown 源码模式是否默认自动折行。",
+                    p,
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(crate::theme::ui_px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_secondary)
+                                .child("Markdown 阅读版心宽度"),
+                        )
+                        .child(
+                            div().flex().items_center().gap_1p5().flex_wrap().children(
+                                crate::theme::MarkdownContentWidth::ALL
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, &mode)| {
+                                        let active = self.prefs.markdown_content_width == mode;
+                                        div()
+                                            .id(("set-md-width", i))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(5.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .bg(if active { p.accent_bg } else { p.bg_canvas })
+                                            .border_1()
+                                            .border_color(if active { p.accent } else { p.border })
+                                            .text_size(crate::theme::ui_px(11.0))
+                                            .text_color(if active {
+                                                p.accent
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .hover(move |s| s.border_color(p.accent))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |app, _, _, cx| {
+                                                    app.set_markdown_content_width(mode, cx);
+                                                }),
+                                            )
+                                            .child(mode.display_name())
+                                    }),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .pt_1p5()
+                        .child(setting_toggle_row(
+                            "set-toggle-editor-word-wrap",
+                            "代码与 Markdown 源码自动折行（默认开启）",
+                            "开启后长行随编辑器宽度自动折行且不出现多余横向滚动；关闭后单行展示且横向滚动严格限制至最长行末尾。",
+                            self.prefs.editor_word_wrap,
+                            p,
+                            cx.listener(|app, _, _, cx| {
+                                let next = !app.prefs.editor_word_wrap;
+                                app.set_editor_word_wrap(next, cx);
+                            }),
+                        )),
+                ),
+            )
+            // 5. Window, sidebars & status bar toggles
             .child(
                 div()
                     .flex()

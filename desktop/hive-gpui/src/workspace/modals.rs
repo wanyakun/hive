@@ -2921,42 +2921,101 @@ impl WorkspaceApp {
                 .into_any_element()
             }
 
-            Some(ModalState::ConfirmQuitCompletely) => modal_shell(
-                "完全退出 Hive",
-                450.0,
-                p,
-                cx,
-                div()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .text_size(crate::theme::ui_px(12.5))
-                    .text_color(p.text_secondary)
-                    .child("关闭所有已打开的桌面终端与 Agent 标签页会话，并退出 Hive Desktop？")
-                    .child(
-                        div()
-                            .text_size(crate::theme::ui_px(11.5))
-                            .text_color(p.text_muted)
-                            .child("普通「退出 Hive (⌘Q)」会保留打开的标签页记录以便下次启动恢复。两种退出均不会停止后台 hived 守护进程，不影响终端中的 hive 与后台协作任务。"),
-                    ),
-                div()
-                    .id("quit-completely-confirm")
-                    .px_3()
-                    .py_1p5()
-                    .rounded(px(6.0))
-                    .bg(p.danger)
-                    .text_color(p.bg_canvas)
-                    .cursor(CursorStyle::PointingHand)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|app, _, _, cx| {
-                            app.quit_completely(cx);
-                        }),
-                    )
-                    .child("关闭标签页并退出"),
-            )
-            .into_any_element(),
+            Some(ModalState::ConfirmQuitCompletely) => div()
+                .w(px(330.0))
+                .p_5()
+                .rounded(px(16.0))
+                .bg(p.bg_elevated)
+                .border_1()
+                .border_color(p.border_strong)
+                .shadow_lg()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(44.0))
+                        .h(px(44.0))
+                        .rounded(px(12.0))
+                        .bg(p.warning_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(ui_icon(UiIcon::AlertTriangle, 24.0, p.warning)),
+                )
+                .child(
+                    div()
+                        .text_size(crate::theme::ui_px(14.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_primary)
+                        .child("停止所有终端会话并退出 Hive?"),
+                )
+                .child(
+                    div()
+                        .text_size(crate::theme::ui_px(12.0))
+                        .text_color(p.text_secondary)
+                        .child("Hive 会关闭所有终端标签页并停止其会话（包括在终端中运行的智能体），然后退出。普通退出会保留这些会话，以便 Hive 下次启动时重新连接。远程主机上的终端会话可能会在远程继续运行。未保存的终端工作将丢失，关闭的标签页在下次启动时不会恢复。\n此操作不可撤销"),
+                )
+                .child(
+                    div()
+                        .pt_1()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .id("quit-completely-cancel")
+                                .flex_1()
+                                .h(crate::theme::ui_button_h())
+                                .rounded(px(999.0))
+                                .bg(p.bg_active)
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(crate::theme::ui_px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .hover(move |s| s.bg(p.bg_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        app.close_modal(cx);
+                                    }),
+                                )
+                                .child("取消"),
+                        )
+                        .child(
+                            div()
+                                .id("quit-completely-confirm")
+                                .flex_1()
+                                .h(crate::theme::ui_button_h())
+                                .rounded(px(999.0))
+                                .bg(p.bg_active)
+                                .border_1()
+                                .border_color(p.danger)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(crate::theme::ui_px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.danger)
+                                .hover(move |s| s.bg(p.danger).text_color(p.bg_canvas))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        app.quit_completely(cx);
+                                    }),
+                                )
+                                .child("停止并退出"),
+                        ),
+                )
+                .into_any_element(),
 
             Some(ModalState::CreateFsEntry {
                 root_dir,

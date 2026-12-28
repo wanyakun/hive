@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 )
@@ -51,48 +52,52 @@ func renderRosterBox(m *BoardModel, width, height int) string {
 			prefix = "▸ "
 		}
 		isRetired := tier == tierRetired
+		isAbnormal := tier == tierAbnormal
+		hasLiveTTY := !isRetired && (mem.LiveTerminals > 0 || strings.EqualFold(strings.TrimSpace(mem.State), "attached"))
+		statusStyled, statusPlain := memberRowStatusDot(mem, hasLiveTTY, m.pulsePhase)
+		brand := agentBrandGlyph(mem.Driver)
 		lockMark := ""
 		if !isRetired && m.status.Lease.OwnerMember == mem.Name {
 			lockMark = " 🔒"
 		}
-		roleTag := ""
-		if mem.Role == "coordinator" {
-			roleTag = " (协调官)"
-		} else if isRetired {
-			roleTag = " ·已退役"
+		ageTS := mem.LastHeartbeatAt
+		if mem.CreatedAt > ageTS {
+			ageTS = mem.CreatedAt
 		}
-		drvTag := mem.Driver
-		if mem.Model != "" {
-			drvTag += "/" + truncateANSI(mem.Model, 14)
-		}
+		ageStr := formatCompactAge(ageTS, time.Now().Unix())
 
-		rowTopPlain := fmt.Sprintf("%s@%s%s%s", prefix, mem.Name, roleTag, lockMark)
 		if selected {
-			memberLines = append(memberLines, renderHighlightRow(rowTopPlain, innerW))
+			leftPlain := fmt.Sprintf("%s%s %s @%s%s", prefix, statusPlain, brand, mem.Name, lockMark)
+			memberLines = append(memberLines, renderHighlightRow(composeRowWithRightMeta(leftPlain, ageStr, innerW), innerW))
 		} else if isRetired {
-			memberLines = append(memberLines, styleMuted.Render(fmt.Sprintf("  ⊘ @%s%s", mem.Name, roleTag)))
+			leftStyled := styleMuted.Render(fmt.Sprintf("  %s %s @%s", statusPlain, brand, mem.Name))
+			rightStyled := ""
+			if ageStr != "" {
+				rightStyled = styleMuted.Render(ageStr)
+			}
+			memberLines = append(memberLines, composeRowWithRightMeta(leftStyled, rightStyled, innerW))
 		} else {
 			nameRendered := styleHeaderMeta.Render("@" + mem.Name)
-			if tier == tierAbnormal {
+			if isAbnormal {
 				nameRendered = styleWarn.Render("@" + mem.Name)
 			}
-			memberLines = append(memberLines, fmt.Sprintf("  %s%s%s",
+			leftStyled := fmt.Sprintf("  %s %s %s%s",
+				statusStyled,
+				styleMuted.Render(brand),
 				nameRendered,
-				styleMuted.Render(roleTag),
 				styleWarn.Render(lockMark),
-			))
-		}
-		ttyTag := ""
-		if !isRetired && mem.LiveTerminals > 0 {
-			ttyTag = " " + styleOK.Render("[TTY]")
-		}
-		memberLines = append(memberLines, fmt.Sprintf("    %s%s · %s", stateBadge(mem.State), ttyTag, styleMuted.Render(drvTag)))
-		if mem.StateReason != "" {
-			if tier == tierAbnormal {
-				memberLines = append(memberLines, styleError.Render("    "+mem.StateReason))
-			} else {
-				memberLines = append(memberLines, styleMuted.Render("    "+mem.StateReason))
+			)
+			rightStyled := ""
+			if ageStr != "" {
+				rightStyled = styleMuted.Render(ageStr)
 			}
+			memberLines = append(memberLines, composeRowWithRightMeta(leftStyled, rightStyled, innerW))
+		}
+		if isAbnormal && strings.TrimSpace(mem.StateReason) != "" {
+			memberLines = append(memberLines, styleError.Render("      "+strings.TrimSpace(mem.StateReason)))
+		}
+		if !isRetired && strings.TrimSpace(mem.BranchName) != "" {
+			memberLines = append(memberLines, styleMuted.Render("      ⎇ "+truncateANSI(strings.TrimSpace(mem.BranchName), maxInt(8, innerW-10))))
 		}
 		if selected {
 			selectedStart = startLine

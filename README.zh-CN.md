@@ -50,43 +50,66 @@ flowchart LR
 
 ---
 
-## 快速开始
+## 安装与快速开始
 
-### 1. 安装 `hive` CLI 与守护进程 `hived`
+### 方式一：从 GitHub Releases 下载正式版（推荐）
 
-**从源码编译安装（需要 Go 1.23+）：**
-```bash
-git clone https://github.com/wanyakun/hive.git
-cd hive
-make install
-hive doctor
-```
+直接前往 [GitHub Releases](https://github.com/wanyakun/hive/releases/latest) 下载带 SHA-256 校验清单（`checksums.txt`）的官方预编译正式版：
 
-**一键安装脚本：**
+- **macOS 桌面端（`Hive.app`，Apple Silicon）**：下载 `Hive-Desktop-<version>-macos-arm64.dmg`，双击打开后将 **Hive** 拖入 `/Applications`（或 `~/Applications`）。
+  - *首次打开提示*：若因未做 Apple 公证触发 macOS 安全拦截，右键 `Hive.app` 选择**打开**，或在终端执行一次解除隔离即可：
+    ```bash
+    xattr -dr com.apple.quarantine /Applications/Hive.app
+    ```
+  - 安装完成后，后续新版可直接在桌面端菜单 **Hive → 检查更新…** 一键无损热更新（依赖 `hive-pty-host` 保持运行中的终端与 Agent 对话零中断）。
+- **多平台预编译 `hive` CLI（`darwin` / `linux` / `windows`，含 `arm64` 与 `amd64`）**：下载对应平台的 `hive_<version>_<os>_<arch>.tar.gz`（Windows 为 `.zip`），解压后执行 `./hive install`。
+
+### 方式二：一行命令快速安装
+
+一键从最新 GitHub Release 安装 `hive` CLI 与守护进程 `hived`：
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wanyakun/hive/main/scripts/install.sh | sh
 ```
 
-在任意仓库或目录直接启动纯终端三列工作台：
+在 macOS 上同时安装 `hive` CLI 与原生桌面端 `~/Applications/Hive.app`：
 ```bash
-hive
+curl -fsSL https://raw.githubusercontent.com/wanyakun/hive/main/scripts/install.sh | sh -s -- --desktop
 ```
 
-### 2. 构建并启动原生 macOS 桌面端（`Hive.app`）
+在任意仓库或目录启动工作台：
+```bash
+hive           # 启动终端三列工作台
+hive desktop   # 在 Hive.app 桌面端打开当前项目
+hive doctor    # 检查 CLI、hived、tmux 及已安装的 Agent CLI
+```
 
-需要 Rust stable（`rustup.rs`）及 macOS Xcode 命令行工具：
+### 方式三：从源码编译构建（开发者）
+
+需要 **Go 1.23+**（若构建 macOS 桌面端还需 **Rust stable** 与 Xcode 命令行工具）：
 
 ```bash
+git clone https://github.com/wanyakun/hive.git
+cd hive
+
+# 1. 编译安装 hive CLI 与 hived
+make install
+hive doctor
+
+# 2. 编译安装原生 macOS 桌面端（Hive.app）
 bash scripts/build-macos-app.sh
-cp -R bin/Hive.app ~/Applications/Hive.app
+ditto bin/Hive.app ~/Applications/Hive.app
 open ~/Applications/Hive.app
 ```
 
-> **本机固定签名证书**：`scripts/build-macos-app.sh` 会自动调用 `scripts/ensure-macos-signing-cert.sh` 在登录钥匙串生成或复用持久签名身份 `Hive Local Code Signing`，确保后续重编与无损热更新时 macOS 文件夹权限（TCC）不丢失、不重弹授权框。
+> **本机固定签名证书**：`scripts/build-macos-app.sh` 在本机开发构建时会自动调用 `scripts/ensure-macos-signing-cert.sh`，在登录钥匙串生成或复用持久签名身份 `Hive Local Code Signing`，确保后续重编与无损热更新时 macOS 文件夹权限（TCC）不丢失、不重弹授权框。
 
-也可以在任意项目目录直接通过 CLI 拉起桌面端：
+#### 发布正式版本（维护者）
+
+仓库已内置 GitHub Actions 自动发版流水线（`.github/workflows/release.yml`）。推送任意 `v*` 标签后会自动完成 6 平台 CLI 交叉编译、macOS `Hive.app` 打包（`.dmg` + `.zip`）、SHA-256 `checksums.txt` 生成并发布至 GitHub Releases：
+
 ```bash
-hive desktop
+git tag -a v0.3.0 -m "Release v0.3.0"
+git push origin v0.3.0
 ```
 
 ---

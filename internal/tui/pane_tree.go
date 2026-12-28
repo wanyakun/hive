@@ -3,9 +3,103 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/wanyakun/hive/internal/store"
 )
+
+// memberRowStatusDot maps member runtime state & live terminal attachment to the exact
+// desktop status indicator semantics:
+//   - Retired: muted dash "─"
+//   - Error/Blocked: red solid dot "●"
+//   - Other Abnormal: amber solid dot "●"
+//   - Working/Running: amber pulsing dot "◉"/"●"
+//   - Live TTY attached: green solid dot "●" (replaces legacy "[TTY]" badge)
+//   - Idle/Paused/Hibernated: muted hollow circle "○"
+func memberRowStatusDot(mem store.Member, hasLiveTTY bool, pulse bool) (styled string, plain string) {
+	if isRetiredMember(mem) {
+		return styleMuted.Render("─"), "─"
+	}
+	st := strings.ToLower(strings.TrimSpace(mem.State))
+	if isAbnormalMember(mem) {
+		switch st {
+		case "blocked", "needs_human", "failed", "error":
+			return styleError.Render("●"), "●"
+		default:
+			return styleWarn.Render("●"), "●"
+		}
+	}
+	switch st {
+	case "working", "running":
+		if pulse {
+			return styleWarn.Render("◉"), "◉"
+		}
+		return styleWarn.Render("●"), "●"
+	case "hibernated", "paused", "offline":
+		return styleMuted.Render("○"), "○"
+	default:
+		if hasLiveTTY {
+			return styleOK.Render("●"), "●"
+		}
+		return styleMuted.Render("○"), "○"
+	}
+}
+
+// agentBrandGlyph returns a crisp monochrome single-cell geometric glyph aligned with the
+// desktop brand icons so terminal rows follow `[status] [logo] @name` without noisy driver text.
+func agentBrandGlyph(driver string) string {
+	d := strings.ToLower(strings.TrimSpace(driver))
+	switch {
+	case strings.Contains(d, "agy") || strings.Contains(d, "antigravity"):
+		return "▲"
+	case strings.Contains(d, "claude"):
+		return "✻"
+	case strings.Contains(d, "codex") || strings.Contains(d, "openai"):
+		return "◈"
+	case strings.Contains(d, "gemini"):
+		return "✦"
+	case strings.Contains(d, "cursor"):
+		return "◩"
+	case d == "shell" || d == "bash" || d == "zsh" || d == "sh":
+		return ">"
+	default:
+		return "◆"
+	}
+}
+
+func formatCompactAge(ts, now int64) string {
+	// Guard against unset or placeholder timestamps prior to year 2000.
+	if ts < 946684800 || now <= 0 {
+		return ""
+	}
+	d := now - ts
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < 60:
+		return "<1m"
+	case d < 3600:
+		return fmt.Sprintf("%dm", d/60)
+	case d < 86400:
+		return fmt.Sprintf("%dh", d/3600)
+	default:
+		return fmt.Sprintf("%dd", d/86400)
+	}
+}
+
+func composeRowWithRightMeta(left, right string, innerW int) string {
+	if right == "" {
+		return left
+	}
+	leftW := lipgloss.Width(left)
+	rightW := lipgloss.Width(right)
+	if leftW+2+rightW > innerW {
+		return left
+	}
+	return left + strings.Repeat(" ", innerW-leftW-rightW) + right
+}
 
 func breathingDot(state string, pulse bool) string {
 	switch strings.ToLower(strings.TrimSpace(state)) {
@@ -182,53 +276,42 @@ func renderWorkspaceTreeBox(m *BoardModel, width, height int) string {
 			isRetired := isRetiredMember(*mem)
 			isAbnormal := isAbnormalMember(*mem)
 			indent := "    "
-			subIndent := "       "
+			subIndent := "        "
 			if n.groupKind != "" {
 				indent = "      "
-				subIndent = "         "
+				subIndent = "          "
 			}
+			hasLiveTTY := !isRetired && (mem.LiveTerminals > 0 || strings.EqualFold(strings.TrimSpace(mem.State), "attached"))
+			statusStyled, statusPlain := memberRowStatusDot(*mem, hasLiveTTY, m.pulsePhase)
+			brand := agentBrandGlyph(mem.Driver)
+
 			lockMark := ""
 			if !isRetired && n.leaseOwner == mem.Name {
 				lockMark = " 🔒"
-			}
-			ttyMark := ""
-			if !isRetired && mem.LiveTerminals > 0 {
-				ttyMark = " [TTY]"
-			} else if !isRetired && m.isMemberPaneSlept(n.sessionID, mem.Name) {
-				ttyMark = " 💤"
 			}
 			unreadMark := ""
 			if !isRetired && n.unreadCount > 0 {
 				unreadMark = " •"
 			}
-			roleTag := ""
-			if mem.Role == "coordinator" {
-				roleTag = "·协调"
-			} else if isRetired {
-				roleTag = "·已退役"
+			ageTS := mem.LastHeartbeatAt
+			if mem.CreatedAt > ageTS {
+				ageTS = mem.CreatedAt
 			}
-			branchTag := ""
-			if strings.TrimSpace(mem.BranchName) != "" {
-				branchTag = " ⎇" + truncateANSI(mem.BranchName, 14)
-			}
-			drvTag := mem.Driver
-			if mem.Model != "" {
-				drvTag += "/" + truncateANSI(mem.Model, 10)
-			}
+			ageStr := formatCompactAge(ageTS, time.Now().Unix())
 
 			if selected {
-				plain1 := fmt.Sprintf("▎%s%s @%s%s%s%s%s",
-					indent, breathingDotPlain(mem.State, m.pulsePhase), mem.Name, roleTag, lockMark, ttyMark, unreadMark)
-				allLines = append(allLines, renderHighlightRow(plain1, innerW))
+				leftPlain := fmt.Sprintf("▎%s%s %s @%s%s%s",
+					indent, statusPlain, brand, mem.Name, lockMark, unreadMark)
+				rowPlain := composeRowWithRightMeta(leftPlain, ageStr, innerW)
+				allLines = append(allLines, renderHighlightRow(rowPlain, innerW))
 			} else if isRetired {
-				allLines = append(allLines, styleMuted.Render(fmt.Sprintf(" %s⊘ @%s%s", indent, mem.Name, roleTag)))
-			} else {
-				ttyStyled := ""
-				if ttyMark == " [TTY]" {
-					ttyStyled = " " + styleOK.Render("[TTY]")
-				} else if ttyMark != "" {
-					ttyStyled = styleMuted.Render(ttyMark)
+				leftStyled := styleMuted.Render(fmt.Sprintf(" %s%s %s @%s", indent, statusPlain, brand, mem.Name))
+				rightStyled := ""
+				if ageStr != "" {
+					rightStyled = styleMuted.Render(ageStr)
 				}
+				allLines = append(allLines, composeRowWithRightMeta(leftStyled, rightStyled, innerW))
+			} else {
 				unreadStyled := ""
 				if unreadMark != "" {
 					unreadStyled = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ThemeByID(m.themeID).Unread)).Render(unreadMark)
@@ -237,24 +320,40 @@ func renderWorkspaceTreeBox(m *BoardModel, width, height int) string {
 				if isAbnormal {
 					nameRendered = styleWarn.Render("@" + mem.Name)
 				}
-				allLines = append(allLines, fmt.Sprintf(" %s%s %s%s%s%s%s",
+				leftStyled := fmt.Sprintf(" %s%s %s %s%s%s",
 					indent,
-					breathingDot(mem.State, m.pulsePhase),
+					statusStyled,
+					styleMuted.Render(brand),
 					nameRendered,
-					styleMuted.Render(roleTag),
 					styleWarn.Render(lockMark),
-					ttyStyled,
-					unreadStyled))
+					unreadStyled)
+				rightStyled := ""
+				if ageStr != "" {
+					rightStyled = styleMuted.Render(ageStr)
+				}
+				allLines = append(allLines, composeRowWithRightMeta(leftStyled, rightStyled, innerW))
 			}
-			// Second compact metadata line: branch + driver/model (or state reason)
-			subMeta := drvTag + branchTag
-			if mem.StateReason != "" {
-				subMeta = mem.StateReason
+
+			// Secondary line only when abnormal reason or explicit branch exists (aligned with desktop:
+			// no redundant driver/model line beneath the brand logo).
+			abnormalReason := ""
+			if isAbnormal {
+				if r := strings.TrimSpace(mem.StateReason); r != "" {
+					abnormalReason = r
+				}
 			}
-			if isAbnormal && mem.StateReason != "" {
-				allLines = append(allLines, styleError.Render(subIndent+subMeta))
-			} else {
-				allLines = append(allLines, styleMuted.Render(subIndent+subMeta))
+			branchBadge := ""
+			if !isRetired {
+				if b := strings.TrimSpace(mem.BranchName); b != "" {
+					branchBadge = "⎇ " + truncateANSI(b, maxInt(8, innerW-len(subIndent)-4))
+				}
+			}
+			if abnormalReason != "" && branchBadge != "" {
+				allLines = append(allLines, styleError.Render(subIndent+truncateANSI(abnormalReason, maxInt(8, innerW-len(subIndent)-len(branchBadge)-2)))+" "+styleMuted.Render(branchBadge))
+			} else if abnormalReason != "" {
+				allLines = append(allLines, styleError.Render(subIndent+abnormalReason))
+			} else if branchBadge != "" {
+				allLines = append(allLines, styleMuted.Render(subIndent+branchBadge))
 			}
 
 		case nodeAddMember:

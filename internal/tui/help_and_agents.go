@@ -278,7 +278,7 @@ func (m *BoardModel) renderHelpModal(width, height int) string {
 		styleSectionTitle.Render("一、Hive 系统核心介绍"),
 		"  • "+styleHeaderMeta.Render("三层隔离模型：")+"项目目录 ➔ 一等公民 Hive Session ➔ 异构多 Agent 团队（agy / codex / claude）",
 		"  • "+styleHeaderMeta.Render("0 强制 Worktree：")+"任意文件夹、主 Git 仓或 Linked Worktree 直接纳入；Worktree 下沉为角色级按需选择",
-		"  • "+styleHeaderMeta.Render("共驾不打断唤醒：")+"打开原生 CLI 即亮 [TTY] 共驾徽章，新任务自动投递前台终端；关窗秒回无头托管",
+		"  • "+styleHeaderMeta.Render("共驾不打断唤醒：")+"打开原生 CLI 即亮绿色在线状态点，新任务自动投递前台终端；关窗秒回无头托管",
 		"  • "+styleHeaderMeta.Render("L0 安全气囊：")+"单 Turn 6G / 全机汇总 10G 物理足迹 + 12G Swap + 8G 磁盘熔断 + 递归整树清除孤儿",
 		"",
 		styleDivider.Render(strings.Repeat("─", innerW)),

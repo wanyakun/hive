@@ -635,6 +635,43 @@ pub struct AgentUserConfig {
     pub env_vars: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum MarkdownContentWidth {
+    #[default]
+    Fluid,
+    Wide,
+    Standard,
+    Compact,
+}
+
+impl MarkdownContentWidth {
+    pub const ALL: &'static [MarkdownContentWidth] = &[
+        MarkdownContentWidth::Fluid,
+        MarkdownContentWidth::Wide,
+        MarkdownContentWidth::Standard,
+        MarkdownContentWidth::Compact,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            MarkdownContentWidth::Fluid => "自适应面板 (默认)",
+            MarkdownContentWidth::Wide => "宽版 (1080px)",
+            MarkdownContentWidth::Standard => "标准 (860px)",
+            MarkdownContentWidth::Compact => "紧凑 (720px)",
+        }
+    }
+
+    pub fn max_width_px(self) -> Option<f32> {
+        match self {
+            MarkdownContentWidth::Fluid => None,
+            MarkdownContentWidth::Wide => Some(1080.0),
+            MarkdownContentWidth::Standard => Some(860.0),
+            MarkdownContentWidth::Compact => Some(720.0),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopPrefs {
     #[serde(default, rename = "theme_id", alias = "theme")]
@@ -695,6 +732,10 @@ pub struct DesktopPrefs {
     pub enable_os_notifications: bool,
     #[serde(default = "default_true")]
     pub enable_notification_sound: bool,
+    #[serde(default)]
+    pub markdown_content_width: MarkdownContentWidth,
+    #[serde(default = "default_true")]
+    pub editor_word_wrap: bool,
 }
 
 fn default_true() -> bool {
@@ -805,6 +846,8 @@ impl Default for DesktopPrefs {
             pinned_tabs: Vec::new(),
             enable_os_notifications: true,
             enable_notification_sound: true,
+            markdown_content_width: MarkdownContentWidth::Fluid,
+            editor_word_wrap: true,
         }
     }
 }

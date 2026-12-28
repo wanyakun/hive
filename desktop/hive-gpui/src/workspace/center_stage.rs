@@ -2153,6 +2153,44 @@ impl WorkspaceApp {
                     .as_ref()
                     .map(|ed| ed.read(cx).line_count())
                     .unwrap_or_else(|| highlighted.len());
+                let cur_wrap = self.prefs.editor_word_wrap;
+                let wrap_btn = editor.is_some().then(|| {
+                    div()
+                        .id(SharedString::from(format!("code-wrap-btn-{pane_tag}-{tab_id}")))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py(px(2.5))
+                        .rounded(px(5.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .tooltip(ui_tooltip(
+                            if cur_wrap {
+                                "关闭自动折行（切换为横向滚动至行尾）"
+                            } else {
+                                "开启自动折行（按面板宽度自动换行）"
+                            },
+                            "",
+                            p,
+                        ))
+                        .bg(if cur_wrap { p.accent_bg } else { p.bg_elevated })
+                        .border_1()
+                        .border_color(if cur_wrap { p.accent } else { p.border })
+                        .text_size(crate::theme::ui_px(11.0))
+                        .text_color(if cur_wrap {
+                            p.accent
+                        } else {
+                            p.text_secondary
+                        })
+                        .hover(move |s| s.bg(if cur_wrap { p.accent_bg } else { p.bg_hover }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, _, cx| {
+                                app.set_editor_word_wrap(!cur_wrap, cx);
+                            }),
+                        )
+                        .child(if cur_wrap { "折行: 开" } else { "折行: 关" })
+                });
                 let save_btn = editor.is_some().then(|| {
                     div()
                         .id(SharedString::from(format!("code-save-btn-{pane_tag}-{tab_id}")))
@@ -2237,6 +2275,7 @@ impl WorkspaceApp {
                                     .child("表格视图"),
                             )
                         })
+                        .when_some(wrap_btn, |this, btn| this.child(btn))
                         .when_some(save_btn, |this, btn| this.child(btn)),
                 );
 
@@ -2493,6 +2532,48 @@ impl WorkspaceApp {
                                             })
                                             .child("目录"),
                                     ),
+                            )
+                        })
+                        .when(editor.is_some() && markdown_mode != MarkdownViewMode::Reading, |this| {
+                            let cur_wrap = self.prefs.editor_word_wrap;
+                            this.child(
+                                div()
+                                    .id(SharedString::from(format!("md-wrap-btn-{pane_tag}-{tab_id}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .tooltip(ui_tooltip(
+                                        if cur_wrap {
+                                            "关闭源码自动折行"
+                                        } else {
+                                            "开启源码自动折行"
+                                        },
+                                        "",
+                                        p,
+                                    ))
+                                    .bg(if cur_wrap { p.accent_bg } else { p.bg_elevated })
+                                    .border_1()
+                                    .border_color(if cur_wrap { p.accent } else { p.border })
+                                    .text_size(crate::theme::ui_px(11.0))
+                                    .text_color(if cur_wrap {
+                                        p.accent
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .hover(move |s| {
+                                        s.bg(if cur_wrap { p.accent_bg } else { p.bg_hover })
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.set_editor_word_wrap(!cur_wrap, cx);
+                                        }),
+                                    )
+                                    .child(if cur_wrap { "折行: 开" } else { "折行: 关" }),
                             )
                         })
                         .when(editor.is_some(), |this| {
@@ -3316,6 +3397,7 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let p = self.palette;
+        let max_w_opt = self.prefs.markdown_content_width.max_width_px();
         let mut container = div()
             .id(scroll_id)
             .flex()
@@ -3329,7 +3411,7 @@ impl WorkspaceApp {
             .when(pane_tag == "primary", |this| {
                 this.track_scroll(&self.md_scroll_handle)
             })
-            .px_6()
+            .px_8()
             .py_6()
             .gap_3();
 
@@ -3337,7 +3419,7 @@ impl WorkspaceApp {
             return container.child(
                 div()
                     .w_full()
-                    .max_w(px(760.0))
+                    .when_some(max_w_opt, |el, mw| el.max_w(px(mw)))
                     .text_size(crate::theme::ui_px(13.0))
                     .text_color(p.text_muted)
                     .child("此 Markdown 文档为空"),
@@ -3856,7 +3938,12 @@ impl WorkspaceApp {
                 }
             };
 
-            container = container.child(div().w_full().max_w(px(760.0)).child(blk_el));
+            container = container.child(
+                div()
+                    .w_full()
+                    .when_some(max_w_opt, |el, mw| el.max_w(px(mw)))
+                    .child(blk_el),
+            );
         }
 
         container

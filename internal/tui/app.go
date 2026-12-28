@@ -270,14 +270,16 @@ type BoardModel struct {
 	syncInFlight bool
 
 	// Unified workspace state (3-level tree, file tree, center viewer, theme & quick palette)
-	savedProjects     []string
-	expandedProjects  map[string]bool
-	expandedSessions  map[string]bool
-	collapsedAbnormal map[string]bool
-	expandedRetired   map[string]bool
-	sessionStatuses   map[string]store.SessionStatus
-	treeIdx          int
-	pulsePhase       bool
+	savedProjects         []string
+	expandedProjects      map[string]bool
+	initialProjectsSeeded bool
+	expandedSessions      map[string]bool
+	collapsedAbnormal     map[string]bool
+	expandedRetired       map[string]bool
+	sessionStatuses       map[string]store.SessionStatus
+	treeIdx               int
+	pulsePhase            bool
+	quitConfirmFocus      int
 
 	themeID          string
 	themePrevID      string
@@ -819,10 +821,12 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.lastSession = &cp
 		m.status = msg.status
 		m.sessionStatuses[msg.status.Session.ID] = msg.status
-		if normRepo := normalizeProjectDir(msg.status.Session.RepoRoot); normRepo != "" {
-			m.expandedProjects[normRepo] = true
+		if !sameSession {
+			if normRepo := normalizeProjectDir(msg.status.Session.RepoRoot); normRepo != "" {
+				m.expandedProjects[normRepo] = true
+			}
+			m.expandedSessions[msg.status.Session.ID] = true
 		}
-		m.expandedSessions[msg.status.Session.ID] = true
 		m.posts = msg.posts
 		m.liveEvents = msg.events
 		if hadMembers {
@@ -1041,12 +1045,38 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.opts.WorkspaceMode {
 			var prefetch []tea.Cmd
-			for _, s := range m.sessions {
-				if s.Status == "active" {
-					if nr := normalizeProjectDir(s.RepoRoot); nr != "" {
-						m.expandedProjects[nr] = true
+			if !m.initialProjectsSeeded {
+				m.initialProjectsSeeded = true
+				hasAnyExpanded := false
+				for _, exp := range m.expandedProjects {
+					if exp {
+						hasAnyExpanded = true
+						break
 					}
 				}
+				if !hasAnyExpanded {
+					seedRepo := ""
+					if m.sessionID != "" {
+						if s := m.findSessionInList(m.sessionID); s != nil {
+							seedRepo = normalizeProjectDir(s.RepoRoot)
+						}
+					}
+					if seedRepo == "" {
+						for _, s := range m.sessions {
+							if s.Status == "active" {
+								if nr := normalizeProjectDir(s.RepoRoot); nr != "" {
+									seedRepo = nr
+									break
+								}
+							}
+						}
+					}
+					if seedRepo != "" {
+						m.expandedProjects[seedRepo] = true
+					}
+				}
+			}
+			for _, s := range m.sessions {
 				if m.expandedSessions[s.ID] {
 					if _, ok := m.sessionStatuses[s.ID]; !ok {
 						prefetch = append(prefetch, m.fetchSessionStatusCmd(s.ID))
@@ -1302,6 +1332,10 @@ func (m *BoardModel) executeCommandBar(raw string) tea.Cmd {
 	case "/q", "/quit", "/exit":
 		m.Close()
 		return tea.Quit
+
+	case "/quit-all", "/stop-all":
+		m.openConfirmQuitAllModal()
+		return nil
 
 	case "/home", "/sessions", "/ls":
 		return m.returnToHomeCmd()
@@ -1698,6 +1732,10 @@ func (m *BoardModel) handleSessionKey(msg tea.KeyMsg) tea.Cmd {
 	}
 
 	switch msg.String() {
+	case "Q":
+		m.openConfirmQuitAllModal()
+		return nil
+
 	case "q":
 		if m.isCockpitLeft() {
 			if m.opts.WorkspaceMode {

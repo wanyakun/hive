@@ -1,11 +1,10 @@
 use anyhow::{Result, anyhow};
-use gpui::{Hsla, RenderImage, Rgba};
+use gpui::{Hsla, RenderImage};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
-use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 
@@ -573,7 +572,7 @@ pub fn load_file_preview(root_dir: &Path, rel_path: &str, palette: &ThemePalette
         };
     }
 
-    let (language, highlighted) = highlight_code(&text, &ext, palette);
+    let (language, highlighted) = highlight_code(&text, rel_path, palette);
     FilePreviewContent::Code {
         language,
         raw_text: text,
@@ -622,58 +621,12 @@ pub fn rehighlight_preview(preview: &mut FilePreviewContent, ext: &str, palette:
     }
 }
 
-pub fn highlight_code(text: &str, ext: &str, palette: &ThemePalette) -> (String, Vec<HighlightedLine>) {
-    let ss = syntax_set();
-    let ts = theme_set();
-    let syntax = ss
-        .find_syntax_by_extension(ext.trim_start_matches('.'))
-        .or_else(|| ss.find_syntax_by_token(ext.trim_start_matches('.')))
-        .unwrap_or_else(|| ss.find_syntax_plain_text());
-    let theme = ts
-        .themes
-        .get(palette.syntect_theme)
-        .or_else(|| ts.themes.values().next())
-        .expect("syntect default themes");
-
-    let mut h = HighlightLines::new(syntax, theme);
-    let mut lines = Vec::new();
-    for (idx, raw_line) in text.lines().take(4000).enumerate() {
-        let mut with_nl = String::with_capacity(raw_line.len() + 1);
-        with_nl.push_str(raw_line);
-        with_nl.push('\n');
-        let spans = match h.highlight_line(&with_nl, ss) {
-            Ok(ranges) => ranges
-                .into_iter()
-                .filter_map(|(style, part)| {
-                    let clean = part.trim_end_matches(&['\n', '\r'][..]);
-                    if clean.is_empty() {
-                        return None;
-                    }
-                    let fg = style.foreground;
-                    let color: Hsla = Rgba {
-                        r: fg.r as f32 / 255.0,
-                        g: fg.g as f32 / 255.0,
-                        b: fg.b as f32 / 255.0,
-                        a: fg.a as f32 / 255.0,
-                    }
-                    .into();
-                    Some(HighlightSpan {
-                        text: clean.to_string(),
-                        color,
-                    })
-                })
-                .collect(),
-            Err(_) => vec![HighlightSpan {
-                text: raw_line.to_string(),
-                color: palette.text_primary,
-            }],
-        };
-        lines.push(HighlightedLine {
-            line_no: idx + 1,
-            spans,
-        });
-    }
-    (syntax.name.clone(), lines)
+pub fn highlight_code(
+    text: &str,
+    ext_or_path: &str,
+    palette: &ThemePalette,
+) -> (String, Vec<HighlightedLine>) {
+    crate::syntax_ext::highlight_code_extended(text, ext_or_path, palette, syntax_set(), theme_set())
 }
 
 /// Parses Markdown inline syntax (`code`, ***bold italic***, **bold**, *italic*, ~~strike~~,

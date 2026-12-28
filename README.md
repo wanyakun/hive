@@ -54,43 +54,66 @@ flowchart LR
 
 ---
 
-## Quick Start
+## Installation & Quick Start
 
-### 1. Install `hive` CLI + Daemon (`hived`)
+### Option 1: Download Official Release from GitHub Releases (Recommended)
 
-**From source (Go 1.23+):**
-```bash
-git clone https://github.com/wanyakun/hive.git
-cd hive
-make install
-hive doctor
-```
+Visit the [GitHub Releases](https://github.com/wanyakun/hive/releases/latest) page to download pre-built binaries with SHA-256 verification (`checksums.txt`):
 
-**Via install script:**
+- **macOS Desktop (`Hive.app`, Apple Silicon)**: Download `Hive-Desktop-<version>-macos-arm64.dmg`, open it, and drag **Hive** into `/Applications` (or `~/Applications`).
+  - *First launch note*: If macOS Gatekeeper warns that the build is not notarized, right-click `Hive.app` → **Open**, or run:
+    ```bash
+    xattr -dr com.apple.quarantine /Applications/Hive.app
+    ```
+  - Subsequent updates can be installed directly in-app (**Hive → Check for Updates…**) with zero terminal interruption via `hive-pty-host`.
+- **Pre-built `hive` CLI (`darwin` / `linux` / `windows`, `arm64` & `amd64`)**: Download `hive_<version>_<os>_<arch>.tar.gz` (or `.zip` on Windows), unpack `hive`, and run `hive install`.
+
+### Option 2: One-Line Install Script
+
+Install the `hive` CLI + daemon (`hived`) from the latest GitHub Release:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wanyakun/hive/main/scripts/install.sh | sh
 ```
 
-Start the terminal 3-column workbench in any repository or folder:
+Install both the `hive` CLI and the macOS desktop app (`~/Applications/Hive.app`) in one command:
 ```bash
-hive
+curl -fsSL https://raw.githubusercontent.com/wanyakun/hive/main/scripts/install.sh | sh -s -- --desktop
 ```
 
-### 2. Build & Run Native macOS Desktop (`Hive.app`)
+Launch the isomorphic 3-column terminal cockpit or desktop app from any repository or folder:
+```bash
+hive           # Terminal 3-column workbench
+hive desktop   # Open current project in Hive.app
+hive doctor    # Verify CLI, hived, tmux, and agent CLIs
+```
 
-Requires Rust stable (`rustup.rs`) and Xcode Command Line Tools on macOS:
+### Option 3: Build from Source (Developers)
+
+Requires **Go 1.23+** (and **Rust stable** + Xcode Command Line Tools for macOS Desktop):
 
 ```bash
+git clone https://github.com/wanyakun/hive.git
+cd hive
+
+# 1. Build & install hive CLI + hived
+make install
+hive doctor
+
+# 2. Build & install native macOS Desktop (Hive.app)
 bash scripts/build-macos-app.sh
-cp -R bin/Hive.app ~/Applications/Hive.app
+ditto bin/Hive.app ~/Applications/Hive.app
 open ~/Applications/Hive.app
 ```
 
-> **Stable Local Code Signing**: `scripts/build-macos-app.sh` automatically invokes `scripts/ensure-macos-signing-cert.sh` to create/reuse a persistent local signing identity (`Hive Local Code Signing`) in your login keychain so macOS TCC folder permissions remain intact across rebuilds and lossless updates.
+> **Stable Local Code Signing**: `scripts/build-macos-app.sh` automatically invokes `scripts/ensure-macos-signing-cert.sh` on local macOS machines to create/reuse a persistent signing identity (`Hive Local Code Signing`) in your login keychain so macOS TCC folder permissions remain intact across rebuilds and lossless updates.
 
-You can also launch the desktop app directly from any project directory via CLI:
+#### Publishing an Official Release (Maintainers)
+
+GitHub Actions (`.github/workflows/release.yml`) automatically cross-compiles all 6 CLI targets, packages `Hive-Desktop-<version>-macos-arm64.dmg` & `.zip`, generates `checksums.txt`, and publishes a GitHub Release whenever a `v*` tag is pushed:
+
 ```bash
-hive desktop
+git tag -a v0.3.0 -m "Release v0.3.0"
+git push origin v0.3.0
 ```
 
 ---

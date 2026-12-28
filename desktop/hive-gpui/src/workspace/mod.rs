@@ -45,7 +45,7 @@ use crate::models::{
 };
 use crate::terminal::{TerminalLinkTarget, TerminalSession, TerminalView, TerminalViewEvent};
 use crate::text_input::{TextField, TextFieldEvent};
-use crate::theme::{DesktopPrefs, ThemeId, ThemePalette};
+use crate::theme::{DesktopPrefs, MarkdownContentWidth, ThemeId, ThemePalette};
 use crate::webview_host::{
     ChildWebViewHost, file_path_to_url, normalize_web_url, open_external_url,
     restore_gpui_first_responder,
@@ -575,6 +575,7 @@ pub enum ModalState {
         session_id: String,
         session_name: String,
     },
+    #[allow(dead_code)]
     ConfirmQuitCompletely,
     #[allow(dead_code)]
     AddQuickCommand {
@@ -1144,12 +1145,18 @@ impl WorkspaceApp {
                         tv.update(cx, |t, cx| t.set_palette(palette, cx));
                     }
                     TabKind::FilePreview {
+                        rel_path,
                         ext,
                         content,
                         editor,
                         ..
                     } => {
-                        rehighlight_preview(content, ext, &palette);
+                        let syntax_hint = if rel_path.trim().is_empty() {
+                            ext.as_str()
+                        } else {
+                            rel_path.as_str()
+                        };
+                        rehighlight_preview(content, syntax_hint, &palette);
                         if let Some(ed) = editor {
                             ed.update(cx, |e, cx| e.set_palette(palette, cx));
                         }
@@ -4262,7 +4269,45 @@ impl WorkspaceApp {
         self.context_menu = None;
         self.quota_popover_open = false;
         self.webview_host.borrow_mut().hide();
-        self.modal = Some(ModalState::ConfirmQuitCompletely);
+        #[cfg(target_os = "macos")]
+        {
+            if confirm_quit_completely_native_macos() {
+                self.quit_completely(cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.modal = Some(ModalState::ConfirmQuitCompletely);
+            cx.notify();
+        }
+    }
+
+    pub fn set_markdown_content_width(
+        &mut self,
+        width: MarkdownContentWidth,
+        cx: &mut Context<Self>,
+    ) {
+        self.prefs.markdown_content_width = width;
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub fn set_editor_word_wrap(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.prefs.editor_word_wrap = enabled;
+        for set in self.session_tabs.values() {
+            for tab in &set.tabs {
+                if let TabKind::FilePreview {
+                    editor: Some(ed), ..
+                } = &tab.kind
+                {
+                    ed.update(cx, |e, cx| e.set_word_wrap(enabled, cx));
+                }
+            }
+        }
+        self.save_prefs();
         cx.notify();
     }
 
@@ -5821,8 +5866,15 @@ impl WorkspaceApp {
             _ => return None,
         };
         let pal = self.palette;
-        let ext_owned = ext.to_string();
-        let ed = cx.new(|cx| CodeEditorView::new(initial_text, ext_owned, pal, cx));
+        let ext_owned = if rel_path.trim().is_empty() {
+            ext.to_string()
+        } else {
+            rel_path.to_string()
+        };
+        let word_wrap = self.prefs.editor_word_wrap;
+        let ed = cx.new(|cx| {
+            CodeEditorView::new(initial_text, ext_owned, pal, cx).with_word_wrap(word_wrap)
+        });
         let rd_owned = root_dir.to_string();
         let rp_owned = rel_path.to_string();
         cx.subscribe(&ed, move |this, entity, ev: &CodeEditorEvent, cx| match ev {
@@ -6406,7 +6458,7 @@ impl WorkspaceApp {
             return;
         }
 
-        // Standalone single Git repo (e.g. `skj-action`): never treat internal folders as sub-repos.
+        // Standalone single Git repo (e.g. `my-app`): never treat internal folders as sub-repos.
         if Path::new(&norm).join(".git").exists() {
             self.finalize_add_project(norm, None, Vec::new(), cx);
             return;
@@ -8017,6 +8069,124 @@ pub fn classify_board_post_category(post_type: &str) -> ActivityCategory {
             ActivityCategory::SessionCompleted
         }
         _ => ActivityCategory::BoardDynamic,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn confirm_quit_completely_native_macos() -> bool {
+    use std::ffi::{c_char, c_void};
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let msg0: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_void0: extern "C" fn(*mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_void1: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_void_usize: extern "C" fn(*mut c_void, *mut c_void, usize) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_void_bool: extern "C" fn(*mut c_void, *mut c_void, i8) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_obj1: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_cstr: extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_isize0: extern "C" fn(*mut c_void, *mut c_void) -> isize =
+            std::mem::transmute(objc_msgSend as *const ());
+
+        let alert_cls = objc_getClass(c"NSAlert".as_ptr());
+        let ns_str_cls = objc_getClass(c"NSString".as_ptr());
+        let ns_img_cls = objc_getClass(c"NSImage".as_ptr());
+        let mut confirmed = false;
+
+        if !alert_cls.is_null() && !ns_str_cls.is_null() {
+            let allocd = msg0(alert_cls, sel_registerName(c"alloc".as_ptr()));
+            let alert = msg0(allocd, sel_registerName(c"init".as_ptr()));
+            if !alert.is_null() {
+                let sel_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
+                let mk_str = |s: &str| {
+                    let c = sanitize_notif_cstr(s);
+                    msg_cstr(ns_str_cls, sel_utf8, c.as_ptr())
+                };
+
+                // NSAlertStyleWarning = 0; set explicit NSCaution yellow warning triangle icon
+                msg_void_usize(alert, sel_registerName(c"setAlertStyle:".as_ptr()), 0);
+                if !ns_img_cls.is_null() {
+                    let caution_name = mk_str("NSCaution");
+                    let caution_img = msg_obj1(
+                        ns_img_cls,
+                        sel_registerName(c"imageNamed:".as_ptr()),
+                        caution_name,
+                    );
+                    if !caution_img.is_null() {
+                        msg_void1(alert, sel_registerName(c"setIcon:".as_ptr()), caution_img);
+                    }
+                }
+
+                let title_ns = mk_str("停止所有终端会话并退出 Hive?");
+                let body_ns = mk_str(
+                    "Hive 会关闭所有终端标签页并停止其会话（包括在终端中运行的智能体），然后退出。普通退出会保留这些会话，以便 Hive 下次启动时重新连接。远程主机上的终端会话可能会在远程继续运行。未保存的终端工作将丢失，关闭的标签页在下次启动时不会恢复。\n此操作不可撤销",
+                );
+                msg_void1(alert, sel_registerName(c"setMessageText:".as_ptr()), title_ns);
+                msg_void1(
+                    alert,
+                    sel_registerName(c"setInformativeText:".as_ptr()),
+                    body_ns,
+                );
+
+                // First button -> right side (NSAlertFirstButtonReturn = 1000)
+                let stop_btn_title = mk_str("停止并退出");
+                let stop_btn = msg_obj1(
+                    alert,
+                    sel_registerName(c"addButtonWithTitle:".as_ptr()),
+                    stop_btn_title,
+                );
+                if !stop_btn.is_null() {
+                    // Mark destructive & clear default Return key so accidental Enter won't quit
+                    msg_void_bool(
+                        stop_btn,
+                        sel_registerName(c"setHasDestructiveAction:".as_ptr()),
+                        1,
+                    );
+                    let empty_key = mk_str("");
+                    msg_void1(
+                        stop_btn,
+                        sel_registerName(c"setKeyEquivalent:".as_ptr()),
+                        empty_key,
+                    );
+                }
+
+                // Second button -> left side (NSAlertSecondButtonReturn = 1001, Escape cancels)
+                let cancel_btn_title = mk_str("取消");
+                let cancel_btn = msg_obj1(
+                    alert,
+                    sel_registerName(c"addButtonWithTitle:".as_ptr()),
+                    cancel_btn_title,
+                );
+                if !cancel_btn.is_null() {
+                    let esc_key = mk_str("\x1b");
+                    msg_void1(
+                        cancel_btn,
+                        sel_registerName(c"setKeyEquivalent:".as_ptr()),
+                        esc_key,
+                    );
+                }
+
+                let resp = msg_isize0(alert, sel_registerName(c"runModal".as_ptr()));
+                confirmed = resp == 1000;
+                msg_void0(alert, sel_registerName(c"release".as_ptr()));
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+        confirmed
     }
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -16,6 +17,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/wanyakun/hive/internal/bootstrap"
+	"github.com/wanyakun/hive/internal/cockpit"
 	"github.com/wanyakun/hive/internal/config"
 	"github.com/wanyakun/hive/internal/daemon"
 	"github.com/wanyakun/hive/internal/mcpserver"
@@ -208,79 +210,98 @@ func newOpenCmd() *cobra.Command {
 				needRestoreWaiting = followRes.NeedRestoreWaiting
 			}
 
-			var failedArgv []string
-			runErr := withHumanTakeoverGuard(client, sess.ID, target.Name, needRestoreWaiting, func() error {
-				argv, workDir, err := bootstrap.BuildAttachCommand(st.Session, *target)
-				if err != nil {
-					return err
-				}
-				failedArgv = argv
-
-				extraEnv := map[string]string{
-					"HIVE_SESSION_ID": sess.ID,
-					"HIVE_AGENT_NAME": target.Name,
-					"HIVE_AGENT":      target.Name,
-				}
-				fmt.Fprintf(os.Stderr, "\033[36m── HIVE @%s │ 会话: %s (%s) │ 驱动: %s │ 共驾模式（新任务自动唤醒开启，需暂停可运行 hive worker pause %s）──\033[0m\n",
-					target.Name, st.Session.Name, sess.ID, target.Driver, target.Name)
-
-				if ptyhost.IsInteractiveTerminal() {
-					paths, perr := config.ResolveHomePaths()
-					if perr != nil {
-						return perr
+			for {
+				var failedArgv []string
+				runErr := withHumanTakeoverGuard(client, sess.ID, target.Name, needRestoreWaiting, func() error {
+					argv, workDir, err := bootstrap.BuildAttachCommand(st.Session, *target)
+					if err != nil {
+						return err
 					}
-					bridgeCtx, bridgeCancel := context.WithCancel(ctx)
-					defer bridgeCancel()
+					failedArgv = argv
+					setCurrentTmuxPaneCrashed(false)
 
-					err = ptyhost.RunTransparentInteractive(ctx, ptyhost.SpawnOptions{
-						SessionID:  sess.ID,
-						MemberName: target.Name,
-						Argv:       argv,
-						WorkDir:    workDir,
-						ExtraEnv:   extraEnv,
-					}, func(ptySess *ptyhost.Session) {
-						var wakeMu sync.Mutex
-						lastSeq := 0
-						go daemon.RunTerminalWakeBridge(bridgeCtx, paths, daemon.TerminalBridgeParams{
+					extraEnv := map[string]string{
+						"HIVE_SESSION_ID": sess.ID,
+						"HIVE_AGENT_NAME": target.Name,
+						"HIVE_AGENT":      target.Name,
+					}
+					fmt.Fprintf(os.Stderr, "\033[36m── HIVE @%s │ 会话: %s (%s) │ 驱动: %s │ 共驾模式（新任务自动唤醒开启，需暂停可运行 hive worker pause %s）──\033[0m\n",
+						target.Name, st.Session.Name, sess.ID, target.Driver, target.Name)
+
+					if ptyhost.IsInteractiveTerminal() {
+						paths, perr := config.ResolveHomePaths()
+						if perr != nil {
+							return perr
+						}
+						bridgeCtx, bridgeCancel := context.WithCancel(ctx)
+						defer bridgeCancel()
+
+						err = ptyhost.RunTransparentInteractive(ctx, ptyhost.SpawnOptions{
 							SessionID:  sess.ID,
 							MemberName: target.Name,
-							Source:     "hive-open",
-							PID:        ptySess.Info().PID,
-						}, func(ev daemon.TerminalWakeEvent) {
-							wakeMu.Lock()
-							if ev.TriggerSeq > 0 && ev.TriggerSeq <= lastSeq {
+							Argv:       argv,
+							WorkDir:    workDir,
+							ExtraEnv:   extraEnv,
+						}, func(ptySess *ptyhost.Session) {
+							var wakeMu sync.Mutex
+							lastSeq := 0
+							go daemon.RunTerminalWakeBridge(bridgeCtx, paths, daemon.TerminalBridgeParams{
+								SessionID:  sess.ID,
+								MemberName: target.Name,
+								Source:     "hive-open",
+								PID:        ptySess.Info().PID,
+							}, func(ev daemon.TerminalWakeEvent) {
+								wakeMu.Lock()
+								if ev.TriggerSeq > 0 && ev.TriggerSeq <= lastSeq {
+									wakeMu.Unlock()
+									return
+								}
+								if ev.TriggerSeq > lastSeq {
+									lastSeq = ev.TriggerSeq
+								}
 								wakeMu.Unlock()
-								return
+								go func(prompt string) {
+									_ = ptySess.InjectWakePrompt(bridgeCtx, prompt, 10*time.Second)
+								}(ev.Prompt)
+							})
+							if needRestoreWaiting {
+								go restoreWorkerWaitingAfterBridge(
+									bridgeCtx,
+									client,
+									sess.ID,
+									target.Name,
+									baseLiveTerminals,
+									4*time.Second,
+									40*time.Millisecond,
+								)
 							}
-							if ev.TriggerSeq > lastSeq {
-								lastSeq = ev.TriggerSeq
-							}
-							wakeMu.Unlock()
-							go func(prompt string) {
-								_ = ptySess.InjectWakePrompt(bridgeCtx, prompt, 10*time.Second)
-							}(ev.Prompt)
 						})
-						if needRestoreWaiting {
-							go restoreWorkerWaitingAfterBridge(
-								bridgeCtx,
-								client,
-								sess.ID,
-								target.Name,
-								baseLiveTerminals,
-								4*time.Second,
-								40*time.Millisecond,
-							)
-						}
-					})
-					bridgeCancel()
-					return err
+						bridgeCancel()
+						return err
+					}
+					return bootstrap.RunInteractiveWithEnv(argv, workDir, extraEnv)
+				})
+				if runErr == nil || len(failedArgv) == 0 {
+					setCurrentTmuxPaneCrashed(false)
+					return runErr
 				}
-				return bootstrap.RunInteractiveWithEnv(argv, workDir, extraEnv)
-			})
-			if runErr != nil && len(failedArgv) > 0 {
-				waitEnterOnTerminalError("@"+target.Name, failedArgv, runErr)
+				if !promptRetryOnTerminalError("@"+target.Name, failedArgv, runErr) {
+					setCurrentTmuxPaneCrashed(false)
+					return runErr
+				}
+				// Refresh member metadata before retrying so latest native_session_id is resumed.
+				needRestoreWaiting = false
+				var freshSt store.SessionStatus
+				if err := client.Call(ctx, "session.status", daemon.SessionIDParams{SessionID: sess.ID}, &freshSt); err == nil {
+					st = freshSt
+					for i := range st.Members {
+						if st.Members[i].Name == target.Name {
+							target = &st.Members[i]
+							break
+						}
+					}
+				}
 			}
-			return runErr
 		},
 	}
 	cmd.Flags().BoolVar(&printCmd, "print-cmd", false, "仅打印原生接管命令而不真正启动")
@@ -512,23 +533,82 @@ func launchCoordSession(ctx context.Context, explicitSelector string, withSplit 
 		"HIVE_AGENT_NAME": "coord",
 		"HIVE_AGENT":      "coord",
 	}
-	fmt.Fprintf(os.Stderr, "\033[36m── HIVE @coord │ 会话: %s (%s) │ 驱动: %s │ 切回看板: ⌘[ (Ghostty) / Ctrl-b ← (tmux) ──\033[0m\n",
-		st.Session.Name, sess.ID, coord.Driver)
-	runErr := bootstrap.RunInteractiveWithEnv(coordArgv, workDir, extraEnv)
-	if runErr != nil {
-		waitEnterOnTerminalError("@coord", coordArgv, runErr)
+	for {
+		setCurrentTmuxPaneCrashed(false)
+		fmt.Fprintf(os.Stderr, "\033[36m── HIVE @coord │ 会话: %s (%s) │ 驱动: %s │ 切回看板: F1 / Alt+← (tmux) / ⌘[ (Ghostty) ──\033[0m\n",
+			st.Session.Name, sess.ID, coord.Driver)
+		runErr := bootstrap.RunInteractiveWithEnv(coordArgv, workDir, extraEnv)
+		if runErr == nil {
+			setCurrentTmuxPaneCrashed(false)
+			return nil
+		}
+		if !promptRetryOnTerminalError("@coord", coordArgv, runErr) {
+			setCurrentTmuxPaneCrashed(false)
+			return runErr
+		}
+		// Refresh latest session status so `--resume` picks up the latest native_session_id.
+		var freshSt store.SessionStatus
+		if err := client.Call(ctx, "session.status", daemon.SessionIDParams{SessionID: sess.ID}, &freshSt); err == nil {
+			st = freshSt
+			for i := range st.Members {
+				if st.Members[i].Name == "coord" || st.Members[i].Role == "coordinator" {
+					coord = &st.Members[i]
+					break
+				}
+			}
+			if nextArgv, nextDir, berr := bootstrap.BuildCoordCommand(st.Session, *coord); berr == nil {
+				coordArgv = nextArgv
+				workDir = nextDir
+			}
+		}
 	}
-	return runErr
 }
 
-func waitEnterOnTerminalError(label string, argv []string, err error) {
-	fmt.Fprintf(os.Stderr, "\n\033[31m✗ %s 原生 CLI 异常退出: %v\033[0m\n", label, err)
-	fmt.Fprintf(os.Stderr, "  执行命令: %s\n", strings.Join(argv, " "))
-	fmt.Fprintf(os.Stderr, "  提示: 请检查本机 CLI 登录状态或模型设置。\n")
-	if fi, statErr := os.Stdin.Stat(); statErr == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
-		fmt.Fprint(os.Stderr, "按 Enter 键关闭此窗口...")
-		_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+// resetCorruptedTerminalState exits alternate screen, disables mouse/paste tracking, resets scroll
+// region and attributes, restores cursor visibility, and clears the viewport so crash messages
+// never overlap stale TUI frames.
+func resetCorruptedTerminalState(w io.Writer) {
+	_, _ = io.WriteString(w, "\033[?1049l\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?2004l\033[r\033[0m\033[?25h\033[2J\033[H")
+}
+
+func setCurrentTmuxPaneCrashed(crashed bool) {
+	if os.Getenv("HIVE_COCKPIT_PANE") != "1" && os.Getenv("TMUX") == "" {
+		return
 	}
+	val := "0"
+	if crashed {
+		val = "1"
+	}
+	args := []string{"-L", cockpit.TmuxSocketName, "set-option", "-p"}
+	if paneID := strings.TrimSpace(os.Getenv("TMUX_PANE")); paneID != "" {
+		args = append(args, "-t", paneID)
+	}
+	args = append(args, "@hive_crashed", val)
+	_ = exec.Command("tmux", args...).Run()
+}
+
+// promptRetryOnTerminalError clears any stale full-screen CLI artifacts, marks the pane as crashed
+// for cockpit auto-recovery, and lets the user press Enter to immediately reconnect (--resume) or
+// enter `q` to close the pane cleanly.
+func promptRetryOnTerminalError(label string, argv []string, err error) bool {
+	resetCorruptedTerminalState(os.Stderr)
+	setCurrentTmuxPaneCrashed(true)
+	fmt.Fprintf(os.Stderr, "\033[31m✗ %s 原生 CLI 异常退出: %v\033[0m\n\n", label, err)
+	fmt.Fprintf(os.Stderr, "  执行命令: %s\n", strings.Join(argv, " "))
+	fmt.Fprintf(os.Stderr, "  说明: 对话上下文已保存，按 Enter 可原地重新连接原会话（--resume）。\n\n")
+	if fi, statErr := os.Stdin.Stat(); statErr == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+		fmt.Fprintf(os.Stderr, "\033[36m[Enter]\033[0m 立即重新连接 %s    \033[2m[q + Enter]\033[0m 关闭此窗格返回工作台 > ", label)
+		line, readErr := bufio.NewReader(os.Stdin).ReadString('\n')
+		if readErr != nil {
+			return false
+		}
+		choice := strings.ToLower(strings.TrimSpace(line))
+		if choice == "" || choice == "r" || choice == "y" || choice == "retry" {
+			resetCorruptedTerminalState(os.Stderr)
+			return true
+		}
+	}
+	return false
 }
 
 func newInstallCmd() *cobra.Command {

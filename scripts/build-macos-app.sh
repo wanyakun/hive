@@ -44,7 +44,11 @@ else
   echo "warning: missing macOS app icon: ${ICON_ICNS}" >&2
 fi
 
-cat > "${OUT_APP}/Contents/Info.plist" <<'PLIST'
+APP_VERSION="${HIVE_APP_VERSION:-0.3.0}"
+APP_VERSION="${APP_VERSION#v}"
+APP_BUILD="${HIVE_APP_BUILD:-5}"
+
+cat > "${OUT_APP}/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -68,9 +72,9 @@ cat > "${OUT_APP}/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.3.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>4</string>
+  <string>${APP_BUILD}</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
@@ -88,7 +92,7 @@ PLIST
 
 SIGN_HELPER="${ROOT_DIR}/scripts/ensure-macos-signing-cert.sh"
 SIGN_ID="${HIVE_CODESIGN_IDENTITY:-}"
-if [[ -z "${SIGN_ID}" && -x "${SIGN_HELPER}" ]]; then
+if [[ -z "${SIGN_ID}" && "${GITHUB_ACTIONS:-false}" != "true" && -x "${SIGN_HELPER}" ]]; then
   SIGN_ID="$("${SIGN_HELPER}" 2>/dev/null || echo "-")"
 fi
 if [[ -z "${SIGN_ID}" ]]; then

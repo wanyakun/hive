@@ -173,13 +173,24 @@ func TestWorkspaceThreeLevelTreeCrossSessionZeroJumpAndMenus(t *testing.T) {
 	m.Update(m.loadSessionsCmd(false)())
 	m.Update(m.loadSnapshotCmd("hs_a1", false)())
 
-	// Render left tree and verify all 3 levels: Project -> Session -> Members (with lock, TTY, branch) + PLAN,
+	// Initially only active project projA is expanded (projB stays cleanly collapsed).
+	initialLeftView := ansi.Strip(m.View())
+	if strings.Contains(initialLeftView, "beta-arb") {
+		t.Fatalf("inactive project proj-beta-wt should start collapsed, got:\n%s", initialLeftView)
+	}
+	// Explicitly expand proj-beta-wt to browse its sessions.
+	m.expandedProjects[normalizeProjectDir(projB)] = true
+
+	// Render left tree and verify all 3 levels: Project -> Session -> Members ([status] [logo] @name, zero [TTY]),
 	// minimal top bar [+] [⚙] [?], zero legacy bottom "+ 添加项目目录..." placeholder, and zero "▸ ▸" double arrows.
 	leftView := ansi.Strip(m.View())
-	for _, want := range []string{"项目", "[+]", "[⚙]", "[?]", "proj-alpha", "alpha-v1", "@coord", "[TTY]", "@agy", "feat/tui-3col", "全局计划 (PLAN)", "proj-beta-wt", "[WT]", "beta-arb"} {
+	for _, want := range []string{"项目", "[+]", "[⚙]", "[?]", "proj-alpha", "alpha-v1", "▲ @coord", "▲ @agy", "feat/tui-3col", "全局计划 (PLAN)", "proj-beta-wt", "[WT]", "beta-arb"} {
 		if !strings.Contains(leftView, want) {
 			t.Fatalf("expected %q in 3-level workspace tree, got:\n%s", want, leftView)
 		}
+	}
+	if strings.Contains(leftView, "[TTY]") {
+		t.Fatalf("legacy [TTY] badge must be removed to match desktop sidebar:\n%s", leftView)
 	}
 	if strings.Contains(leftView, "添加项目目录") {
 		t.Fatalf("legacy bottom '+ 添加项目目录...' placeholder must be removed from sidebar tree:\n%s", leftView)
@@ -731,7 +742,7 @@ func TestWorkspaceTreeAbnormalAndRetiredCollapsibleGroups(t *testing.T) {
 		t.Fatal("expected retired group expanded on Enter")
 	}
 	viewExpanded := ansi.Strip(m.View())
-	for _, want := range []string{"▾ 📦 已退役 (2)", "⊘ @retired-old·已退役", "⊘ @retired-2·已退役"} {
+	for _, want := range []string{"▾ 📦 已退役 (2)", "─ ◈ @retired-old", "─ ▲ @retired-2"} {
 		if !strings.Contains(viewExpanded, want) {
 			t.Fatalf("expected %q in expanded retired tree view:\n%s", want, viewExpanded)
 		}
@@ -788,7 +799,7 @@ func TestWorkspaceTreeAbnormalAndRetiredCollapsibleGroups(t *testing.T) {
 	mClassic.Update(tea.WindowSizeMsg{Width: 110, Height: 38})
 	mClassic.Update(mClassic.loadSnapshotCmd("hs_tier_1", false)())
 	classicView := ansi.Strip(mClassic.View())
-	for _, want := range []string{"● 1/4", "团队角色 (4 · 2已退役)", "⚠ 异常角色 (2)", "📦 已退役 (2)", "⊘ @retired-old"} {
+	for _, want := range []string{"● 1/4", "团队角色 (4 · 2已退役)", "⚠ 异常角色 (2)", "📦 已退役 (2)", "─ ◈ @retired-old"} {
 		if !strings.Contains(classicView, want) {
 			t.Fatalf("expected %q in classic 2-col view:\n%s", want, classicView)
 		}
@@ -2025,5 +2036,151 @@ func TestCockpitSidebarCollapseAndRestoreButtonsAndKeys(t *testing.T) {
 	rightM.Update(restoreCmd())
 	if leftToggles != 2 || rightM.leftSidebarCollapsed {
 		t.Fatalf("expected left sidebar restored from right header button, toggles=%d collapsed=%v", leftToggles, rightM.leftSidebarCollapsed)
+	}
+}
+
+func TestPressingEnterOnCoordPreservesCollapsedProjects(t *testing.T) {
+	t.Setenv("HIVE_HOME", t.TempDir())
+	ApplyTheme("hive-dark")
+
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+	repoC := t.TempDir()
+	normA := normalizeProjectDir(repoA)
+	normB := normalizeProjectDir(repoB)
+	normC := normalizeProjectDir(repoC)
+
+	sessions := []store.Session{
+		{ID: "hs_a", Name: "sess-a", RepoRoot: repoA, Status: "active", Phase: "DEV"},
+		{ID: "hs_b", Name: "sess-b", RepoRoot: repoB, Status: "active", Phase: "DEV"},
+		{ID: "hs_c", Name: "sess-c", RepoRoot: repoC, Status: "active", Phase: "DEV"},
+	}
+	statusA := store.SessionStatus{
+		Session: sessions[0],
+		Members: []store.Member{
+			{SessionID: "hs_a", Name: "coord", Role: "coordinator", Driver: "agy", State: "waiting"},
+		},
+	}
+	fc := &fakeBoardClient{sessions: sessions, status: statusA}
+
+	m := NewBoardModelWithOptions(fc, BoardOptions{
+		InitialSessionID: "hs_a",
+		RepoRoot:         repoA,
+		CockpitRole:      "left",
+		WorkspaceMode:    true,
+	})
+	defer m.Close()
+	m.Update(tea.WindowSizeMsg{Width: 42, Height: 30})
+	m.Update(m.loadSnapshotCmd("hs_a", false)())
+	m.Update(m.loadSessionsCmd(false)())
+
+	// Ensure user explicitly has repoA expanded and repoB/repoC collapsed.
+	m.expandedProjects[normA] = true
+	m.expandedProjects[normB] = false
+	m.expandedProjects[normC] = false
+
+	// Simulate selecting @coord and pressing Enter -> reload triggers snapshotLoadedMsg + sessionsLoadedMsg.
+	if !m.selectTreeNodeByKey("mem:hs_a:coord") {
+		t.Fatal("expected @coord node in tree")
+	}
+	m.Update(actionResultMsg{notice: "activated", reload: true})
+	m.Update(m.loadSnapshotCmd("hs_a", false)())
+	m.Update(m.loadSessionsCmd(false)())
+
+	if !m.expandedProjects[normA] {
+		t.Fatalf("expected active project A to stay expanded")
+	}
+	if m.expandedProjects[normB] || m.expandedProjects[normC] {
+		t.Fatalf("pressing Enter on @coord must NOT auto-expand collapsed projects B/C: B=%v C=%v",
+			m.expandedProjects[normB], m.expandedProjects[normC])
+	}
+}
+
+func TestConfirmQuitAllModalCancelAndConfirm(t *testing.T) {
+	t.Setenv("HIVE_HOME", t.TempDir())
+	ApplyTheme("hive-dark")
+
+	repo := t.TempDir()
+	fc := &fakeBoardClient{
+		sessions: []store.Session{{ID: "hs_q1", Name: "demo", RepoRoot: repo, Status: "active"}},
+		status: store.SessionStatus{
+			Session: store.Session{ID: "hs_q1", Name: "demo", RepoRoot: repo, Status: "active"},
+			Members: []store.Member{{SessionID: "hs_q1", Name: "coord", Role: "coordinator", Driver: "agy", State: "waiting"}},
+		},
+	}
+	m := NewBoardModelWithOptions(fc, BoardOptions{
+		InitialSessionID: "hs_q1",
+		RepoRoot:         repo,
+		WorkspaceMode:    true,
+	})
+	defer m.Close()
+	m.Update(tea.WindowSizeMsg{Width: 96, Height: 28})
+	m.Update(m.loadSnapshotCmd("hs_q1", false)())
+
+	// Pressing Shift+Q opens confirmation modal focused on Cancel (0).
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Q'}})
+	if m.modal != modalConfirmQuitAll || m.quitConfirmFocus != 0 {
+		t.Fatalf("expected modalConfirmQuitAll focused on cancel (0), got modal=%v focus=%d", m.modal, m.quitConfirmFocus)
+	}
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "停止所有终端会话并退出 Hive?") || !strings.Contains(view, "停止并退出") {
+		t.Fatalf("expected confirmation prompt in modal view, got:\n%s", view)
+	}
+	// Pressing Enter while focused on Cancel safely closes modal without quitting.
+	_, cancelCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.modal != modalNone || cancelCmd != nil {
+		t.Fatalf("expected Enter on Cancel to dismiss modal without quitting")
+	}
+	// Reopen, toggle to Confirm button with Right arrow, press Enter -> returns quit cmd.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Q'}})
+	m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if m.quitConfirmFocus != 1 {
+		t.Fatalf("expected quitConfirmFocus=1 after Right arrow, got %d", m.quitConfirmFocus)
+	}
+	_, quitCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if quitCmd == nil {
+		t.Fatal("expected non-nil quit command upon confirming Stop & Quit")
+	}
+}
+
+func TestMemberRowMatchesDesktopLayoutWithoutTTYOrRedundantDriverLine(t *testing.T) {
+	t.Setenv("HIVE_HOME", t.TempDir())
+	ApplyTheme("hive-dark")
+
+	repo := t.TempDir()
+	now := time.Now().Unix()
+	fc := &fakeBoardClient{
+		sessions: []store.Session{{ID: "hs_align", Name: "align-demo", RepoRoot: repo, Status: "active", UpdatedAt: now}},
+		status: store.SessionStatus{
+			Session: store.Session{ID: "hs_align", Name: "align-demo", RepoRoot: repo, Status: "active"},
+			Members: []store.Member{
+				{SessionID: "hs_align", Name: "coord", Role: "coordinator", Driver: "agy", State: "waiting", LiveTerminals: 1, LastHeartbeatAt: now - 120},
+				{SessionID: "hs_align", Name: "gpt", Role: "worker", Driver: "codex", State: "waiting", LastHeartbeatAt: now - 3600},
+				{SessionID: "hs_align", Name: "claude", Role: "worker", Driver: "claude", State: "working", BranchName: "feat/align", LastHeartbeatAt: now - 30},
+			},
+		},
+	}
+	m := NewBoardModelWithOptions(fc, BoardOptions{
+		InitialSessionID: "hs_align",
+		RepoRoot:         repo,
+		CockpitRole:      "left",
+		WorkspaceMode:    true,
+	})
+	defer m.Close()
+
+	m.Update(tea.WindowSizeMsg{Width: 42, Height: 30})
+	m.Update(m.loadSessionsCmd(false)())
+	m.Update(m.loadSnapshotCmd("hs_align", false)())
+
+	view := ansi.Strip(m.View())
+	for _, want := range []string{"● ▲ @coord", "○ ◈ @gpt", "● ✻ @claude", "⎇ feat/align"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected desktop-aligned member row %q in TUI left tree, got:\n%s", want, view)
+		}
+	}
+	for _, forbid := range []string{"[TTY]", "·协调", "\n       codex", "\n       agy"} {
+		if strings.Contains(view, forbid) {
+			t.Fatalf("forbidden legacy marker %q still present in TUI left tree:\n%s", forbid, view)
+		}
 	}
 }

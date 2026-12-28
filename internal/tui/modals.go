@@ -10,6 +10,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/wanyakun/hive/internal/bootstrap"
+	"github.com/wanyakun/hive/internal/cockpit"
 	"github.com/wanyakun/hive/internal/fsview"
 )
 
@@ -32,6 +33,7 @@ const (
 	modalQuickPalette
 	modalSettings
 	modalHelp
+	modalConfirmQuitAll
 )
 
 type memberMenuItem struct {
@@ -1203,9 +1205,50 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 		var cmd tea.Cmd
 		m.planLineInput, cmd = m.planLineInput.Update(msg)
 		return cmd
+
+	case modalConfirmQuitAll:
+		switch key {
+		case "left", "h", "right", "l", "tab", "shift+tab":
+			m.quitConfirmFocus = 1 - m.quitConfirmFocus
+			return nil
+		case "n", "N", "esc", "q":
+			m.modal = modalNone
+			m.setNotice("已取消完全退出", false)
+			return nil
+		case "y", "Y":
+			m.modal = modalNone
+			return m.executeQuitAllCmd()
+		case "enter":
+			if m.quitConfirmFocus == 1 {
+				m.modal = modalNone
+				return m.executeQuitAllCmd()
+			}
+			m.modal = modalNone
+			m.setNotice("已取消完全退出", false)
+			return nil
+		}
+		return nil
 	}
 
 	return nil
+}
+
+func (m *BoardModel) openConfirmQuitAllModal() {
+	m.modal = modalConfirmQuitAll
+	m.quitConfirmFocus = 0
+}
+
+func (m *BoardModel) executeQuitAllCmd() tea.Cmd {
+	if m.isCockpitLeft() || m.isCockpitRight() || m.isCockpitCenter() {
+		tmuxSess := m.cockpitTmuxSession()
+		return func() tea.Msg {
+			_ = cockpit.WriteExitIntent(tmuxSess, "quit")
+			_ = cockpit.StopWorkspace(tmuxSess)
+			return nil
+		}
+	}
+	m.Close()
+	return tea.Quit
 }
 
 func (m *BoardModel) maybeRefreshAutoMemberName() {
@@ -1757,6 +1800,28 @@ func (m *BoardModel) renderModal(width, height int) string {
 			styleMuted.Render("保留现有子线程与成员分工  │  ↑/↓ 换行  │  Enter 保存  │  Esc 取消"),
 		}
 		return m.renderModalFrame("编辑全局计划 (PLAN)", lines, width, height, preferredW)
+
+	case modalConfirmQuitAll:
+		boxW := minInt(64, maxInt(40, width-6))
+		cancelBtn := styleMuted.Render("  [ 取消 ]  ")
+		confirmBtn := styleMuted.Render("  [ 停止并退出 ]  ")
+		if m.quitConfirmFocus == 0 {
+			cancelBtn = styleFooterKey.Render("▸ [ 取消 ] ")
+		} else {
+			confirmBtn = styleError.Render("▸ [ 停止并退出 ] ")
+		}
+		lines := []string{
+			styleWarn.Render("⚠  停止所有终端会话并退出 Hive?"),
+			"",
+			styleHeaderMeta.Render("Hive 会关闭当前终端工作台中的所有终端与智能体会话并退出。"),
+			styleMuted.Render("普通按 q 退出会保留这些会话，以便下次启动时重新连接。"),
+			styleMuted.Render("后台 hived 守护进程与无头任务不受影响。此操作不可撤销。"),
+			"",
+			cancelBtn + "      " + confirmBtn,
+			"",
+			styleMuted.Render("←/→ 切换按钮  │  Enter 确认  │  y 立即停止并退出  │  Esc 取消"),
+		}
+		return m.renderModalFrame("完全退出确认", lines, width, height, boxW)
 	}
 
 	return clampFrame("", width, height)

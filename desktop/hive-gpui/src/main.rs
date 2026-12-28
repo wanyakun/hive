@@ -7,6 +7,7 @@ mod fs_browser;
 mod icons;
 mod llm_quota;
 mod models;
+mod syntax_ext;
 mod terminal;
 mod text_input;
 mod theme;
@@ -315,14 +316,9 @@ fn register_keybindings_and_menus(cx: &mut App, _daemon: DaemonClient) {
     });
 
     cx.on_action(|_: &QuitCompletely, cx| {
-        let mut handled = false;
         with_workspace(cx, |app, _, cx| {
-            handled = true;
             app.request_quit_completely(cx);
         });
-        if !handled {
-            cx.quit();
-        }
     });
 
     cx.on_action(|_: &AddProjectFolder, cx| {

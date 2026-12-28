@@ -720,7 +720,7 @@ func BuildWorkspaceLaunchScript(hiveBin, initialSessionID, workDir string, start
 	centerInitCmd := centerViewerCmd
 	centerRole := PlaceholderRoleID
 	if startCoordLive && strings.TrimSpace(initialSessionID) != "" {
-		centerInitCmd = fmt.Sprintf("HIVE_SESSION_ID=%s HIVE_AGENT_NAME=coord HIVE_AGENT=coord %s coord -s %s; %s",
+		centerInitCmd = fmt.Sprintf("HIVE_COCKPIT_PANE=1 HIVE_SESSION_ID=%s HIVE_AGENT_NAME=coord HIVE_AGENT=coord %s coord -s %s; %s",
 			shellQuote(initialSessionID), shellQuote(hiveBin), shellQuote(initialSessionID), buildHealShellSnippet(hiveBin, sess))
 		centerRole = AgentPaneRole(initialSessionID, "coord")
 	}
@@ -782,8 +782,13 @@ func EnsureWorkspaceAndAttach(hiveBin, initialSessionID, workDir string, startCo
 		if out, runErr := cmd.CombinedOutput(); runErr != nil {
 			return fmt.Errorf("初始化统一三列工作台失败: %v (%s)", runErr, strings.TrimSpace(string(out)))
 		}
+		if sig := binarySignature(resolveHiveBin(hiveBin)); sig != "" {
+			_, _ = runTmux("set-option", "-t", sess, "@hive_ui_bin_sig", sig)
+		}
 	} else {
 		_ = ApplyLiveStyleAndBindings(sess, hiveBin)
+		_ = CleanupCrashedAgentPanes(sess)
+		_ = RefreshStaleCockpitUIPanes(hiveBin, sess, initialSessionID, workDir)
 		_, _ = HealWorkspaceLayout(hiveBin, sess, "")
 		if strings.TrimSpace(initialSessionID) != "" {
 			prev, _, _ := ReadWorkspaceFocus()
@@ -820,7 +825,7 @@ func BuildLaunchScript(hiveBin, sessionID, workDir string, startCoordLive bool) 
 	centerInitCmd := centerPlaceholderCmd
 	centerRole := PlaceholderRoleID
 	if startCoordLive {
-		centerInitCmd = fmt.Sprintf("HIVE_SESSION_ID=%s HIVE_AGENT_NAME=coord HIVE_AGENT=coord %s coord -s %s; %s",
+		centerInitCmd = fmt.Sprintf("HIVE_COCKPIT_PANE=1 HIVE_SESSION_ID=%s HIVE_AGENT_NAME=coord HIVE_AGENT=coord %s coord -s %s; %s",
 			shellQuote(sessionID), shellQuote(hiveBin), shellQuote(sessionID), buildHealShellSnippet(hiveBin, sess))
 		centerRole = "coord"
 	}
@@ -887,17 +892,18 @@ func EnsureAndAttach(hiveBin, sessionID, workDir string, startCoordLive bool) er
 }
 
 type paneInfo struct {
-	ID     string
-	Window string
-	Slot   string
-	Role   string
-	Dead   bool
-	Width  int
+	ID      string
+	Window  string
+	Slot    string
+	Role    string
+	Dead    bool
+	Width   int
+	Crashed bool
 }
 
 func listTmuxSessionPanes(tmuxSess string) ([]paneInfo, error) {
 	sess := resolveTmuxSession(tmuxSess)
-	out, err := runTmux("list-panes", "-s", "-t", sess, "-F", "#{pane_id}\t#{window_name}\t#{@hive_slot}\t#{@hive_role}\t#{pane_dead}\t#{pane_width}")
+	out, err := runTmux("list-panes", "-s", "-t", sess, "-F", "#{pane_id}\t#{window_name}\t#{@hive_slot}\t#{@hive_role}\t#{pane_dead}\t#{pane_width}\t#{@hive_crashed}")
 	if err != nil {
 		return nil, err
 	}
@@ -907,20 +913,107 @@ func listTmuxSessionPanes(tmuxSess string) ([]paneInfo, error) {
 			continue
 		}
 		parts := strings.Split(line, "\t")
-		for len(parts) < 6 {
+		for len(parts) < 7 {
 			parts = append(parts, "")
 		}
 		w, _ := strconv.Atoi(strings.TrimSpace(parts[5]))
 		res = append(res, paneInfo{
-			ID:     strings.TrimSpace(parts[0]),
-			Window: strings.TrimSpace(parts[1]),
-			Slot:   strings.TrimSpace(parts[2]),
-			Role:   strings.TrimSpace(parts[3]),
-			Dead:   strings.TrimSpace(parts[4]) == "1",
-			Width:  w,
+			ID:      strings.TrimSpace(parts[0]),
+			Window:  strings.TrimSpace(parts[1]),
+			Slot:    strings.TrimSpace(parts[2]),
+			Role:    strings.TrimSpace(parts[3]),
+			Dead:    strings.TrimSpace(parts[4]) == "1",
+			Width:   w,
+			Crashed: strings.TrimSpace(parts[6]) == "1",
 		})
 	}
 	return res, nil
+}
+
+func binarySignature(binPath string) string {
+	fi, err := os.Stat(binPath)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%d:%d", fi.Size(), fi.ModTime().UnixNano())
+}
+
+// CleanupCrashedAgentPanes kills any dead or crashed (@hive_crashed == 1) agent/shell center panes
+// so re-attaching or restarting `hive` immediately clears frozen crash overlays.
+func CleanupCrashedAgentPanes(tmuxSess string) error {
+	if !IsSupported() {
+		return nil
+	}
+	sess := resolveTmuxSession(tmuxSess)
+	panes, err := listTmuxSessionPanes(sess)
+	if err != nil {
+		return err
+	}
+	for _, p := range panes {
+		if p.Slot == "center" && p.Role != PlaceholderRoleID && (p.Dead || p.Crashed) {
+			_, _ = runTmux("kill-pane", "-t", p.ID)
+		}
+	}
+	return nil
+}
+
+// RefreshStaleCockpitUIPanes hot-restarts ONLY the stateless left/right/placeholder TUI panes when
+// the installed `hive` binary has changed, leaving all live native Agent CLI & Shell panes untouched.
+func RefreshStaleCockpitUIPanes(hiveBin, tmuxSess, initialSessionID, workDir string) error {
+	if !IsSupported() {
+		return nil
+	}
+	sess := resolveTmuxSession(tmuxSess)
+	resolvedBin := resolveHiveBin(hiveBin)
+	wantSig := binarySignature(resolvedBin)
+	if wantSig == "" {
+		return nil
+	}
+	curSig, _ := runTmux("show-option", "-qv", "-t", sess, "@hive_ui_bin_sig")
+	if strings.TrimSpace(curSig) == wantSig {
+		return nil
+	}
+	panes, err := listTmuxSessionPanes(sess)
+	if err != nil {
+		return err
+	}
+	sidArg := ""
+	if strings.TrimSpace(initialSessionID) != "" {
+		sidArg = " -s " + shellQuote(initialSessionID)
+	}
+	pal := ResolveActiveCockpitPalette()
+	sideStyle := fmt.Sprintf("bg=%s,fg=%s", pal.SidebarBg, pal.TextFg)
+	centerStyle := fmt.Sprintf("bg=%s,fg=%s", pal.CanvasBg, pal.TextFg)
+	for _, p := range panes {
+		var cmdStr string
+		var surface string
+		switch {
+		case p.Slot == "left":
+			cmdStr = fmt.Sprintf("HIVE_COCKPIT_WORKSPACE=1 HIVE_COCKPIT_SESSION=%s %s _cockpit-left --workspace%s",
+				shellQuote(initialSessionID), shellQuote(resolvedBin), sidArg)
+			surface = sideStyle
+		case p.Slot == "right":
+			cmdStr = fmt.Sprintf("HIVE_COCKPIT_WORKSPACE=1 HIVE_COCKPIT_SESSION=%s %s _cockpit-right --workspace%s",
+				shellQuote(initialSessionID), shellQuote(resolvedBin), sidArg)
+			surface = sideStyle
+		case p.Role == PlaceholderRoleID:
+			cmdStr = fmt.Sprintf("HIVE_COCKPIT_WORKSPACE=1 HIVE_COCKPIT_SESSION=%s %s _cockpit-center --workspace%s",
+				shellQuote(initialSessionID), shellQuote(resolvedBin), sidArg)
+			surface = centerStyle
+		default:
+			continue
+		}
+		args := []string{"respawn-pane", "-k", "-t", p.ID}
+		if strings.TrimSpace(workDir) != "" {
+			args = append(args, "-c", workDir)
+		}
+		args = append(args, cmdStr)
+		if _, rerr := runTmux(args...); rerr == nil {
+			setPaneSurfaceStyle(p.ID, surface)
+		}
+	}
+	_, _ = runTmux("set-option", "-t", sess, "@hive_ui_bin_sig", wantSig)
+	return nil
 }
 
 func resolvePreservedSideWidth(curWidth, defaultWidth, minW, maxW int, healingFromTwoCol bool) int {
@@ -1134,7 +1227,7 @@ func SyncCenterOnWorkspaceSelect(tmuxSess, sessionID, memberName, centerMode str
 		if p.Role == PlaceholderRoleID && !p.Dead {
 			placeholderPane = p.ID
 		}
-		if p.Dead {
+		if p.Dead || p.Crashed {
 			continue
 		}
 		switch centerMode {
@@ -1279,7 +1372,7 @@ func ActivateMemberInWorkspace(hiveBin, tmuxSess, sessionID, workDir, memberName
 			}
 		}
 		if matchAgentPane(p, sessionID, memberName) {
-			if p.Dead {
+			if p.Dead || p.Crashed {
 				deadTarget = p.ID
 			} else {
 				targetPane = p.ID
@@ -1296,10 +1389,10 @@ func ActivateMemberInWorkspace(hiveBin, tmuxSess, sessionID, workDir, memberName
 		healSuffix := buildHealShellSnippet(resolvedBin, sess)
 		var launchCmd string
 		if isCoord {
-			launchCmd = fmt.Sprintf("HIVE_SESSION_ID=%s HIVE_AGENT_NAME=coord HIVE_AGENT=coord %s coord -s %s; %s",
+			launchCmd = fmt.Sprintf("HIVE_COCKPIT_PANE=1 HIVE_SESSION_ID=%s HIVE_AGENT_NAME=coord HIVE_AGENT=coord %s coord -s %s; %s",
 				shellQuote(sessionID), shellQuote(resolvedBin), shellQuote(sessionID), healSuffix)
 		} else {
-			launchCmd = fmt.Sprintf("HIVE_SESSION_ID=%s HIVE_AGENT_NAME=%s HIVE_AGENT=%s %s open -s %s %s; %s",
+			launchCmd = fmt.Sprintf("HIVE_COCKPIT_PANE=1 HIVE_SESSION_ID=%s HIVE_AGENT_NAME=%s HIVE_AGENT=%s %s open -s %s %s; %s",
 				shellQuote(sessionID), shellQuote(memberName), shellQuote(memberName),
 				shellQuote(resolvedBin), shellQuote(sessionID), shellQuote(memberName), healSuffix)
 		}
@@ -1719,6 +1812,12 @@ func UpdateTmuxThemeColors(tmuxSess, borderFg, activeBorderFg string) error {
 // DetachWorkspace detaches the current client from tmuxSess without killing any live CLI/Shell panes.
 func DetachWorkspace(tmuxSess string) error {
 	_, err := runTmux("detach-client", "-s", resolveTmuxSession(tmuxSess))
+	return err
+}
+
+// StopWorkspace kills tmuxSess and all interactive terminal/agent panes inside it without stopping hived.
+func StopWorkspace(tmuxSess string) error {
+	_, err := runTmux("kill-session", "-t", resolveTmuxSession(tmuxSess))
 	return err
 }
 

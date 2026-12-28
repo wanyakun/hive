@@ -67,14 +67,15 @@ fn select_macos_desktop_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
         &["amd64", "x86_64", "universal"]
     };
 
-    // Prefer architecture-specific macOS Hive desktop archive
+    // Require explicit desktop/app marker so CLI-only archives (`hive_0.3.0_darwin_arm64.tar.gz`)
+    // are never mistaken for the macOS `Hive.app` desktop bundle archive.
     for a in assets {
         let lower = a.name.to_ascii_lowercase();
-        let is_app_archive = (lower.contains("hive") || lower.contains("desktop"))
+        let is_desktop_archive = (lower.contains("desktop") || lower.contains("hive-app"))
             && (lower.contains("macos") || lower.contains("darwin"))
             && (lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".zip"))
             && !lower.contains("cli-only");
-        if is_app_archive && arch_hints.iter().any(|h| lower.contains(h)) {
+        if is_desktop_archive && arch_hints.iter().any(|h| lower.contains(h)) {
             return Some(a);
         }
     }
@@ -356,18 +357,31 @@ mod tests {
         let assets = vec![
             GithubAsset {
                 name: "hive_0.4.0_darwin_arm64.tar.gz".into(),
-                browser_download_url: "https://example.com/arm64.tar.gz".into(),
+                browser_download_url: "https://example.com/cli-arm64.tar.gz".into(),
             },
             GithubAsset {
                 name: "hive_0.4.0_darwin_amd64.tar.gz".into(),
-                browser_download_url: "https://example.com/amd64.tar.gz".into(),
+                browser_download_url: "https://example.com/cli-amd64.tar.gz".into(),
+            },
+            GithubAsset {
+                name: "Hive-Desktop-0.4.0-macos-arm64.zip".into(),
+                browser_download_url: "https://example.com/desktop-arm64.zip".into(),
+            },
+            GithubAsset {
+                name: "Hive-Desktop-0.4.0-macos-amd64.zip".into(),
+                browser_download_url: "https://example.com/desktop-amd64.zip".into(),
+            },
+            GithubAsset {
+                name: "Hive-Desktop-0.4.0-macos-arm64.dmg".into(),
+                browser_download_url: "https://example.com/desktop-arm64.dmg".into(),
             },
             GithubAsset {
                 name: "checksums.txt".into(),
                 browser_download_url: "https://example.com/checksums.txt".into(),
             },
         ];
-        let picked = select_macos_desktop_asset(&assets).expect("should match arch asset");
+        let picked = select_macos_desktop_asset(&assets).expect("should match desktop zip asset");
+        assert!(picked.name.contains("Desktop") && picked.name.ends_with(".zip"));
         if std::env::consts::ARCH == "aarch64" {
             assert!(picked.name.contains("arm64"));
         } else {

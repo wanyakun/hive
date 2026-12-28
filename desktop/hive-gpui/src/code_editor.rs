@@ -441,8 +441,130 @@ pub fn apply_markdown_format_to_text(
     }
 }
 
+struct VisualEditorRow {
+    line_idx: usize,
+    /// Byte range relative to the start of `line_idx`.
+    sub_range: Range<usize>,
+    y_top: Pixels,
+    shaped: ShapedLine,
+}
+
+pub fn display_col_width(ch: char) -> usize {
+    if ch == '\t' {
+        return 4;
+    }
+    let cp = ch as u32;
+    let is_wide = (0x1100..=0x115F).contains(&cp)
+        || (0x2E80..=0xA4CF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE10..=0xFE19).contains(&cp)
+        || (0xFE30..=0xFE6F).contains(&cp)
+        || (0xFF00..=0xFF60).contains(&cp)
+        || (0xFFE0..=0xFFE6).contains(&cp)
+        || (0x1F300..=0x1FAFF).contains(&cp)
+        || (0x20000..=0x3FFFD).contains(&cp);
+    if is_wide { 2 } else { 1 }
+}
+
+pub fn line_display_cols(s: &str) -> usize {
+    s.chars().map(display_col_width).sum()
+}
+
+/// Splits a single logical line into soft-wrapped byte ranges bounded by `wrap_cols` monospace
+/// columns, preferring whitespace/punctuation boundaries when available and always preserving
+/// valid UTF-8 character boundaries.
+pub fn compute_soft_wrap_ranges(line: &str, wrap_cols: usize) -> Vec<Range<usize>> {
+    if line.is_empty() || wrap_cols == 0 {
+        return vec![0..line.len()];
+    }
+    let max_cols = wrap_cols.max(8);
+    let mut ranges = Vec::new();
+    let mut seg_start = 0usize;
+
+    while seg_start < line.len() {
+        let mut cols = 0usize;
+        let mut last_break_end: Option<usize> = None;
+        let mut cut: Option<usize> = None;
+
+        for (rel_idx, ch) in line[seg_start..].char_indices() {
+            let abs_idx = seg_start + rel_idx;
+            let cw = display_col_width(ch);
+            if cols > 0 && cols + cw > max_cols {
+                cut = Some(
+                    last_break_end
+                        .filter(|&b| b > seg_start && b <= abs_idx)
+                        .unwrap_or(abs_idx),
+                );
+                break;
+            }
+            cols += cw;
+            let next_abs = abs_idx + ch.len_utf8();
+            if cols >= max_cols / 3
+                && matches!(
+                    ch,
+                    ' ' | '\t' | ',' | ';' | ')' | ']' | '}' | '/' | '-' | '，' | '。' | '、'
+                )
+            {
+                last_break_end = Some(next_abs);
+            }
+        }
+
+        match cut {
+            Some(c) if c > seg_start && c < line.len() => {
+                ranges.push(seg_start..c);
+                seg_start = c;
+            }
+            _ => {
+                ranges.push(seg_start..line.len());
+                break;
+            }
+        }
+    }
+
+    if ranges.is_empty() {
+        ranges.push(0..line.len());
+    }
+    ranges
+}
+
+/// Computes the strict horizontal scroll ceiling for the editor canvas.
+/// Returns `0.0` whenever word-wrap is enabled or when the widest line fits inside the viewport.
+pub fn compute_max_scroll_x(
+    word_wrap: bool,
+    max_line_cols: usize,
+    mono_col_px: f32,
+    observed_max_px: f32,
+    viewport_w: f32,
+) -> f32 {
+    if word_wrap {
+        return 0.0;
+    }
+    let text_view_w = (viewport_w - GUTTER_WIDTH - TEXT_PAD_LEFT - 16.0).max(80.0);
+    let content_max_w = (max_line_cols as f32 * mono_col_px).max(observed_max_px) + 24.0;
+    (content_max_w - text_view_w).max(0.0)
+}
+
+fn compute_max_line_cols(content: &str, line_starts: &[usize]) -> usize {
+    let mut max_cols = 0usize;
+    let total = line_starts.len();
+    for idx in 0..total {
+        let start = line_starts[idx];
+        let end = if idx + 1 < total {
+            line_starts[idx + 1].saturating_sub(1)
+        } else {
+            content.len()
+        };
+        if end >= start {
+            max_cols = max_cols.max(line_display_cols(&content[start..end]));
+        }
+    }
+    max_cols
+}
+
 /// Native GPUI multi-line syntax-highlighted code & Markdown source editor
-/// with virtualized viewport painting, full macOS IME (`EntityInputHandler`),
+/// with virtualized viewport painting, optional soft word-wrap (enabled by default),
+/// bounded horizontal scrolling, full macOS IME (`EntityInputHandler`),
 /// multi-line mouse/keyboard selection, auto-indent, Tab/Shift-Tab, Undo/Redo, and `⌘S` save.
 pub struct CodeEditorView {
     focus_handle: FocusHandle,
@@ -460,9 +582,12 @@ pub struct CodeEditorView {
     redo_stack: Vec<(String, Range<usize>)>,
     scroll_y: f32,
     scroll_x: f32,
+    word_wrap: bool,
+    max_line_cols: usize,
+    observed_max_line_px: f32,
+    mono_col_px: f32,
     viewport_bounds: Option<Bounds<Pixels>>,
-    visible_first_line: usize,
-    visible_shaped: Vec<(usize, ShapedLine)>,
+    visual_rows: Vec<VisualEditorRow>,
     is_selecting: bool,
     find_query: String,
     active_jump_line: Option<usize>,
@@ -505,6 +630,7 @@ impl CodeEditorView {
         let content = normalize_newlines(initial_text);
         let ext = ext.into();
         let line_starts = compute_line_starts(&content);
+        let max_line_cols = compute_max_line_cols(&content, &line_starts);
         let (language, highlighted) = highlight_code(&content, &ext, &palette);
         Self {
             focus_handle: cx.focus_handle(),
@@ -522,13 +648,35 @@ impl CodeEditorView {
             redo_stack: Vec::new(),
             scroll_y: 0.0,
             scroll_x: 0.0,
+            word_wrap: true,
+            max_line_cols,
+            observed_max_line_px: 0.0,
+            mono_col_px: 7.55,
             viewport_bounds: None,
-            visible_first_line: 0,
-            visible_shaped: Vec::new(),
+            visual_rows: Vec::new(),
             is_selecting: false,
             find_query: String::new(),
             active_jump_line: None,
             palette,
+        }
+    }
+
+    pub fn with_word_wrap(mut self, enabled: bool) -> Self {
+        self.word_wrap = enabled;
+        if enabled {
+            self.scroll_x = 0.0;
+        }
+        self
+    }
+
+    pub fn set_word_wrap(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.word_wrap != enabled {
+            self.word_wrap = enabled;
+            self.scroll_x = 0.0;
+            self.observed_max_line_px = 0.0;
+            self.scroll_y = self.clamp_scroll_y(self.scroll_y);
+            self.ensure_cursor_visible();
+            cx.notify();
         }
     }
 
@@ -586,7 +734,8 @@ impl CodeEditorView {
         self.selected_range = off..off;
         self.selection_reversed = false;
         self.preferred_col_chars = None;
-        let target_y = (idx as f32 * LINE_HEIGHT - 120.0).max(0.0);
+        let vis_row = self.visual_row_for_offset(off);
+        let target_y = (vis_row as f32 * LINE_HEIGHT - 120.0).max(0.0);
         self.scroll_y = self.clamp_scroll_y(target_y);
         cx.notify();
     }
@@ -618,9 +767,12 @@ impl CodeEditorView {
 
     fn rebuild_after_edit(&mut self, cx: &mut Context<Self>) {
         self.line_starts = compute_line_starts(&self.content);
+        self.max_line_cols = compute_max_line_cols(&self.content, &self.line_starts);
+        self.observed_max_line_px = 0.0;
         let (lang, hl) = highlight_code(&self.content, &self.ext, &self.palette);
         self.language = lang;
         self.highlighted = hl;
+        self.scroll_x = self.clamp_scroll_x(self.scroll_x);
         self.ensure_cursor_visible();
         cx.emit(CodeEditorEvent::Changed {
             is_dirty: self.is_dirty(),
@@ -969,12 +1121,64 @@ impl CodeEditorView {
         }
     }
 
+    fn effective_wrap_cols_for_width(&self, viewport_w: f32) -> usize {
+        if !self.word_wrap {
+            return 0;
+        }
+        let avail_px = (viewport_w - GUTTER_WIDTH - TEXT_PAD_LEFT - 18.0).max(96.0);
+        let col_px = self.mono_col_px.max(6.0);
+        ((avail_px / col_px).floor() as usize).max(12)
+    }
+
+    fn current_wrap_cols(&self) -> usize {
+        let vw = self
+            .viewport_bounds
+            .map(|b| f32::from(b.size.width))
+            .unwrap_or(800.0);
+        self.effective_wrap_cols_for_width(vw)
+    }
+
+    fn total_visual_rows(&self) -> usize {
+        if !self.word_wrap {
+            return self.line_count();
+        }
+        let wrap_cols = self.current_wrap_cols();
+        let mut total = 0usize;
+        for li in 0..self.line_count() {
+            total += compute_soft_wrap_ranges(self.line_str(li), wrap_cols).len();
+        }
+        total.max(1)
+    }
+
+    fn visual_row_for_offset(&self, offset: usize) -> usize {
+        let clamped = self.clamp_to_char_boundary(offset);
+        let target_line = self.line_index_for_offset(clamped);
+        if !self.word_wrap {
+            return target_line;
+        }
+        let wrap_cols = self.current_wrap_cols();
+        let mut row = 0usize;
+        for li in 0..target_line {
+            row += compute_soft_wrap_ranges(self.line_str(li), wrap_cols).len();
+        }
+        let lr = self.line_range_bytes(target_line);
+        let local = clamped.saturating_sub(lr.start);
+        let segs = compute_soft_wrap_ranges(&self.content[lr], wrap_cols);
+        for (si, seg) in segs.iter().enumerate() {
+            let is_last = si + 1 == segs.len();
+            if local < seg.end || (is_last && local <= seg.end) {
+                return row + si;
+            }
+        }
+        row + segs.len().saturating_sub(1)
+    }
+
     fn max_scroll_y(&self) -> f32 {
         let view_h = self
             .viewport_bounds
             .map(|b| f32::from(b.size.height))
             .unwrap_or(400.0);
-        let content_h = self.line_count() as f32 * LINE_HEIGHT + PAD_TOP * 2.0 + 40.0;
+        let content_h = self.total_visual_rows() as f32 * LINE_HEIGHT + PAD_TOP * 2.0 + 40.0;
         (content_h - view_h).max(0.0)
     }
 
@@ -982,13 +1186,32 @@ impl CodeEditorView {
         y.clamp(0.0, self.max_scroll_y())
     }
 
+    fn max_scroll_x(&self) -> f32 {
+        let view_w = self
+            .viewport_bounds
+            .map(|b| f32::from(b.size.width))
+            .unwrap_or(800.0);
+        compute_max_scroll_x(
+            self.word_wrap,
+            self.max_line_cols,
+            self.mono_col_px,
+            self.observed_max_line_px,
+            view_w,
+        )
+    }
+
+    fn clamp_scroll_x(&self, x: f32) -> f32 {
+        x.clamp(0.0, self.max_scroll_x())
+    }
+
     fn ensure_cursor_visible(&mut self) {
         let Some(bounds) = self.viewport_bounds else {
             return;
         };
         let view_h = f32::from(bounds.size.height).max(LINE_HEIGHT * 2.0);
-        let cur_line = self.line_index_for_offset(self.cursor_offset());
-        let line_top = PAD_TOP + cur_line as f32 * LINE_HEIGHT;
+        let cur_off = self.cursor_offset();
+        let cur_vis_row = self.visual_row_for_offset(cur_off);
+        let line_top = PAD_TOP + cur_vis_row as f32 * LINE_HEIGHT;
         let line_bottom = line_top + LINE_HEIGHT;
 
         if line_top < self.scroll_y + LINE_HEIGHT {
@@ -996,12 +1219,51 @@ impl CodeEditorView {
         } else if line_bottom > self.scroll_y + view_h - LINE_HEIGHT {
             self.scroll_y = self.clamp_scroll_y(line_bottom - view_h + LINE_HEIGHT);
         }
+
+        if self.word_wrap {
+            self.scroll_x = 0.0;
+        } else {
+            let text_view_w =
+                (f32::from(bounds.size.width) - GUTTER_WIDTH - TEXT_PAD_LEFT - 16.0).max(80.0);
+            let li = self.line_index_for_offset(cur_off);
+            let ls = self.line_starts[li];
+            let cursor_x = line_display_cols(&self.content[ls..cur_off]) as f32 * self.mono_col_px;
+            if cursor_x < self.scroll_x + 24.0 {
+                self.scroll_x = self.clamp_scroll_x((cursor_x - 24.0).max(0.0));
+            } else if cursor_x > self.scroll_x + text_view_w - 24.0 {
+                self.scroll_x = self.clamp_scroll_x(cursor_x - text_view_w + 36.0);
+            }
+        }
     }
 
     fn offset_for_mouse_position(&self, pos: Point<Pixels>) -> usize {
         let Some(bounds) = self.viewport_bounds else {
             return self.content.len();
         };
+        let text_left = bounds.left()
+            + px(GUTTER_WIDTH + TEXT_PAD_LEFT - if self.word_wrap { 0.0 } else { self.scroll_x });
+        let rel_x = (pos.x - text_left).max(px(0.0));
+
+        if !self.visual_rows.is_empty() {
+            let hit = self
+                .visual_rows
+                .iter()
+                .find(|r| pos.y >= r.y_top && pos.y < r.y_top + px(LINE_HEIGHT))
+                .or_else(|| {
+                    if pos.y < self.visual_rows[0].y_top {
+                        self.visual_rows.first()
+                    } else {
+                        self.visual_rows.last()
+                    }
+                });
+            if let Some(row) = hit {
+                let lr = self.line_range_bytes(row.line_idx);
+                let sub_len = row.sub_range.end.saturating_sub(row.sub_range.start);
+                let local_in_sub = row.shaped.closest_index_for_x(rel_x).min(sub_len);
+                return self.clamp_to_char_boundary(lr.start + row.sub_range.start + local_in_sub);
+            }
+        }
+
         let rel_y = f32::from(pos.y - bounds.top()) + self.scroll_y - PAD_TOP;
         let line_idx = if rel_y < 0.0 {
             0
@@ -1009,15 +1271,7 @@ impl CodeEditorView {
             ((rel_y / LINE_HEIGHT).floor() as usize).min(self.line_count().saturating_sub(1))
         };
         let lr = self.line_range_bytes(line_idx);
-        let text_left = bounds.left() + px(GUTTER_WIDTH + TEXT_PAD_LEFT - self.scroll_x);
-        let rel_x = (pos.x - text_left).max(px(0.0));
-
-        if let Some((_, shaped)) = self.visible_shaped.iter().find(|(li, _)| *li == line_idx) {
-            let local_idx = shaped.closest_index_for_x(rel_x).min(lr.end - lr.start);
-            return self.clamp_to_char_boundary(lr.start + local_idx);
-        }
-        // Approximate fallback if line not in last paint cache
-        let approx_col = (f32::from(rel_x) / 7.5).round() as usize;
+        let approx_col = (f32::from(rel_x) / self.mono_col_px.max(6.0)).round() as usize;
         let slice = &self.content[lr.clone()];
         slice
             .char_indices()
@@ -1113,7 +1367,11 @@ impl CodeEditorView {
             ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y)),
         };
         let next_y = self.clamp_scroll_y(self.scroll_y - dy);
-        let next_x = (self.scroll_x - dx).clamp(0.0, 4000.0);
+        let next_x = if self.word_wrap {
+            0.0
+        } else {
+            self.clamp_scroll_x(self.scroll_x - dx)
+        };
         if (next_y - self.scroll_y).abs() > 0.1 || (next_x - self.scroll_x).abs() > 0.1 {
             self.scroll_y = next_y;
             self.scroll_x = next_x;
@@ -1433,17 +1691,31 @@ impl EntityInputHandler for CodeEditorView {
         let lr = self.line_range_bytes(li);
         let local_start = off.saturating_sub(lr.start);
         let local_end = range.end.clamp(off, lr.end).saturating_sub(lr.start);
-        let y_top = bounds.top() + px(PAD_TOP + li as f32 * LINE_HEIGHT - self.scroll_y);
-        let text_left = bounds.left() + px(GUTTER_WIDTH + TEXT_PAD_LEFT - self.scroll_x);
-        let (x0, x1) = if let Some((_, shaped)) = self.visible_shaped.iter().find(|(i, _)| *i == li)
-        {
-            (shaped.x_for_index(local_start), shaped.x_for_index(local_end))
-        } else {
-            (px(0.0), px(0.0))
-        };
+        let text_left = bounds.left()
+            + px(GUTTER_WIDTH + TEXT_PAD_LEFT - if self.word_wrap { 0.0 } else { self.scroll_x });
+
+        if let Some(row) = self.visual_rows.iter().find(|r| {
+            r.line_idx == li
+                && local_start >= r.sub_range.start
+                && local_start <= r.sub_range.end
+        }) {
+            let s_in_sub = local_start.saturating_sub(row.sub_range.start);
+            let e_in_sub = local_end
+                .min(row.sub_range.end)
+                .saturating_sub(row.sub_range.start);
+            let x0 = row.shaped.x_for_index(s_in_sub);
+            let x1 = row.shaped.x_for_index(e_in_sub);
+            return Some(Bounds::from_corners(
+                point(text_left + x0, row.y_top),
+                point(text_left + x1 + px(2.0), row.y_top + px(LINE_HEIGHT)),
+            ));
+        }
+
+        let vis_row = self.visual_row_for_offset(off);
+        let y_top = bounds.top() + px(PAD_TOP + vis_row as f32 * LINE_HEIGHT - self.scroll_y);
         Some(Bounds::from_corners(
-            point(text_left + x0, y_top),
-            point(text_left + x1 + px(2.0), y_top + px(LINE_HEIGHT)),
+            point(text_left, y_top),
+            point(text_left + px(2.0), y_top + px(LINE_HEIGHT)),
         ))
     }
 
@@ -1464,17 +1736,44 @@ struct CodeEditorCanvas {
 
 struct PreparedEditorLine {
     line_idx: usize,
+    sub_range: Range<usize>,
     y_top: Pixels,
     row_bg: Option<Hsla>,
-    gutter_shaped: ShapedLine,
+    gutter_shaped: Option<ShapedLine>,
     code_shaped: ShapedLine,
     sel_quad: Option<PaintQuad>,
     cursor_quad: Option<PaintQuad>,
 }
 
 struct CodeEditorPrepaint {
-    first_line: usize,
+    mono_col_px: f32,
+    frame_max_line_px: f32,
     lines: Vec<PreparedEditorLine>,
+}
+
+fn slice_runs_for_subrange(runs: &[TextRun], sub: &Range<usize>) -> Vec<TextRun> {
+    if sub.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    for r in runs {
+        let r_end = cursor + r.len;
+        if r_end > sub.start && cursor < sub.end {
+            let os = cursor.max(sub.start);
+            let oe = r_end.min(sub.end);
+            if oe > os {
+                let mut nr = r.clone();
+                nr.len = oe - os;
+                out.push(nr);
+            }
+        }
+        cursor = r_end;
+        if cursor >= sub.end {
+            break;
+        }
+    }
+    out
 }
 
 fn build_line_runs(
@@ -1617,13 +1916,40 @@ impl Element for CodeEditorCanvas {
         let p = ed.palette;
         let total_lines = ed.line_count();
         let view_h = f32::from(bounds.size.height).max(LINE_HEIGHT);
+        let view_w = f32::from(bounds.size.width).max(200.0);
         let scroll_y = ed.scroll_y;
-        let scroll_x = ed.scroll_x;
+        let word_wrap = ed.word_wrap;
+        let scroll_x = if word_wrap { 0.0 } else { ed.scroll_x };
 
-        let first_line = (((scroll_y - PAD_TOP) / LINE_HEIGHT).floor().max(0.0) as usize)
-            .min(total_lines.saturating_sub(1));
-        let vis_count = (view_h / LINE_HEIGHT).ceil() as usize + 3;
-        let last_line = (first_line + vis_count).min(total_lines.saturating_sub(1));
+        let mut mono_font = window.text_style().font();
+        mono_font.family = SharedString::from("Menlo");
+
+        // Measure actual monospace cell advance for Menlo at FONT_SIZE
+        let probe_run = TextRun {
+            len: 8,
+            font: mono_font.clone(),
+            color: p.text_primary,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let probe_shaped = window.text_system().shape_line(
+            SharedString::from("MMMMMMMM"),
+            px(FONT_SIZE),
+            &[probe_run],
+            None,
+        );
+        let mono_col_px = (f32::from(probe_shaped.width) / 8.0).clamp(6.0, 14.0);
+        let wrap_cols = if word_wrap {
+            let avail_px = (view_w - GUTTER_WIDTH - TEXT_PAD_LEFT - 18.0).max(96.0);
+            ((avail_px / mono_col_px).floor() as usize).max(12)
+        } else {
+            0
+        };
+
+        let first_vis_row = ((scroll_y - PAD_TOP) / LINE_HEIGHT).floor().max(0.0) as usize;
+        let vis_count = (view_h / LINE_HEIGHT).ceil() as usize + 4;
+        let last_vis_row = first_vis_row + vis_count;
 
         let cursor_off = ed.cursor_offset();
         let cursor_line = ed.line_index_for_offset(cursor_off);
@@ -1631,77 +1957,70 @@ impl Element for CodeEditorCanvas {
         let marked = ed.marked_range.clone();
         let find_q = ed.find_query.clone();
 
-        let mut mono_font = window.text_style().font();
-        mono_font.family = SharedString::from("Menlo");
-
         let text_left = bounds.left() + px(GUTTER_WIDTH + TEXT_PAD_LEFT - scroll_x);
-        let mut prepared = Vec::with_capacity(last_line.saturating_sub(first_line) + 1);
+        let mut prepared = Vec::with_capacity(vis_count + 2);
+        let mut frame_max_line_px: f32 = 0.0;
 
-        for li in first_line..=last_line {
-            let lr = ed.line_range_bytes(li);
-            let line_str = &ed.content[lr.clone()];
-            let y_top = bounds.top() + px(PAD_TOP + li as f32 * LINE_HEIGHT - scroll_y);
-
-            let is_cursor_line = li == cursor_line;
-            let is_find_hit = !find_q.is_empty() && line_str.to_lowercase().contains(&find_q);
-            let row_bg = if is_find_hit {
-                Some(p.warning_bg)
-            } else if is_cursor_line {
-                Some(p.bg_hover)
+        let mut push_subrow = |li: usize,
+                               lr: &Range<usize>,
+                               line_str: &str,
+                               full_runs: &[TextRun],
+                               sub: Range<usize>,
+                               sub_idx: usize,
+                               total_subs: usize,
+                               vis_row: usize,
+                               row_bg: Option<Hsla>,
+                               is_cursor_line: bool| {
+            let y_top = bounds.top() + px(PAD_TOP + vis_row as f32 * LINE_HEIGHT - scroll_y);
+            let gutter_shaped = if sub_idx == 0 {
+                let gutter_str = SharedString::from(format!("{}", li + 1));
+                let gutter_run = TextRun {
+                    len: gutter_str.len(),
+                    font: mono_font.clone(),
+                    color: if is_cursor_line {
+                        p.text_primary
+                    } else {
+                        p.text_muted
+                    },
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                Some(window.text_system().shape_line(
+                    gutter_str,
+                    px(11.0),
+                    &[gutter_run],
+                    None,
+                ))
             } else {
                 None
             };
 
-            let gutter_str = SharedString::from(format!("{}", li + 1));
-            let gutter_run = TextRun {
-                len: gutter_str.len(),
-                font: mono_font.clone(),
-                color: if is_cursor_line {
-                    p.text_primary
-                } else {
-                    p.text_muted
-                },
-                background_color: None,
-                underline: None,
-                strikethrough: None,
+            let sub_str = &line_str[sub.clone()];
+            let sub_runs = if sub.start == 0 && sub.end == line_str.len() {
+                full_runs.to_vec()
+            } else {
+                slice_runs_for_subrange(full_runs, &sub)
             };
-            let gutter_shaped = window.text_system().shape_line(
-                gutter_str,
-                px(11.0),
-                &[gutter_run],
-                None,
-            );
-
-            let marked_local = marked.as_ref().and_then(|mr| {
-                let s = mr.start.max(lr.start);
-                let e = mr.end.min(lr.end);
-                (e > s).then_some((s - lr.start)..(e - lr.start))
-            });
-
-            let hl_line = ed.highlighted.get(li);
-            let runs = build_line_runs(
-                line_str,
-                hl_line,
-                marked_local,
-                mono_font.clone(),
-                p.text_primary,
-                p.accent,
-            );
             let code_shaped = window.text_system().shape_line(
-                SharedString::from(line_str.to_string()),
+                SharedString::from(sub_str.to_string()),
                 px(FONT_SIZE),
-                &runs,
+                &sub_runs,
                 None,
             );
+            frame_max_line_px = frame_max_line_px.max(f32::from(code_shaped.width));
 
-            // Selection quad for this line if selected_range overlaps [lr.start..=lr.end]
-            let sel_quad = if !sel.is_empty() && sel.start <= lr.end && sel.end >= lr.start {
-                let local_s = sel.start.saturating_sub(lr.start).min(line_str.len());
-                let local_e = sel.end.saturating_sub(lr.start).min(line_str.len());
+            let abs_sub_start = lr.start + sub.start;
+            let abs_sub_end = lr.start + sub.end;
+            let is_last_sub = sub_idx + 1 == total_subs;
+
+            let sel_quad = if !sel.is_empty() && sel.start <= abs_sub_end && sel.end >= abs_sub_start
+            {
+                let local_s = sel.start.saturating_sub(abs_sub_start).min(sub_str.len());
+                let local_e = sel.end.saturating_sub(abs_sub_start).min(sub_str.len());
                 let x0 = code_shaped.x_for_index(local_s);
                 let mut x1 = code_shaped.x_for_index(local_e);
-                // Show newline tail highlight when selection continues past this line
-                if sel.end > lr.end {
+                if is_last_sub && sel.end > lr.end {
                     x1 += px(8.0);
                 }
                 if x1 > x0 {
@@ -1719,8 +2038,12 @@ impl Element for CodeEditorCanvas {
                 None
             };
 
-            let cursor_quad = if is_cursor_line && sel.is_empty() {
-                let local_c = cursor_off.saturating_sub(lr.start).min(line_str.len());
+            let cursor_in_sub = is_cursor_line
+                && sel.is_empty()
+                && cursor_off >= abs_sub_start
+                && (cursor_off < abs_sub_end || (is_last_sub && cursor_off <= abs_sub_end));
+            let cursor_quad = if cursor_in_sub {
+                let local_c = cursor_off.saturating_sub(abs_sub_start).min(sub_str.len());
                 let cx_pos = code_shaped.x_for_index(local_c);
                 Some(fill(
                     Bounds::new(
@@ -1735,6 +2058,7 @@ impl Element for CodeEditorCanvas {
 
             prepared.push(PreparedEditorLine {
                 line_idx: li,
+                sub_range: sub,
                 y_top,
                 row_bg,
                 gutter_shaped,
@@ -1742,10 +2066,111 @@ impl Element for CodeEditorCanvas {
                 sel_quad,
                 cursor_quad,
             });
+        };
+
+        if !word_wrap {
+            let first_line = first_vis_row.min(total_lines.saturating_sub(1));
+            let last_line = last_vis_row.min(total_lines.saturating_sub(1));
+            for li in first_line..=last_line {
+                let lr = ed.line_range_bytes(li);
+                let line_str = &ed.content[lr.clone()];
+                let is_cursor_line = li == cursor_line;
+                let is_find_hit = !find_q.is_empty() && line_str.to_lowercase().contains(&find_q);
+                let row_bg = if is_find_hit {
+                    Some(p.warning_bg)
+                } else if is_cursor_line {
+                    Some(p.bg_hover)
+                } else {
+                    None
+                };
+                let marked_local = marked.as_ref().and_then(|mr| {
+                    let s = mr.start.max(lr.start);
+                    let e = mr.end.min(lr.end);
+                    (e > s).then_some((s - lr.start)..(e - lr.start))
+                });
+                let runs = build_line_runs(
+                    line_str,
+                    ed.highlighted.get(li),
+                    marked_local,
+                    mono_font.clone(),
+                    p.text_primary,
+                    p.accent,
+                );
+                push_subrow(
+                    li,
+                    &lr,
+                    line_str,
+                    &runs,
+                    0..line_str.len(),
+                    0,
+                    1,
+                    li,
+                    row_bg,
+                    is_cursor_line,
+                );
+            }
+        } else {
+            let mut cur_vis_row = 0usize;
+            for li in 0..total_lines {
+                let lr = ed.line_range_bytes(li);
+                let line_str = &ed.content[lr.clone()];
+                let segs = compute_soft_wrap_ranges(line_str, wrap_cols);
+                let seg_count = segs.len();
+                let end_vis_row = cur_vis_row + seg_count;
+                if end_vis_row <= first_vis_row {
+                    cur_vis_row = end_vis_row;
+                    continue;
+                }
+                if cur_vis_row > last_vis_row {
+                    break;
+                }
+                let is_cursor_line = li == cursor_line;
+                let is_find_hit = !find_q.is_empty() && line_str.to_lowercase().contains(&find_q);
+                let row_bg = if is_find_hit {
+                    Some(p.warning_bg)
+                } else if is_cursor_line {
+                    Some(p.bg_hover)
+                } else {
+                    None
+                };
+                let marked_local = marked.as_ref().and_then(|mr| {
+                    let s = mr.start.max(lr.start);
+                    let e = mr.end.min(lr.end);
+                    (e > s).then_some((s - lr.start)..(e - lr.start))
+                });
+                let runs = build_line_runs(
+                    line_str,
+                    ed.highlighted.get(li),
+                    marked_local,
+                    mono_font.clone(),
+                    p.text_primary,
+                    p.accent,
+                );
+                for (si, sub) in segs.into_iter().enumerate() {
+                    let vr = cur_vis_row + si;
+                    if vr < first_vis_row || vr > last_vis_row {
+                        continue;
+                    }
+                    push_subrow(
+                        li,
+                        &lr,
+                        line_str,
+                        &runs,
+                        sub,
+                        si,
+                        seg_count,
+                        vr,
+                        row_bg,
+                        is_cursor_line,
+                    );
+                }
+                cur_vis_row = end_vis_row;
+            }
         }
 
         CodeEditorPrepaint {
-            first_line,
+            mono_col_px,
+            frame_max_line_px,
             lines: prepared,
         }
     }
@@ -1762,7 +2187,11 @@ impl Element for CodeEditorCanvas {
     ) {
         let (focus_handle, p, scroll_x) = {
             let ed = self.editor.read(cx);
-            (ed.focus_handle.clone(), ed.palette, ed.scroll_x)
+            (
+                ed.focus_handle.clone(),
+                ed.palette,
+                if ed.word_wrap { 0.0 } else { ed.scroll_x },
+            )
         };
 
         window.handle_input(
@@ -1789,7 +2218,7 @@ impl Element for CodeEditorCanvas {
             p.border,
         ));
 
-        let mut cached_shaped: Vec<(usize, ShapedLine)> = Vec::with_capacity(prepaint.lines.len());
+        let mut cached_rows: Vec<VisualEditorRow> = Vec::with_capacity(prepaint.lines.len());
 
         for mut item in prepaint.lines.drain(..) {
             if let Some(bg) = item.row_bg {
@@ -1808,17 +2237,19 @@ impl Element for CodeEditorCanvas {
                 window.paint_quad(sel);
             }
 
-            // Right-align line number inside gutter
-            let gw = item.gutter_shaped.width;
-            let gx = (gutter_right - gw - px(10.0)).max(bounds.left() + px(4.0));
-            let _ = item.gutter_shaped.paint(
-                point(gx, item.y_top + px(1.5)),
-                px(LINE_HEIGHT),
-                gpui::TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            // Right-align line number inside gutter (only on first visual sub-row of a logical line)
+            if let Some(gutter) = item.gutter_shaped.take() {
+                let gw = gutter.width;
+                let gx = (gutter_right - gw - px(10.0)).max(bounds.left() + px(4.0));
+                let _ = gutter.paint(
+                    point(gx, item.y_top + px(1.5)),
+                    px(LINE_HEIGHT),
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
 
             // Paint syntax-highlighted code text
             let _ = item.code_shaped.paint(
@@ -1836,14 +2267,26 @@ impl Element for CodeEditorCanvas {
                 }
             }
 
-            cached_shaped.push((item.line_idx, item.code_shaped));
+            cached_rows.push(VisualEditorRow {
+                line_idx: item.line_idx,
+                sub_range: item.sub_range,
+                y_top: item.y_top,
+                shaped: item.code_shaped,
+            });
         }
 
-        let first_line = prepaint.first_line;
+        let mono_col_px = prepaint.mono_col_px;
+        let frame_max_line_px = prepaint.frame_max_line_px;
         self.editor.update(cx, |ed, _| {
             ed.viewport_bounds = Some(bounds);
-            ed.visible_first_line = first_line;
-            ed.visible_shaped = cached_shaped;
+            ed.mono_col_px = mono_col_px;
+            if !ed.word_wrap {
+                ed.observed_max_line_px = ed.observed_max_line_px.max(frame_max_line_px);
+                ed.scroll_x = ed.clamp_scroll_x(ed.scroll_x);
+            } else {
+                ed.scroll_x = 0.0;
+            }
+            ed.visual_rows = cached_rows;
         });
     }
 }
@@ -2005,5 +2448,34 @@ mod tests {
         let (hr, _) =
             apply_markdown_format_to_text("上文", "上文".len().."上文".len(), MarkdownFormatAction::HorizontalRule);
         assert_eq!(hr, "上文\n---\n");
+    }
+
+    #[test]
+    fn test_soft_wrap_ranges_ascii_cjk_and_long_tokens() {
+        let s = "hello world this is a long line with 中文字符测试 and_a_very_long_continuous_identifier_1234567890";
+        let segs = compute_soft_wrap_ranges(s, 24);
+        assert!(segs.len() >= 4, "expected multiple wrapped segments, got {:?}", segs);
+        let mut rebuilt = String::new();
+        let mut prev_end = 0usize;
+        for r in &segs {
+            assert_eq!(r.start, prev_end, "wrap ranges must be contiguous");
+            assert!(s.is_char_boundary(r.start) && s.is_char_boundary(r.end));
+            rebuilt.push_str(&s[r.clone()]);
+            prev_end = r.end;
+        }
+        assert_eq!(prev_end, s.len());
+        assert_eq!(rebuilt, s);
+        assert_eq!(compute_soft_wrap_ranges("", 24), vec![0..0]);
+    }
+
+    #[test]
+    fn test_horizontal_scroll_clamps_to_max_line_width_and_zero_when_wrapped() {
+        // Word-wrap ON => horizontal scroll strictly disabled (0.0)
+        assert_eq!(compute_max_scroll_x(true, 300, 7.55, 2400.0, 700.0), 0.0);
+        // Word-wrap OFF + short line fitting in 700px viewport => strictly 0.0 (no infinite slide)
+        assert_eq!(compute_max_scroll_x(false, 40, 7.55, 300.0, 700.0), 0.0);
+        // Word-wrap OFF + 160-col line (~1208px) in 700px viewport => bounded near ~610px, never 4000px
+        let max_x = compute_max_scroll_x(false, 160, 7.55, 1208.0, 700.0);
+        assert!(max_x > 500.0 && max_x < 700.0, "unexpected max_scroll_x={max_x}");
     }
 }
