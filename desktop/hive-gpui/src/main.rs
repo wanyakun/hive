@@ -136,21 +136,38 @@ impl log::Log for StderrLogger {
 }
 static LOGGER: StderrLogger = StderrLogger;
 
+fn with_workspace_or_else<F, E>(cx: &mut App, f: F, fallback: E)
+where
+    F: FnOnce(&mut WorkspaceApp, &mut Window, &mut Context<WorkspaceApp>) + 'static,
+    E: FnOnce(&mut App) + 'static,
+{
+    // `cx.on_action` is invoked while `Window::dispatch_action` holds the active window on
+    // `window_update_stack` (taken out of `cx.windows`). Deferring by one effect tick runs
+    // immediately after the window is returned to `cx.windows` so `h.update` always succeeds.
+    cx.defer(move |cx| {
+        let handle = cx
+            .active_window()
+            .and_then(|w| w.downcast::<WorkspaceApp>())
+            .or_else(|| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|w| w.downcast::<WorkspaceApp>())
+            });
+        if let Some(h) = handle {
+            if h.update(cx, f).is_err() {
+                fallback(cx);
+            }
+        } else {
+            fallback(cx);
+        }
+    });
+}
+
 fn with_workspace<F>(cx: &mut App, f: F)
 where
-    F: FnOnce(&mut WorkspaceApp, &mut Window, &mut Context<WorkspaceApp>),
+    F: FnOnce(&mut WorkspaceApp, &mut Window, &mut Context<WorkspaceApp>) + 'static,
 {
-    let handle = cx
-        .active_window()
-        .and_then(|w| w.downcast::<WorkspaceApp>())
-        .or_else(|| {
-            cx.windows()
-                .into_iter()
-                .find_map(|w| w.downcast::<WorkspaceApp>())
-        });
-    if let Some(h) = handle {
-        let _ = h.update(cx, f);
-    }
+    with_workspace_or_else(cx, f, |_| {});
 }
 
 fn build_app_menus() -> Vec<Menu> {
@@ -239,7 +256,7 @@ fn build_app_menus() -> Vec<Menu> {
     ]
 }
 
-fn register_keybindings_and_menus(cx: &mut App, _daemon: DaemonClient) {
+fn register_keybindings_and_menus(cx: &mut App, daemon: DaemonClient) {
     // Bind shortcuts BEFORE calling `set_menus` so macOS renders native menu key equivalents.
     cx.bind_keys([
         KeyBinding::new("cmd-,", OpenSettings, None),
@@ -307,18 +324,30 @@ fn register_keybindings_and_menus(cx: &mut App, _daemon: DaemonClient) {
     cx.on_action(|_: &HideApp, cx| cx.hide());
 
     cx.on_action(|_: &Quit, cx| {
-        with_workspace(cx, |app, _, cx| {
-            app.reconcile_live_agent_tab_identities(cx);
-            app.persist_live_tab_snapshots(cx);
-            app.save_prefs();
-        });
-        cx.quit();
+        with_workspace_or_else(
+            cx,
+            |app, _, cx| {
+                app.reconcile_live_agent_tab_identities(cx);
+                app.persist_live_tab_snapshots(cx);
+                app.save_prefs();
+                cx.quit();
+            },
+            |cx| cx.quit(),
+        );
     });
 
-    cx.on_action(|_: &QuitCompletely, cx| {
-        with_workspace(cx, |app, _, cx| {
-            app.request_quit_completely(cx);
-        });
+    let hive_home_for_quit = daemon.hive_home().to_path_buf();
+    cx.on_action(move |_: &QuitCompletely, cx| {
+        let hive_home = hive_home_for_quit.clone();
+        with_workspace_or_else(
+            cx,
+            |app, _, cx| {
+                app.request_quit_completely(cx);
+            },
+            move |cx| {
+                crate::workspace::request_quit_completely_headless(hive_home, cx);
+            },
+        );
     });
 
     cx.on_action(|_: &AddProjectFolder, cx| {

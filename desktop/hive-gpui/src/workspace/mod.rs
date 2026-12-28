@@ -4271,11 +4271,28 @@ impl WorkspaceApp {
         self.webview_host.borrow_mut().hide();
         #[cfg(target_os = "macos")]
         {
-            if confirm_quit_completely_native_macos() {
-                self.quit_completely(cx);
-            } else {
-                cx.notify();
+            if QUIT_CONFIRM_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+                return;
             }
+            // Spawn NSAlert on foreground_executor so `[alert runModal]` runs on the macOS main
+            // thread AFTER GPUI's `AppCell::borrow_mut()` guard is released (prevents RefCell
+            // re-entrancy panics when the modal alert triggers window resign-key / redraw events).
+            let prompt_task = cx.foreground_executor().spawn(async move {
+                let confirmed = confirm_quit_completely_native_macos();
+                QUIT_CONFIRM_IN_FLIGHT.store(false, Ordering::Release);
+                confirmed
+            });
+            cx.spawn(async move |this, cx| {
+                let confirmed = prompt_task.await;
+                let _ = this.update(cx, |app, cx| {
+                    if confirmed {
+                        app.quit_completely(cx);
+                    } else {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
             return;
         }
         #[cfg(not(target_os = "macos"))]
@@ -7975,6 +7992,10 @@ impl Render for WorkspaceApp {
             .font_family(SharedString::from(".SystemUIFont"))
             .text_size(crate::theme::ui_px(12.5))
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|app, _: &crate::QuitCompletely, _, cx| {
+                app.request_quit_completely(cx);
+                cx.stop_propagation();
+            }))
             .on_action(cx.listener(|app, _: &crate::EditPaste, window, cx| {
                 if let Some(tv) = app.active_focused_terminal() {
                     let fh = tv.read(cx).focus_handle(cx);
@@ -8073,6 +8094,41 @@ pub fn classify_board_post_category(post_type: &str) -> ActivityCategory {
 }
 
 #[cfg(target_os = "macos")]
+static QUIT_CONFIRM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Fallback confirmation path when the user triggers "完全退出…" from the macOS menu bar
+/// after closing all visible workspace windows.
+pub fn request_quit_completely_headless(hive_home: PathBuf, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    {
+        if QUIT_CONFIRM_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let prompt_task = cx.foreground_executor().spawn(async move {
+            let confirmed = confirm_quit_completely_native_macos();
+            QUIT_CONFIRM_IN_FLIGHT.store(false, Ordering::Release);
+            confirmed
+        });
+        cx.spawn(async move |cx| {
+            if prompt_task.await {
+                crate::terminal::pty_host::kill_all_hosted_ptys(&hive_home);
+                let mut prefs = DesktopPrefs::load(&hive_home);
+                prefs.session_tabs.clear();
+                prefs.save(&hive_home);
+                let _ = std::fs::remove_dir_all(hive_home.join("tab-snapshots"));
+                let _ = cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = hive_home;
+        cx.quit();
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn confirm_quit_completely_native_macos() -> bool {
     use std::ffi::{c_char, c_void};
     unsafe extern "C" {
@@ -8095,6 +8151,8 @@ fn confirm_quit_completely_native_macos() -> bool {
             std::mem::transmute(objc_msgSend as *const ());
         let msg_void_bool: extern "C" fn(*mut c_void, *mut c_void, i8) =
             std::mem::transmute(objc_msgSend as *const ());
+        let msg_bool_sel: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i8 =
+            std::mem::transmute(objc_msgSend as *const ());
         let msg_obj1: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const ());
         let msg_cstr: extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void =
@@ -8105,6 +8163,7 @@ fn confirm_quit_completely_native_macos() -> bool {
         let alert_cls = objc_getClass(c"NSAlert".as_ptr());
         let ns_str_cls = objc_getClass(c"NSString".as_ptr());
         let ns_img_cls = objc_getClass(c"NSImage".as_ptr());
+        let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
         let mut confirmed = false;
 
         if !alert_cls.is_null() && !ns_str_cls.is_null() {
@@ -8150,12 +8209,12 @@ fn confirm_quit_completely_native_macos() -> bool {
                     stop_btn_title,
                 );
                 if !stop_btn.is_null() {
-                    // Mark destructive & clear default Return key so accidental Enter won't quit
-                    msg_void_bool(
-                        stop_btn,
-                        sel_registerName(c"setHasDestructiveAction:".as_ptr()),
-                        1,
-                    );
+                    // Mark destructive (when supported) & clear default Return key so accidental Enter won't quit
+                    let sel_destructive = sel_registerName(c"setHasDestructiveAction:".as_ptr());
+                    let sel_responds = sel_registerName(c"respondsToSelector:".as_ptr());
+                    if msg_bool_sel(stop_btn, sel_responds, sel_destructive) != 0 {
+                        msg_void_bool(stop_btn, sel_destructive, 1);
+                    }
                     let empty_key = mk_str("");
                     msg_void1(
                         stop_btn,
@@ -8178,6 +8237,17 @@ fn confirm_quit_completely_native_macos() -> bool {
                         sel_registerName(c"setKeyEquivalent:".as_ptr()),
                         esc_key,
                     );
+                }
+
+                if !ns_app_cls.is_null() {
+                    let shared_app = msg0(ns_app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+                    if !shared_app.is_null() {
+                        msg_void_bool(
+                            shared_app,
+                            sel_registerName(c"activateIgnoringOtherApps:".as_ptr()),
+                            1,
+                        );
+                    }
                 }
 
                 let resp = msg_isize0(alert, sel_registerName(c"runModal".as_ptr()));
