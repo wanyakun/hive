@@ -7,7 +7,10 @@ use gpui::{
 };
 
 use crate::icons::{UiIcon, agent_brand_icon, ui_icon, ui_tooltip};
-use crate::models::{Member, QuickCommand, SettingsCategory, SubRepoSpec};
+use crate::models::{
+    CreateProjectTabMode, Member, QuickCommand, SettingsCategory, SubRepoSpec, WorktreeBranchMatch,
+    WorktreeBranchMode, WorktreeRepoRow, aggregate_candidate_branches,
+};
 use crate::text_input::{TextField, TextFieldEvent};
 use crate::theme::ThemeId;
 use crate::workspace::settings_view::{discover_installed_agent_clis, model_presets_for_driver};
@@ -445,8 +448,9 @@ impl WorkspaceApp {
                 parent_dir_input,
                 init_git,
                 scanned_dir,
+                wt,
                 ..
-            }) => {
+            }) if wt.tab_mode == CreateProjectTabMode::Standard => {
                 if *init_git {
                     if !scanned_dir.is_empty() {
                         Some(String::new())
@@ -716,6 +720,7 @@ impl WorkspaceApp {
                 scanned_dir,
                 sub_entries,
                 sub_filter_input,
+                wt,
             }) => {
                 let is_import_mode = import_dir.is_some();
                 let import_dir_owned = import_dir.clone();
@@ -725,18 +730,41 @@ impl WorkspaceApp {
                 let do_git = *init_git;
                 let scanned_label = scanned_dir.clone();
                 let all_entries: Vec<SubRepoSelection> = sub_entries.clone();
+                let wt_tab = wt.tab_mode;
+                let wt_branch_mode = wt.branch_mode;
+                let wt_target_in = wt.target_branch_input.clone();
+                let wt_source_label = wt.source_label.clone();
+                let wt_rows: Vec<WorktreeRepoRow> = wt.rows.clone();
+                let wt_init_submodules = wt.init_submodules;
+                let wt_link_shared = wt.link_shared;
+                let wt_fetching = wt.fetching;
+                let wt_creating = wt.creating;
+                let wt_status_note = wt.status_note.clone();
+                let wt_error_note = wt.error_note.clone();
+
                 ensure_notify_on_field_change(&name_in, cx);
                 ensure_notify_on_field_change(&parent_in, cx);
                 ensure_notify_on_field_change(&filter_in, cx);
+                ensure_notify_on_field_change(&wt_target_in, cx);
+
                 let parent_raw = parent_in.read(cx).text().to_string();
+                let name_raw = name_in.read(cx).text().trim().to_string();
                 let filter_q = filter_in.read(cx).text().trim().to_lowercase();
+                let target_branch_raw = wt_target_in.read(cx).text().trim().to_string();
                 let fallback_dir = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-                let dir_candidates = if is_import_mode {
+                let dir_candidates = if is_import_mode && wt_tab == CreateProjectTabMode::Standard {
                     Vec::new()
                 } else {
                     complete_directory_paths(&parent_raw, &fallback_dir, 5)
                 };
                 let parent_for_browse = parent_in.clone();
+
+                let is_wt_mode = wt_tab == CreateProjectTabMode::Worktree;
+                let existing_projects: Vec<(String, String)> = self
+                    .project_groups()
+                    .into_iter()
+                    .map(|(root, _)| (self.project_display_name(&root), root))
+                    .collect();
 
                 let mut body = div()
                     .id("cp-body-scroll")
@@ -744,49 +772,617 @@ impl WorkspaceApp {
                     .flex_col()
                     .gap_2()
                     .p_3()
-                    .max_h(px(540.0))
-                    .overflow_y_scroll()
-                    .child(field_label(
-                        if is_import_mode {
-                            "项目显示名称"
-                        } else {
-                            "项目名称"
-                        },
-                        p,
-                    ))
-                    .child(name_in.clone());
+                    .max_h(px(580.0))
+                    .overflow_y_scroll();
 
-                if let Some(ref existing_dir) = import_dir_owned {
+                // Top mode switcher: Standard project creation/import vs Branch-based Git Worktree
+                let default_src_for_switch = import_dir_owned
+                    .clone()
+                    .or_else(|| {
+                        if !self.selected_project_root.is_empty() {
+                            Some(self.selected_project_root.clone())
+                        } else {
+                            existing_projects.first().map(|(_, r)| r.clone())
+                        }
+                    });
+                let parent_for_wt_switch = parent_in.clone();
+                let name_for_wt_switch = name_in.clone();
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("cp-tab-standard")
+                                .flex_1()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(7.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(if !is_wt_mode {
+                                    p.accent_bg
+                                } else {
+                                    p.bg_sidebar
+                                })
+                                .border_1()
+                                .border_color(if !is_wt_mode { p.accent } else { p.border })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        if let Some(ModalState::CreateProject { wt, .. }) =
+                                            &mut app.modal
+                                        {
+                                            wt.tab_mode = CreateProjectTabMode::Standard;
+                                            wt.error_note.clear();
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::ui_px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if !is_wt_mode {
+                                            p.accent
+                                        } else {
+                                            p.text_primary
+                                        })
+                                        .child(if is_import_mode {
+                                            "直接关联已有目录"
+                                        } else {
+                                            "常规新建 / 关联目录"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::ui_px(10.0))
+                                        .text_color(p.text_muted)
+                                        .child("原地使用已有目录与当前分支"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("cp-tab-worktree")
+                                .flex_1()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(7.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(if is_wt_mode {
+                                    p.accent_bg
+                                } else {
+                                    p.bg_sidebar
+                                })
+                                .border_1()
+                                .border_color(if is_wt_mode { p.accent } else { p.border })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |app, _, _, cx| {
+                                        let mut need_autoload = false;
+                                        if let Some(ModalState::CreateProject {
+                                            import_dir,
+                                            wt,
+                                            ..
+                                        }) = &mut app.modal
+                                        {
+                                            wt.tab_mode = CreateProjectTabMode::Worktree;
+                                            wt.error_note.clear();
+                                            if wt.rows.is_empty() {
+                                                need_autoload = true;
+                                            }
+                                            if let Some(imp) = import_dir.as_ref() {
+                                                if let Some(par) = Path::new(imp).parent() {
+                                                    let par_str =
+                                                        par.to_string_lossy().to_string();
+                                                    parent_for_wt_switch.update(cx, |f, cx| {
+                                                        f.set_text(par_str, cx);
+                                                    });
+                                                }
+                                                name_for_wt_switch.update(cx, |f, cx| {
+                                                    f.set_text(String::new(), cx);
+                                                });
+                                            }
+                                        }
+                                        if need_autoload {
+                                            if let Some(ref src_root) = default_src_for_switch {
+                                                let dirs =
+                                                    app.collect_project_source_git_dirs(src_root);
+                                                let lbl = app.project_display_name(src_root);
+                                                if !dirs.is_empty() {
+                                                    app.load_worktree_sources_into_modal(
+                                                        dirs, lbl, false, false, cx,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::ui_px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_wt_mode {
+                                            p.accent
+                                        } else {
+                                            p.text_primary
+                                        })
+                                        .child("基于分支新建 Worktree"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::ui_px(10.0))
+                                        .text_color(p.text_muted)
+                                        .child("单仓/多仓按本地或远端分支建独立工作树"),
+                                ),
+                        ),
+                );
+
+                if is_wt_mode {
                     let field_h = crate::theme::ui_input_h();
-                    body = body
-                        .child(field_label("项目目录", p))
+                    let is_new_branch = wt_branch_mode == WorktreeBranchMode::NewBranch;
+                    let selected_wt_repos: Vec<&WorktreeRepoRow> = wt_rows
+                        .iter()
+                        .filter(|r| r.selected && r.info.is_git && !r.reference_only)
+                        .collect();
+                    let selected_total = wt_rows.iter().filter(|r| r.selected).count();
+                    let has_any_remote = wt_rows.iter().any(|r| r.info.has_remote);
+
+                    // 1. Source repositories picker (reuse existing project / browse dir / append repo)
+                    let mut src_box = div()
+                        .p_2p5()
+                        .rounded(px(8.0))
+                        .bg(p.bg_sidebar)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
-                                .h(field_h)
-                                .min_h(field_h)
-                                .flex_shrink_0()
-                                .px_2p5()
-                                .rounded(px(6.0))
-                                .bg(p.bg_sidebar)
-                                .border_1()
-                                .border_color(p.border)
-                                .child(ui_icon(UiIcon::Folder, 13.0, p.text_muted))
+                                .justify_between()
+                                .gap_2()
                                 .child(
                                     div()
-                                        .font_family(SharedString::from("Menlo"))
                                         .text_size(crate::theme::ui_px(11.5))
-                                        .text_color(p.text_secondary)
-                                        .truncate()
-                                        .child(existing_dir.clone()),
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(if wt_source_label.is_empty() {
+                                            "1. 选择源仓库（单仓或多仓）".to_string()
+                                        } else {
+                                            format!("1. 源仓库 · {wt_source_label}")
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .id("wt-browse-src")
+                                                .px_2()
+                                                .py(px(2.5))
+                                                .rounded(px(5.0))
+                                                .bg(p.bg_canvas)
+                                                .border_1()
+                                                .border_color(p.border_strong)
+                                                .text_size(crate::theme::ui_px(10.5))
+                                                .text_color(p.text_primary)
+                                                .cursor(CursorStyle::PointingHand)
+                                                .hover(move |s| s.bg(p.bg_hover))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|_, _, _, cx| {
+                                                        let rx = cx.prompt_for_paths(
+                                                            gpui::PathPromptOptions {
+                                                                files: false,
+                                                                directories: true,
+                                                                multiple: false,
+                                                                prompt: None,
+                                                            },
+                                                        );
+                                                        cx.spawn(async move |this, cx| {
+                                                            if let Ok(Ok(Some(paths))) = rx.await {
+                                                                if let Some(dir) =
+                                                                    paths.into_iter().next()
+                                                                {
+                                                                    let s = dir
+                                                                        .to_string_lossy()
+                                                                        .to_string();
+                                                                    let lbl = dir
+                                                                        .file_name()
+                                                                        .map(|n| {
+                                                                            n.to_string_lossy()
+                                                                                .to_string()
+                                                                        })
+                                                                        .unwrap_or_else(|| {
+                                                                            s.clone()
+                                                                        });
+                                                                    let _ =
+                                                                        this.update(cx, |app, cx| {
+                                                                            app.load_worktree_sources_into_modal(
+                                                                                vec![s],
+                                                                                lbl,
+                                                                                false,
+                                                                                false,
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                }
+                                                            }
+                                                        })
+                                                        .detach();
+                                                    }),
+                                                )
+                                                .child("选择源目录"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("wt-append-repo")
+                                                .px_2()
+                                                .py(px(2.5))
+                                                .rounded(px(5.0))
+                                                .bg(p.bg_canvas)
+                                                .border_1()
+                                                .border_color(p.border_strong)
+                                                .text_size(crate::theme::ui_px(10.5))
+                                                .text_color(p.accent)
+                                                .cursor(CursorStyle::PointingHand)
+                                                .hover(move |s| s.bg(p.bg_hover))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|_, _, _, cx| {
+                                                        let rx = cx.prompt_for_paths(
+                                                            gpui::PathPromptOptions {
+                                                                files: false,
+                                                                directories: true,
+                                                                multiple: true,
+                                                                prompt: None,
+                                                            },
+                                                        );
+                                                        cx.spawn(async move |this, cx| {
+                                                            if let Ok(Ok(Some(paths))) = rx.await {
+                                                                let dirs: Vec<String> = paths
+                                                                    .into_iter()
+                                                                    .map(|d| {
+                                                                        d.to_string_lossy()
+                                                                            .to_string()
+                                                                    })
+                                                                    .collect();
+                                                                if !dirs.is_empty() {
+                                                                    let _ =
+                                                                        this.update(cx, |app, cx| {
+                                                                            app.load_worktree_sources_into_modal(
+                                                                                dirs,
+                                                                                String::new(),
+                                                                                true,
+                                                                                false,
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                }
+                                                            }
+                                                        })
+                                                        .detach();
+                                                    }),
+                                                )
+                                                .child("+ 追加仓库"),
+                                        ),
                                 ),
                         );
-                } else {
-                    let field_h = crate::theme::ui_input_h();
+
+                    if !existing_projects.is_empty() {
+                        let mut pills = div().flex().flex_wrap().gap_1().items_center().child(
+                            div()
+                                .text_size(crate::theme::ui_px(10.0))
+                                .text_color(p.text_muted)
+                                .child("复用已有项目:"),
+                        );
+                        for (pi, (pname, proot)) in existing_projects.iter().take(8).enumerate() {
+                            let is_cur = wt_source_label == *pname;
+                            let root_click = proot.clone();
+                            let name_click = pname.clone();
+                            let par_in_click = parent_in.clone();
+                            pills = pills.child(
+                                div()
+                                    .id(("wt-reuse-proj", pi))
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(if is_cur { p.accent_bg } else { p.bg_canvas })
+                                    .border_1()
+                                    .border_color(if is_cur { p.accent } else { p.border })
+                                    .text_size(crate::theme::ui_px(10.5))
+                                    .text_color(if is_cur {
+                                        p.accent
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            let dirs =
+                                                app.collect_project_source_git_dirs(&root_click);
+                                            if let Some(par) = Path::new(&root_click).parent() {
+                                                let par_s = par.to_string_lossy().to_string();
+                                                par_in_click.update(cx, |f, cx| {
+                                                    f.set_text(par_s, cx);
+                                                });
+                                            }
+                                            app.load_worktree_sources_into_modal(
+                                                dirs,
+                                                name_click.clone(),
+                                                false,
+                                                false,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(pname.clone()),
+                            );
+                        }
+                        src_box = src_box.child(pills);
+                    }
+                    body = body.child(src_box);
+
+                    // 2. Branch action mode & Target Branch input (+ optional remote Fetch)
+                    let mut branch_box = div()
+                        .p_2p5()
+                        .rounded(px(8.0))
+                        .bg(p.bg_sidebar)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .id("wt-mode-new")
+                                                .px_2p5()
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .cursor(CursorStyle::PointingHand)
+                                                .bg(if is_new_branch {
+                                                    p.accent_bg
+                                                } else {
+                                                    p.bg_canvas
+                                                })
+                                                .border_1()
+                                                .border_color(if is_new_branch {
+                                                    p.accent
+                                                } else {
+                                                    p.border
+                                                })
+                                                .text_size(crate::theme::ui_px(11.0))
+                                                .text_color(if is_new_branch {
+                                                    p.accent
+                                                } else {
+                                                    p.text_secondary
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|app, _, _, cx| {
+                                                        if let Some(ModalState::CreateProject {
+                                                            wt,
+                                                            ..
+                                                        }) = &mut app.modal
+                                                        {
+                                                            wt.branch_mode =
+                                                                WorktreeBranchMode::NewBranch;
+                                                            wt.error_note.clear();
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("基于源分支创建新分支"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("wt-mode-checkout")
+                                                .px_2p5()
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .cursor(CursorStyle::PointingHand)
+                                                .bg(if !is_new_branch {
+                                                    p.accent_bg
+                                                } else {
+                                                    p.bg_canvas
+                                                })
+                                                .border_1()
+                                                .border_color(if !is_new_branch {
+                                                    p.accent
+                                                } else {
+                                                    p.border
+                                                })
+                                                .text_size(crate::theme::ui_px(11.0))
+                                                .text_color(if !is_new_branch {
+                                                    p.accent
+                                                } else {
+                                                    p.text_secondary
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|app, _, _, cx| {
+                                                        if let Some(ModalState::CreateProject {
+                                                            wt,
+                                                            ..
+                                                        }) = &mut app.modal
+                                                        {
+                                                            wt.branch_mode = WorktreeBranchMode::CheckoutExisting;
+                                                            wt.error_note.clear();
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("检出已有分支 (本地/远端)"),
+                                        ),
+                                )
+                                .when(has_any_remote && !wt_rows.is_empty(), |this| {
+                                    let dirs_for_fetch: Vec<String> = wt_rows
+                                        .iter()
+                                        .map(|r| r.info.source_path.clone())
+                                        .collect();
+                                    let lbl_for_fetch = wt_source_label.clone();
+                                    this.child(
+                                        div()
+                                            .id("wt-fetch-remote")
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .px_2()
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(p.bg_canvas)
+                                            .border_1()
+                                            .border_color(p.border_strong)
+                                            .text_size(crate::theme::ui_px(10.5))
+                                            .text_color(if wt_fetching {
+                                                p.text_muted
+                                            } else {
+                                                p.accent
+                                            })
+                                            .cursor(CursorStyle::PointingHand)
+                                            .hover(move |s| s.bg(p.bg_hover))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |app, _, _, cx| {
+                                                    if !wt_fetching {
+                                                        app.load_worktree_sources_into_modal(
+                                                            dirs_for_fetch.clone(),
+                                                            lbl_for_fetch.clone(),
+                                                            false,
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }),
+                                            )
+                                            .child(ui_icon(
+                                                UiIcon::RefreshCw,
+                                                11.0,
+                                                if wt_fetching {
+                                                    p.text_muted
+                                                } else {
+                                                    p.accent
+                                                },
+                                            ))
+                                            .child(if wt_fetching {
+                                                "同步中..."
+                                            } else {
+                                                "同步远端"
+                                            }),
+                                    )
+                                }),
+                        )
+                        .child(field_label(
+                            if is_new_branch {
+                                "新分支名称"
+                            } else {
+                                "要检出的已有分支（支持本地或远端分支名）"
+                            },
+                            p,
+                        ))
+                        .child(wt_target_in.clone());
+
+                    // Existing branch candidate picker in CheckoutExisting mode
+                    if !is_new_branch && !wt_rows.is_empty() {
+                        let q_lower = target_branch_raw.to_lowercase();
+                        let candidates: Vec<(String, bool, usize)> =
+                            aggregate_candidate_branches(&wt_rows)
+                                .into_iter()
+                                .filter(|(b, _, _)| {
+                                    q_lower.is_empty() || b.to_lowercase().contains(&q_lower)
+                                })
+                                .take(12)
+                                .collect();
+                        if !candidates.is_empty() {
+                            let mut cand_wrap = div().flex().flex_wrap().gap_1().pt_0p5();
+                            for (ci, (bname, is_rem, hits)) in candidates.into_iter().enumerate() {
+                                let is_picked = target_branch_raw == bname;
+                                let b_set = bname.clone();
+                                let tin = wt_target_in.clone();
+                                let tag = if is_rem {
+                                    format!("远端 · {hits}仓")
+                                } else {
+                                    format!("本地 · {hits}仓")
+                                };
+                                cand_wrap = cand_wrap.child(
+                                    div()
+                                        .id(("wt-branch-cand", ci))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .bg(if is_picked {
+                                            p.accent_bg
+                                        } else {
+                                            p.bg_canvas
+                                        })
+                                        .border_1()
+                                        .border_color(if is_picked {
+                                            p.accent
+                                        } else {
+                                            p.border
+                                        })
+                                        .hover(move |s| s.bg(p.bg_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |_, _, _, cx| {
+                                                tin.update(cx, |f, cx| {
+                                                    f.set_text(b_set.clone(), cx);
+                                                });
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(SharedString::from("Menlo"))
+                                                .text_size(crate::theme::ui_px(10.5))
+                                                .text_color(if is_picked {
+                                                    p.accent
+                                                } else {
+                                                    p.text_primary
+                                                })
+                                                .child(bname),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(crate::theme::ui_px(9.0))
+                                                .text_color(p.text_muted)
+                                                .child(tag),
+                                        ),
+                                );
+                            }
+                            branch_box = branch_box.child(cand_wrap);
+                        }
+                    }
+                    body = body.child(branch_box);
+
+                    // 3. New Project Name & Target Parent Dir
                     body = body
-                        .child(field_label("所在目录", p))
+                        .child(field_label("新项目名称", p))
+                        .child(name_in.clone())
+                        .child(field_label("存放目录", p))
                         .child(
                             div()
                                 .flex()
@@ -796,7 +1392,7 @@ impl WorkspaceApp {
                                 .child(div().flex_1().min_w_0().child(parent_in.clone()))
                                 .child(
                                     div()
-                                        .id("cp-browse-parent")
+                                        .id("wt-browse-parent")
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -844,173 +1440,851 @@ impl WorkspaceApp {
                                 ),
                         );
 
-                    if !dir_candidates.is_empty() {
-                        let mut cand_list = div()
-                            .id("cp-parent-cand-scroll")
-                            .flex()
-                            .flex_col()
-                            .max_h(px(96.0))
-                            .overflow_y_scroll()
-                            .rounded(px(6.0))
+                    if !name_raw.is_empty() && !parent_raw.trim().is_empty() {
+                        let base_preview = format!(
+                            "{}/{}",
+                            crate::workspace::statusbar::compact_home_path(parent_raw.trim())
+                                .trim_end_matches('/'),
+                            name_raw
+                        );
+                        let preview_txt = if selected_total == 1 && selected_wt_repos.len() == 1 {
+                            format!("目录结构（单仓 Worktree）: {base_preview}")
+                        } else {
+                            format!(
+                                "目录结构（多仓 Worktree，子目录保持原仓库名）: {base_preview}/<仓库名>"
+                            )
+                        };
+                        body = body.child(
+                            div()
+                                .text_size(crate::theme::ui_px(10.0))
+                                .text_color(p.text_muted)
+                                .truncate()
+                                .child(preview_txt),
+                        );
+                    }
+
+                    // 4. Per-repo list with customizable base ref (defaults to source repo's branch)
+                    if !wt_rows.is_empty() {
+                        let mut repo_box = div()
+                            .p_2p5()
+                            .rounded(px(8.0))
                             .bg(p.bg_sidebar)
                             .border_1()
                             .border_color(p.border)
-                            .p_1()
-                            .gap_0p5();
-                        for (ci, cand) in dir_candidates.into_iter().enumerate() {
-                            let cand_apply = cand.clone();
-                            let p_click = parent_in.clone();
-                            cand_list = cand_list.child(
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
                                 div()
-                                    .id(("cp-cand", ci))
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
-                                    .px_2()
-                                    .py(px(2.5))
-                                    .rounded(px(4.0))
-                                    .cursor(CursorStyle::PointingHand)
-                                    .hover(move |s| s.bg(p.bg_hover))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |_, _, _, cx| {
-                                            p_click.update(cx, |f, cx| {
-                                                f.set_text(cand_apply.clone(), cx)
-                                            });
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(ui_icon(UiIcon::Folder, 11.5, p.text_muted))
+                                    .justify_between()
                                     .child(
                                         div()
-                                            .font_family(SharedString::from("Menlo"))
-                                            .text_size(crate::theme::ui_px(10.5))
+                                            .text_size(crate::theme::ui_px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.text_primary)
-                                            .truncate()
-                                            .child(cand),
+                                            .child(format!(
+                                                "仓库清单与源分支 (已选 {selected_total} / {})",
+                                                wt_rows.len()
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_size(crate::theme::ui_px(10.5))
+                                            .child(
+                                                div()
+                                                    .id("wt-sel-all")
+                                                    .text_color(p.accent)
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|app, _, _, cx| {
+                                                            if let Some(ModalState::CreateProject {
+                                                                wt,
+                                                                ..
+                                                            }) = &mut app.modal
+                                                            {
+                                                                for r in &mut wt.rows {
+                                                                    r.selected = true;
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child("全选"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("wt-sel-none")
+                                                    .text_color(p.text_muted)
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|app, _, _, cx| {
+                                                            if let Some(ModalState::CreateProject {
+                                                                wt,
+                                                                ..
+                                                            }) = &mut app.modal
+                                                            {
+                                                                for r in &mut wt.rows {
+                                                                    r.selected = false;
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child("清空"),
+                                            ),
                                     ),
                             );
-                        }
-                        body = body.child(cand_list);
-                    }
 
-                    body = body.child(
-                        div()
-                            .id("cp-toggle-git")
-                            .mt_1()
+                        let mut list_col = div()
+                            .id("wt-repo-list-scroll")
                             .flex()
-                            .items_center()
-                            .gap_2()
-                            .cursor(CursorStyle::PointingHand)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|app, _, _, cx| {
-                                    if let Some(ModalState::CreateProject { init_git, .. }) =
-                                        &mut app.modal
-                                    {
-                                        *init_git = !*init_git;
+                            .flex_col()
+                            .gap_1()
+                            .max_h(px(210.0))
+                            .overflow_y_scroll();
+
+                        for (ri, row) in wt_rows.iter().enumerate() {
+                            let is_sel = row.selected;
+                            let is_git = row.info.is_git;
+                            let ref_only = row.reference_only;
+                            let picking = row.picking_base;
+                            let match_status = if !is_new_branch && is_git && !ref_only {
+                                match row.match_target_branch(&target_branch_raw) {
+                                    WorktreeBranchMatch::Empty => None,
+                                    WorktreeBranchMatch::Local(_) => {
+                                        Some(("本地已有", p.success))
                                     }
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .w(px(15.0))
-                                    .h(px(15.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(if do_git { p.accent } else { p.border_strong })
-                                    .bg(if do_git { p.accent } else { p.bg_canvas })
-                                    .when(do_git, |this| {
-                                        this.child(ui_icon(UiIcon::Check, 11.0, p.bg_canvas))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(crate::theme::ui_px(12.0))
-                                    .text_color(p.text_primary)
-                                    .child("初始化 Git 仓库"),
-                            ),
-                    );
-                }
+                                    WorktreeBranchMatch::LocalOccupied(_) => {
+                                        Some(("已占用·将派生跟踪分支", p.warning))
+                                    }
+                                    WorktreeBranchMatch::Remote(_) => {
+                                        Some(("远端已有·将自动跟踪", p.success))
+                                    }
+                                    WorktreeBranchMatch::NotFound => {
+                                        Some(("无此分支·将基于源分支新建", p.warning))
+                                    }
+                                }
+                            } else {
+                                None
+                            };
 
-                // Unified multi-select panel for child folders / sub-Git repositories
-                if !do_git && !all_entries.is_empty() {
-                    let selected_count = all_entries.iter().filter(|e| e.selected).count();
-                    let total_count = all_entries.len();
-                    let has_git_any = all_entries.iter().any(|e| e.spec.is_git);
-                    let fq_all = filter_q.clone();
-                    let fq_git = filter_q.clone();
-
-                    let mut sub_box = div()
-                        .mt_1()
-                        .p_2p5()
-                        .rounded(px(8.0))
-                        .bg(p.bg_sidebar)
-                        .border_1()
-                        .border_color(p.border)
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
+                            let mut row_card = div()
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(crate::theme::ui_px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child(format!(
-                                            "关联子仓库 / 子目录 (已选 {selected_count} / {total_count})"
-                                        )),
-                                )
+                                .flex_col()
+                                .gap_1()
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(6.0))
+                                .bg(if is_sel {
+                                    p.bg_canvas
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .border_1()
+                                .border_color(if is_sel { p.border_strong } else { p.border })
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap_2()
-                                        .text_size(crate::theme::ui_px(10.5))
+                                        .justify_between()
+                                        .gap_1p5()
                                         .child(
                                             div()
-                                                .id("cp-sub-all")
-                                                .text_color(p.accent)
+                                                .id(("wt-row-toggle", ri))
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .min_w_0()
+                                                .flex_1()
                                                 .cursor(CursorStyle::PointingHand)
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(move |app, _, _, cx| {
                                                         if let Some(ModalState::CreateProject {
-                                                            sub_entries,
+                                                            wt,
                                                             ..
                                                         }) = &mut app.modal
                                                         {
-                                                            for item in sub_entries.iter_mut() {
-                                                                if fq_all.is_empty()
-                                                                    || item
-                                                                        .spec
-                                                                        .name
-                                                                        .to_lowercase()
-                                                                        .contains(&fq_all)
-                                                                {
-                                                                    item.selected = true;
-                                                                }
+                                                            if let Some(r) = wt.rows.get_mut(ri) {
+                                                                r.selected = !r.selected;
                                                             }
                                                         }
                                                         cx.notify();
                                                     }),
                                                 )
-                                                .child("全选"),
+                                                .child(
+                                                    div()
+                                                        .w(px(14.0))
+                                                        .h(px(14.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(px(3.0))
+                                                        .flex_shrink_0()
+                                                        .border_1()
+                                                        .border_color(if is_sel {
+                                                            p.accent
+                                                        } else {
+                                                            p.border_strong
+                                                        })
+                                                        .bg(if is_sel {
+                                                            p.accent
+                                                        } else {
+                                                            p.bg_sidebar
+                                                        })
+                                                        .when(is_sel, |this| {
+                                                            this.child(ui_icon(
+                                                                UiIcon::Check,
+                                                                10.0,
+                                                                p.bg_canvas,
+                                                            ))
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(crate::theme::ui_px(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(if is_sel {
+                                                            p.text_primary
+                                                        } else {
+                                                            p.text_muted
+                                                        })
+                                                        .truncate()
+                                                        .child(row.info.name.clone()),
+                                                )
+                                                .when(
+                                                    is_git && !row.info.source_branch.is_empty(),
+                                                    |this| {
+                                                        this.child(
+                                                            div()
+                                                                .px_1()
+                                                                .rounded(px(3.0))
+                                                                .bg(p.bg_elevated)
+                                                                .text_size(crate::theme::ui_px(9.0))
+                                                                .text_color(p.text_muted)
+                                                                .flex_shrink_0()
+                                                                .child(format!(
+                                                                    "当前: {}",
+                                                                    row.info.source_branch
+                                                                )),
+                                                        )
+                                                    },
+                                                )
+                                                .when(row.info.has_submodules, |this| {
+                                                    this.child(
+                                                        div()
+                                                            .px_1()
+                                                            .rounded(px(3.0))
+                                                            .bg(p.bg_elevated)
+                                                            .text_size(crate::theme::ui_px(9.0))
+                                                            .text_color(p.text_secondary)
+                                                            .flex_shrink_0()
+                                                            .child("子模块"),
+                                                    )
+                                                }),
                                         )
-                                        .when(has_git_any, |this| {
-                                            this.child(
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .flex_shrink_0()
+                                                .when(is_sel && is_git && !ref_only, |this| {
+                                                    this.child(
+                                                        div()
+                                                            .id(("wt-base-btn", ri))
+                                                            .px_1p5()
+                                                            .py(px(2.0))
+                                                            .rounded(px(4.0))
+                                                            .cursor(CursorStyle::PointingHand)
+                                                            .bg(if picking {
+                                                                p.accent_bg
+                                                            } else {
+                                                                p.bg_elevated
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if picking {
+                                                                p.accent
+                                                            } else {
+                                                                p.border
+                                                            })
+                                                            .text_size(crate::theme::ui_px(9.5))
+                                                            .text_color(p.accent)
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |app, _, _, cx| {
+                                                                    if let Some(
+                                                                        ModalState::CreateProject {
+                                                                            wt,
+                                                                            ..
+                                                                        },
+                                                                    ) = &mut app.modal
+                                                                    {
+                                                                        for (idx, item) in wt
+                                                                            .rows
+                                                                            .iter_mut()
+                                                                            .enumerate()
+                                                                        {
+                                                                            if idx == ri {
+                                                                                item.picking_base =
+                                                                                    !item.picking_base;
+                                                                            } else {
+                                                                                item.picking_base =
+                                                                                    false;
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    cx.notify();
+                                                                }),
+                                                            )
+                                                            .child(format!(
+                                                                "源分支: {} ▾",
+                                                                if row.base_ref.is_empty() {
+                                                                    "HEAD"
+                                                                } else {
+                                                                    row.base_ref.as_str()
+                                                                }
+                                                            )),
+                                                    )
+                                                })
+                                                .when(is_sel && is_git, |this| {
+                                                    this.child(
+                                                        div()
+                                                            .id(("wt-ref-toggle", ri))
+                                                            .px_1p5()
+                                                            .py(px(2.0))
+                                                            .rounded(px(4.0))
+                                                            .cursor(CursorStyle::PointingHand)
+                                                            .bg(p.bg_elevated)
+                                                            .border_1()
+                                                            .border_color(p.border)
+                                                            .text_size(crate::theme::ui_px(9.5))
+                                                            .text_color(if ref_only {
+                                                                p.text_muted
+                                                            } else {
+                                                                p.text_secondary
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |app, _, _, cx| {
+                                                                    if let Some(
+                                                                        ModalState::CreateProject {
+                                                                            wt,
+                                                                            ..
+                                                                        },
+                                                                    ) = &mut app.modal
+                                                                    {
+                                                                        if let Some(r) =
+                                                                            wt.rows.get_mut(ri)
+                                                                        {
+                                                                            r.reference_only =
+                                                                                !r.reference_only;
+                                                                            r.picking_base = false;
+                                                                        }
+                                                                    }
+                                                                    cx.notify();
+                                                                }),
+                                                            )
+                                                            .child(if ref_only {
+                                                                "仅关联原仓"
+                                                            } else {
+                                                                "建工作树"
+                                                            }),
+                                                    )
+                                                }),
+                                        ),
+                                );
+
+                            if let Some((status_txt, status_col)) = match_status {
+                                row_card = row_card.child(
+                                    div()
+                                        .pl(px(20.0))
+                                        .text_size(crate::theme::ui_px(9.5))
+                                        .text_color(status_col)
+                                        .child(status_txt),
+                                );
+                            }
+
+                            // Inline expandable base branch picker for this repo (local + remote branches)
+                            if is_sel && is_git && !ref_only && picking {
+                                let base_cands = row.all_base_candidates();
+                                let mut picker = div()
+                                    .ml(px(18.0))
+                                    .p_1p5()
+                                    .rounded(px(5.0))
+                                    .bg(p.bg_sidebar)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1();
+                                for (bi, (cand_br, is_rem)) in
+                                    base_cands.into_iter().take(16).enumerate()
+                                {
+                                    let active_b = row.base_ref == cand_br;
+                                    let chosen = cand_br.clone();
+                                    picker = picker.child(
+                                        div()
+                                            .id(("wt-pick-base", ri * 100 + bi))
+                                            .px_1p5()
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .bg(if active_b {
+                                                p.accent_bg
+                                            } else {
+                                                p.bg_canvas
+                                            })
+                                            .border_1()
+                                            .border_color(if active_b {
+                                                p.accent
+                                            } else {
+                                                p.border
+                                            })
+                                            .text_size(crate::theme::ui_px(9.5))
+                                            .text_color(if active_b {
+                                                p.accent
+                                            } else if is_rem {
+                                                p.text_secondary
+                                            } else {
+                                                p.text_primary
+                                            })
+                                            .hover(move |s| s.bg(p.bg_hover))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |app, _, _, cx| {
+                                                    if let Some(ModalState::CreateProject {
+                                                        wt,
+                                                        ..
+                                                    }) = &mut app.modal
+                                                    {
+                                                        if let Some(r) = wt.rows.get_mut(ri) {
+                                                            r.base_ref = chosen.clone();
+                                                            r.picking_base = false;
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(if is_rem {
+                                                format!("远端 {cand_br}")
+                                            } else {
+                                                cand_br
+                                            }),
+                                    );
+                                }
+                                row_card = row_card.child(picker);
+                            }
+
+                            list_col = list_col.child(row_card);
+                        }
+                        repo_box = repo_box.child(list_col);
+                        body = body.child(repo_box);
+                    } else {
+                        body = body.child(
+                            div()
+                                .p_3()
+                                .rounded(px(8.0))
+                                .bg(p.bg_sidebar)
+                                .border_1()
+                                .border_color(p.border)
+                                .text_size(crate::theme::ui_px(11.0))
+                                .text_color(p.text_muted)
+                                .child("请在上方复用已有项目，或点击「选择源目录 / + 追加仓库」加载 Git 仓库。支持纯本地无远端仓库与多仓自由组合。"),
+                        );
+                    }
+
+                    // 5. Optional Submodule & Shared-dir checkboxes
+                    body = body
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .id("wt-toggle-submodules")
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .cursor(CursorStyle::PointingHand)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|app, _, _, cx| {
+                                                if let Some(ModalState::CreateProject {
+                                                    wt, ..
+                                                }) = &mut app.modal
+                                                {
+                                                    wt.init_submodules = !wt.init_submodules;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(14.0))
+                                                .h(px(14.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(3.0))
+                                                .border_1()
+                                                .border_color(if wt_init_submodules {
+                                                    p.accent
+                                                } else {
+                                                    p.border_strong
+                                                })
+                                                .bg(if wt_init_submodules {
+                                                    p.accent
+                                                } else {
+                                                    p.bg_canvas
+                                                })
+                                                .when(wt_init_submodules, |this| {
+                                                    this.child(ui_icon(
+                                                        UiIcon::Check,
+                                                        10.0,
+                                                        p.bg_canvas,
+                                                    ))
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(crate::theme::ui_px(11.0))
+                                                .text_color(p.text_primary)
+                                                .child("自动初始化 Git 子模块"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("wt-toggle-shared")
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .cursor(CursorStyle::PointingHand)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|app, _, _, cx| {
+                                                if let Some(ModalState::CreateProject {
+                                                    wt, ..
+                                                }) = &mut app.modal
+                                                {
+                                                    wt.link_shared = !wt.link_shared;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(14.0))
+                                                .h(px(14.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(3.0))
+                                                .border_1()
+                                                .border_color(if wt_link_shared {
+                                                    p.accent
+                                                } else {
+                                                    p.border_strong
+                                                })
+                                                .bg(if wt_link_shared {
+                                                    p.accent
+                                                } else {
+                                                    p.bg_canvas
+                                                })
+                                                .when(wt_link_shared, |this| {
+                                                    this.child(ui_icon(
+                                                        UiIcon::Check,
+                                                        10.0,
+                                                        p.bg_canvas,
+                                                    ))
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(crate::theme::ui_px(11.0))
+                                                .text_color(p.text_primary)
+                                                .child("软链复用主仓依赖缓存 (.venv / node_modules)"),
+                                        ),
+                                ),
+                        )
+                        .when(!wt_status_note.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .text_size(crate::theme::ui_px(10.5))
+                                    .text_color(p.text_muted)
+                                    .child(wt_status_note.clone()),
+                            )
+                        })
+                        .when(!wt_error_note.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(6.0))
+                                    .bg(p.danger_bg)
+                                    .border_1()
+                                    .border_color(p.danger)
+                                    .text_size(crate::theme::ui_px(11.0))
+                                    .text_color(p.danger)
+                                    .child(wt_error_note.clone()),
+                            )
+                        });
+                } else {
+                    body = body
+                        .child(field_label(
+                            if is_import_mode {
+                                "项目显示名称"
+                            } else {
+                                "项目名称"
+                            },
+                            p,
+                        ))
+                        .child(name_in.clone());
+
+                    if let Some(ref existing_dir) = import_dir_owned {
+                        let field_h = crate::theme::ui_input_h();
+                        body = body
+                            .child(field_label("项目目录", p))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .h(field_h)
+                                    .min_h(field_h)
+                                    .flex_shrink_0()
+                                    .px_2p5()
+                                    .rounded(px(6.0))
+                                    .bg(p.bg_sidebar)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .child(ui_icon(UiIcon::Folder, 13.0, p.text_muted))
+                                    .child(
+                                        div()
+                                            .font_family(SharedString::from("Menlo"))
+                                            .text_size(crate::theme::ui_px(11.5))
+                                            .text_color(p.text_secondary)
+                                            .truncate()
+                                            .child(existing_dir.clone()),
+                                    ),
+                            );
+                    } else {
+                        let field_h = crate::theme::ui_input_h();
+                        body = body
+                            .child(field_label("所在目录", p))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .gap_1p5()
+                                    .child(div().flex_1().min_w_0().child(parent_in.clone()))
+                                    .child(
+                                        div()
+                                            .id("cp-browse-parent")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .h(field_h)
+                                            .min_h(field_h)
+                                            .px_2p5()
+                                            .rounded(px(6.0))
+                                            .bg(p.bg_sidebar)
+                                            .border_1()
+                                            .border_color(p.border_strong)
+                                            .text_size(crate::theme::ui_px(11.5))
+                                            .text_color(p.text_primary)
+                                            .cursor(CursorStyle::PointingHand)
+                                            .hover(move |s| s.bg(p.bg_hover))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |_, _, _, cx| {
+                                                    let target_field = parent_for_browse.clone();
+                                                    let rx = cx.prompt_for_paths(
+                                                        gpui::PathPromptOptions {
+                                                            files: false,
+                                                            directories: true,
+                                                            multiple: false,
+                                                            prompt: None,
+                                                        },
+                                                    );
+                                                    cx.spawn(async move |this, cx| {
+                                                        if let Ok(Ok(Some(paths))) = rx.await {
+                                                            if let Some(dir) =
+                                                                paths.into_iter().next()
+                                                            {
+                                                                let s = dir
+                                                                    .to_string_lossy()
+                                                                    .to_string();
+                                                                let _ = this.update(cx, |_, cx| {
+                                                                    target_field.update(
+                                                                        cx,
+                                                                        |f, cx| {
+                                                                            f.set_text(s, cx);
+                                                                        },
+                                                                    );
+                                                                    cx.notify();
+                                                                });
+                                                            }
+                                                        }
+                                                    })
+                                                    .detach();
+                                                }),
+                                            )
+                                            .child("浏览"),
+                                    ),
+                            );
+
+                        if !dir_candidates.is_empty() {
+                            let mut cand_list = div()
+                                .id("cp-parent-cand-scroll")
+                                .flex()
+                                .flex_col()
+                                .max_h(px(96.0))
+                                .overflow_y_scroll()
+                                .rounded(px(6.0))
+                                .bg(p.bg_sidebar)
+                                .border_1()
+                                .border_color(p.border)
+                                .p_1()
+                                .gap_0p5();
+                            for (ci, cand) in dir_candidates.into_iter().enumerate() {
+                                let cand_apply = cand.clone();
+                                let p_click = parent_in.clone();
+                                cand_list = cand_list.child(
+                                    div()
+                                        .id(("cp-cand", ci))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_2()
+                                        .py(px(2.5))
+                                        .rounded(px(4.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(move |s| s.bg(p.bg_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |_, _, _, cx| {
+                                                p_click.update(cx, |f, cx| {
+                                                    f.set_text(cand_apply.clone(), cx)
+                                                });
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(ui_icon(UiIcon::Folder, 11.5, p.text_muted))
+                                        .child(
+                                            div()
+                                                .font_family(SharedString::from("Menlo"))
+                                                .text_size(crate::theme::ui_px(10.5))
+                                                .text_color(p.text_primary)
+                                                .truncate()
+                                                .child(cand),
+                                        ),
+                                );
+                            }
+                            body = body.child(cand_list);
+                        }
+
+                        body = body.child(
+                            div()
+                                .id("cp-toggle-git")
+                                .mt_1()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .cursor(CursorStyle::PointingHand)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        if let Some(ModalState::CreateProject {
+                                            init_git, ..
+                                        }) = &mut app.modal
+                                        {
+                                            *init_git = !*init_git;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(15.0))
+                                        .h(px(15.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(if do_git {
+                                            p.accent
+                                        } else {
+                                            p.border_strong
+                                        })
+                                        .bg(if do_git { p.accent } else { p.bg_canvas })
+                                        .when(do_git, |this| {
+                                            this.child(ui_icon(UiIcon::Check, 11.0, p.bg_canvas))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::ui_px(12.0))
+                                        .text_color(p.text_primary)
+                                        .child("初始化 Git 仓库"),
+                                ),
+                        );
+                    }
+
+                    // Unified multi-select panel for child folders / sub-Git repositories
+                    if !do_git && !all_entries.is_empty() {
+                        let selected_count = all_entries.iter().filter(|e| e.selected).count();
+                        let total_count = all_entries.len();
+                        let has_git_any = all_entries.iter().any(|e| e.spec.is_git);
+                        let fq_all = filter_q.clone();
+                        let fq_git = filter_q.clone();
+
+                        let mut sub_box = div()
+                            .mt_1()
+                            .p_2p5()
+                            .rounded(px(8.0))
+                            .bg(p.bg_sidebar)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(crate::theme::ui_px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child(format!(
+                                                "关联子仓库 / 子目录 (已选 {selected_count} / {total_count})"
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_size(crate::theme::ui_px(10.5))
+                                            .child(
                                                 div()
-                                                    .id("cp-sub-git-only")
-                                                    .text_color(p.text_secondary)
+                                                    .id("cp-sub-all")
+                                                    .text_color(p.accent)
                                                     .cursor(CursorStyle::PointingHand)
                                                     .on_mouse_down(
                                                         MouseButton::Left,
@@ -1023,210 +2297,264 @@ impl WorkspaceApp {
                                                             ) = &mut app.modal
                                                             {
                                                                 for item in sub_entries.iter_mut() {
-                                                                    if fq_git.is_empty()
+                                                                    if fq_all.is_empty()
                                                                         || item
                                                                             .spec
                                                                             .name
                                                                             .to_lowercase()
-                                                                            .contains(&fq_git)
+                                                                            .contains(&fq_all)
                                                                     {
-                                                                        item.selected =
-                                                                            item.spec.is_git;
+                                                                        item.selected = true;
                                                                     }
                                                                 }
                                                             }
                                                             cx.notify();
                                                         }),
                                                     )
-                                                    .child("仅 Git 仓"),
+                                                    .child("全选"),
                                             )
-                                        })
-                                        .child(
-                                            div()
-                                                .id("cp-sub-none")
-                                                .text_color(p.text_muted)
-                                                .cursor(CursorStyle::PointingHand)
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|app, _, _, cx| {
-                                                        if let Some(ModalState::CreateProject {
-                                                            sub_entries,
-                                                            ..
-                                                        }) = &mut app.modal
-                                                        {
-                                                            for item in sub_entries.iter_mut() {
-                                                                item.selected = false;
-                                                            }
-                                                        }
-                                                        cx.notify();
-                                                    }),
+                                            .when(has_git_any, |this| {
+                                                this.child(
+                                                    div()
+                                                        .id("cp-sub-git-only")
+                                                        .text_color(p.text_secondary)
+                                                        .cursor(CursorStyle::PointingHand)
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |app, _, _, cx| {
+                                                                if let Some(
+                                                                    ModalState::CreateProject {
+                                                                        sub_entries,
+                                                                        ..
+                                                                    },
+                                                                ) = &mut app.modal
+                                                                {
+                                                                    for item in
+                                                                        sub_entries.iter_mut()
+                                                                    {
+                                                                        if fq_git.is_empty()
+                                                                            || item
+                                                                                .spec
+                                                                                .name
+                                                                                .to_lowercase()
+                                                                                .contains(&fq_git)
+                                                                        {
+                                                                            item.selected =
+                                                                                item.spec.is_git;
+                                                                        }
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child("仅 Git 仓"),
                                                 )
-                                                .child("清空"),
-                                        ),
-                                ),
-                        );
+                                            })
+                                            .child(
+                                                div()
+                                                    .id("cp-sub-none")
+                                                    .text_color(p.text_muted)
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|app, _, _, cx| {
+                                                            if let Some(
+                                                                ModalState::CreateProject {
+                                                                    sub_entries,
+                                                                    ..
+                                                                },
+                                                            ) = &mut app.modal
+                                                            {
+                                                                for item in sub_entries.iter_mut() {
+                                                                    item.selected = false;
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child("清空"),
+                                            ),
+                                    ),
+                            );
 
-                    if !is_import_mode && !scanned_label.is_empty() {
-                        sub_box = sub_box.child(
-                            div()
-                                .text_size(crate::theme::ui_px(10.0))
-                                .text_color(p.text_muted)
-                                .truncate()
-                                .child(format!(
-                                    "可选勾选 {} 下的子仓库或子目录（留空则创建纯独立目录）",
-                                    crate::workspace::statusbar::compact_home_path(&scanned_label)
-                                )),
-                        );
-                    }
-
-                    if total_count > 5 {
-                        sub_box = sub_box.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .px_2()
-                                .py(px(3.0))
-                                .rounded(px(5.0))
-                                .bg(p.bg_canvas)
-                                .border_1()
-                                .border_color(p.border)
-                                .child(ui_icon(UiIcon::Search, 12.0, p.text_muted))
-                                .child(div().flex_1().min_w_0().child(filter_in)),
-                        );
-                    }
-
-                    let mut rows_col = div()
-                        .id("cp-sub-list-scroll")
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .max_h(px(176.0))
-                        .overflow_y_scroll();
-
-                    for (si, item) in all_entries.iter().enumerate() {
-                        if !filter_q.is_empty()
-                            && !item.spec.name.to_lowercase().contains(&filter_q)
-                        {
-                            continue;
-                        }
-                        let is_sel = item.selected;
-                        let is_git = item.spec.is_git;
-                        let badge_txt = if is_git {
-                            format!("⎇ {}", item.spec.base_branch)
-                        } else {
-                            "目录".to_string()
-                        };
-                        rows_col = rows_col.child(
-                            div()
-                                .id(("cp-sub-row", si))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_1p5()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(5.0))
-                                .cursor(CursorStyle::PointingHand)
-                                .bg(if is_sel {
-                                    p.bg_canvas
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .border_1()
-                                .border_color(if is_sel { p.border_strong } else { p.border })
-                                .hover(move |s| s.bg(p.bg_hover))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |app, _, _, cx| {
-                                        if let Some(ModalState::CreateProject {
-                                            sub_entries, ..
-                                        }) = &mut app.modal
-                                        {
-                                            if let Some(t) = sub_entries.get_mut(si) {
-                                                t.selected = !t.selected;
-                                            }
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            div()
-                                                .w(px(14.0))
-                                                .h(px(14.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded(px(3.0))
-                                                .flex_shrink_0()
-                                                .border_1()
-                                                .border_color(if is_sel {
-                                                    p.accent
-                                                } else {
-                                                    p.border_strong
-                                                })
-                                                .bg(if is_sel { p.accent } else { p.bg_canvas })
-                                                .when(is_sel, |this| {
-                                                    this.child(ui_icon(
-                                                        UiIcon::Check,
-                                                        10.0,
-                                                        p.bg_canvas,
-                                                    ))
-                                                }),
+                        if !is_import_mode && !scanned_label.is_empty() {
+                            sub_box = sub_box.child(
+                                div()
+                                    .text_size(crate::theme::ui_px(10.0))
+                                    .text_color(p.text_muted)
+                                    .truncate()
+                                    .child(format!(
+                                        "可选勾选 {} 下的子仓库或子目录（留空则创建纯独立目录）",
+                                        crate::workspace::statusbar::compact_home_path(
+                                            &scanned_label
                                         )
-                                        .child(
-                                            div()
-                                                .text_size(crate::theme::ui_px(11.5))
-                                                .text_color(if is_sel {
-                                                    p.text_primary
-                                                } else {
-                                                    p.text_secondary
-                                                })
-                                                .truncate()
-                                                .child(item.spec.name.clone()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .px_1()
-                                        .rounded(px(3.0))
-                                        .bg(p.bg_elevated)
-                                        .text_size(crate::theme::ui_px(9.5))
-                                        .text_color(if is_git {
-                                            p.accent
-                                        } else {
-                                            p.text_muted
-                                        })
-                                        .flex_shrink_0()
-                                        .child(badge_txt),
-                                ),
-                        );
+                                    )),
+                            );
+                        }
+
+                        if total_count > 5 {
+                            sub_box = sub_box.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(p.bg_canvas)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .child(ui_icon(UiIcon::Search, 12.0, p.text_muted))
+                                    .child(div().flex_1().min_w_0().child(filter_in)),
+                            );
+                        }
+
+                        let mut rows_col = div()
+                            .id("cp-sub-list-scroll")
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .max_h(px(176.0))
+                            .overflow_y_scroll();
+
+                        for (si, item) in all_entries.iter().enumerate() {
+                            if !filter_q.is_empty()
+                                && !item.spec.name.to_lowercase().contains(&filter_q)
+                            {
+                                continue;
+                            }
+                            let is_sel = item.selected;
+                            let is_git = item.spec.is_git;
+                            let badge_txt = if is_git {
+                                format!("⎇ {}", item.spec.base_branch)
+                            } else {
+                                "目录".to_string()
+                            };
+                            rows_col = rows_col.child(
+                                div()
+                                    .id(("cp-sub-row", si))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1p5()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(5.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(if is_sel {
+                                        p.bg_canvas
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .border_1()
+                                    .border_color(if is_sel { p.border_strong } else { p.border })
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            if let Some(ModalState::CreateProject {
+                                                sub_entries,
+                                                ..
+                                            }) = &mut app.modal
+                                            {
+                                                if let Some(t) = sub_entries.get_mut(si) {
+                                                    t.selected = !t.selected;
+                                                }
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .w(px(14.0))
+                                                    .h(px(14.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(3.0))
+                                                    .flex_shrink_0()
+                                                    .border_1()
+                                                    .border_color(if is_sel {
+                                                        p.accent
+                                                    } else {
+                                                        p.border_strong
+                                                    })
+                                                    .bg(if is_sel {
+                                                        p.accent
+                                                    } else {
+                                                        p.bg_canvas
+                                                    })
+                                                    .when(is_sel, |this| {
+                                                        this.child(ui_icon(
+                                                            UiIcon::Check,
+                                                            10.0,
+                                                            p.bg_canvas,
+                                                        ))
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(crate::theme::ui_px(11.5))
+                                                    .text_color(if is_sel {
+                                                        p.text_primary
+                                                    } else {
+                                                        p.text_secondary
+                                                    })
+                                                    .truncate()
+                                                    .child(item.spec.name.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1()
+                                            .rounded(px(3.0))
+                                            .bg(p.bg_elevated)
+                                            .text_size(crate::theme::ui_px(9.5))
+                                            .text_color(if is_git {
+                                                p.accent
+                                            } else {
+                                                p.text_muted
+                                            })
+                                            .flex_shrink_0()
+                                            .child(badge_txt),
+                                    ),
+                            );
+                        }
+                        sub_box = sub_box.child(rows_col);
+                        body = body.child(sub_box);
                     }
-                    sub_box = sub_box.child(rows_col);
-                    body = body.child(sub_box);
                 }
 
-                let modal_title = if is_import_mode {
+                let modal_title = if is_wt_mode {
+                    "新建项目 · Git Worktree"
+                } else if is_import_mode {
                     "添加项目目录"
                 } else {
                     "新建项目"
                 };
-                let submit_label = if is_import_mode {
+                let submit_label = if is_wt_mode {
+                    if wt_creating {
+                        "创建中..."
+                    } else {
+                        "创建 Worktree 项目"
+                    }
+                } else if is_import_mode {
                     "添加项目"
                 } else {
                     "创建项目"
                 };
+                let modal_w = if is_wt_mode { 620.0 } else { 520.0 };
 
                 modal_shell(
                     modal_title,
-                    520.0,
+                    modal_w,
                     p,
                     cx,
                     body,
@@ -1235,8 +2563,16 @@ impl WorkspaceApp {
                         .px_3()
                         .py_1p5()
                         .rounded(px(6.0))
-                        .bg(p.accent)
-                        .text_color(p.bg_canvas)
+                        .bg(if wt_creating {
+                            p.bg_active
+                        } else {
+                            p.accent
+                        })
+                        .text_color(if wt_creating {
+                            p.text_muted
+                        } else {
+                            p.bg_canvas
+                        })
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor(CursorStyle::PointingHand)
                         .on_mouse_down(
@@ -1245,6 +2581,10 @@ impl WorkspaceApp {
                                 let name = name_in.read(cx).text().trim().to_string();
                                 let parent_raw =
                                     expand_tilde_path(parent_in.read(cx).text().trim());
+                                if is_wt_mode {
+                                    app.submit_worktree_project_from_modal(name, parent_raw, cx);
+                                    return;
+                                }
                                 let (import_opt, should_git, selected_specs) = match &app.modal {
                                     Some(ModalState::CreateProject {
                                         import_dir,

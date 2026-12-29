@@ -107,13 +107,16 @@ open ~/Applications/Hive.app
 
 > **Stable Local Code Signing**: `scripts/build-macos-app.sh` automatically invokes `scripts/ensure-macos-signing-cert.sh` on local macOS machines to create/reuse a persistent signing identity (`Hive Local Code Signing`) in your login keychain so macOS TCC folder permissions remain intact across rebuilds and lossless updates.
 
-#### Publishing an Official Release (Maintainers)
+#### Release Cadence & Publishing (Maintainers)
 
-GitHub Actions (`.github/workflows/release.yml`) automatically cross-compiles all 6 CLI targets, packages `Hive-Desktop-<version>-macos-arm64.dmg` & `.zip`, generates `checksums.txt`, and publishes a GitHub Release whenever a `v*` tag is pushed:
+Ordinary commits pushed to `main` only run CI checks and **never** trigger a release automatically. Official GitHub Releases (`.github/workflows/release.yml`) are built on two controlled triggers:
+
+1. **Weekly Scheduled Release**: Every **Thursday at 17:00 (UTC+8)** (`09:00 UTC`), GitHub Actions checks if `main` has new commits since the latest `v*` tag. If there are new commits, it automatically bumps the patch version, tags `main`, builds all 6 CLI targets + macOS `Hive-Desktop-<version>-macos-arm64.dmg` & `.zip` + `checksums.txt`, and publishes a GitHub Release; if there are no new commits, the run skips cleanly.
+2. **On-Demand Manual Release**: Trigger **Actions → Release → Run workflow** (choosing `patch` / `minor` / `major`, or entering an explicit `vX.Y.Z` tag), or push a new annotated tag:
 
 ```bash
-git tag -a v0.3.0 -m "Release v0.3.0"
-git push origin v0.3.0
+git tag -a v0.3.1 -m "Release v0.3.1"
+git push origin v0.3.1
 ```
 
 ---

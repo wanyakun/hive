@@ -103,13 +103,16 @@ open ~/Applications/Hive.app
 
 > **本机固定签名证书**：`scripts/build-macos-app.sh` 在本机开发构建时会自动调用 `scripts/ensure-macos-signing-cert.sh`，在登录钥匙串生成或复用持久签名身份 `Hive Local Code Signing`，确保后续重编与无损热更新时 macOS 文件夹权限（TCC）不丢失、不重弹授权框。
 
-#### 发布正式版本（维护者）
+#### 发版节奏与维护者发布说明
 
-仓库已内置 GitHub Actions 自动发版流水线（`.github/workflows/release.yml`）。推送任意 `v*` 标签后会自动完成 6 平台 CLI 交叉编译、macOS `Hive.app` 打包（`.dmg` + `.zip`）、SHA-256 `checksums.txt` 生成并发布至 GitHub Releases：
+日常提交推送至 `main` 分支仅触发 CI 单元测试与编译校验，**不会自动发版**。正式 GitHub Release（`.github/workflows/release.yml`）仅在以下两种方式下触发：
+
+1. **每周四定时自动发版**：每周四 **17:00（北京时间 / UTC 09:00）**自动检查 `main` 自上一个 `v*` 标签以来是否有新提交；若有新提交则自动递增补丁版本号并打 Tag，完成 6 平台 CLI、macOS `.dmg` / `.zip` 与 `checksums.txt` 构建发布；若本周无新提交则自动跳过、绝不空发版本。
+2. **按需手动发版**：在 GitHub **Actions → Release → Run workflow** 中按需选择 `patch` / `minor` / `major`（或填写明确版本号 `vX.Y.Z`）立即发版，也可在本地推送新的 `v*` 标签触发：
 
 ```bash
-git tag -a v0.3.0 -m "Release v0.3.0"
-git push origin v0.3.0
+git tag -a v0.3.1 -m "Release v0.3.1"
+git push origin v0.3.1
 ```
 
 ---

@@ -869,6 +869,87 @@ func (m *BoardModel) applyAndPersistThemeCmd(themeID string) tea.Cmd {
 	}
 }
 
+type addProjBranchesLoadedMsg struct {
+	infos []worktree.RepoBranchInfo
+	err   error
+}
+
+func summarizeRepoBranchInfos(infos []worktree.RepoBranchInfo) string {
+	if len(infos) == 0 {
+		return "未发现 Git 仓库"
+	}
+	var parts []string
+	for _, info := range infos {
+		if !info.IsGit {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s(%s)", info.Name, info.SourceBranch))
+	}
+	if len(parts) == 0 {
+		return "目标目录下无 Git 仓库"
+	}
+	return fmt.Sprintf("发现 %d 个仓库: %s", len(parts), strings.Join(parts, ", "))
+}
+
+func (m *BoardModel) inspectAddProjBranchesCmd(rawSrc string, fetchRemote bool) tea.Cmd {
+	return func() tea.Msg {
+		expanded := worktree.ExpandSourceRepoDirs([]string{expandUserHomePath(rawSrc)})
+		infos, err := worktree.InspectRepoBranches(expanded, fetchRemote)
+		return addProjBranchesLoadedMsg{infos: infos, err: err}
+	}
+}
+
+func (m *BoardModel) createWorktreeProjectCmd(rawSrc, name, rawParent, action, targetBranch, baseRef string) tea.Cmd {
+	return func() tea.Msg {
+		srcPath := expandUserHomePath(rawSrc)
+		parentPath := expandUserHomePath(rawParent)
+		expanded := worktree.ExpandSourceRepoDirs([]string{srcPath})
+		if len(expanded) == 0 {
+			return projectsUpdatedMsg{err: fmt.Errorf("源目录 %s 下未找到有效仓库", srcPath)}
+		}
+		plans := make([]worktree.RepoWorktreePlan, 0, len(expanded))
+		for _, d := range expanded {
+			plans = append(plans, worktree.RepoWorktreePlan{
+				SourcePath:   d,
+				Action:       action,
+				BaseRef:      baseRef,
+				TargetBranch: targetBranch,
+			})
+		}
+		res, err := worktree.CreateWorktreeProject(worktree.CreateWorktreeProjectInput{
+			ProjectName:    name,
+			ParentDir:      parentPath,
+			Repos:          plans,
+			InitSubmodules: true,
+		})
+		if err != nil {
+			return projectsUpdatedMsg{err: err}
+		}
+		norm, list, aerr := AddProjectDir(res.ProjectRoot)
+		if aerr != nil {
+			return projectsUpdatedMsg{err: aerr}
+		}
+		return projectsUpdatedMsg{
+			projects: list,
+			addedDir: norm,
+			notice:   fmt.Sprintf("已创建 Worktree 项目 %s（分支 %s）", filepath.Base(norm), targetBranch),
+		}
+	}
+}
+
+func expandUserHomePath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "~" || strings.HasPrefix(s, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if s == "~" {
+				return home
+			}
+			return filepath.Join(home, s[2:])
+		}
+	}
+	return s
+}
+
 func (m *BoardModel) addProjectDirCmd(rawDir string) tea.Cmd {
 	return func() tea.Msg {
 		norm, list, err := AddProjectDir(rawDir)

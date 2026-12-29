@@ -331,3 +331,25 @@ type TerminalWakeEvent struct {
 	Prompt     string `json:"prompt"`
 	TS         int64  `json:"ts"`
 }
+
+type InspectRepoBranchesParams struct {
+	Dirs        []string `json:"dirs"`
+	FetchRemote bool     `json:"fetch_remote,omitempty"`
+}
+
+type CreateWorktreeProjectParams struct {
+	ProjectName    string             `json:"project_name"`
+	ParentDir      string             `json:"parent_dir"`
+	Repos          []RepoWorktreeSpec `json:"repos"`
+	InitSubmodules bool               `json:"init_submodules,omitempty"`
+	LinkShared     bool               `json:"link_shared,omitempty"`
+	SharedDirs     []string           `json:"shared_dirs,omitempty"`
+}
+
+type RepoWorktreeSpec struct {
+	Name         string `json:"name,omitempty"`
+	SourcePath   string `json:"source_path"`
+	Action       string `json:"action"` // "new_branch" | "checkout" | "reference"
+	BaseRef      string `json:"base_ref,omitempty"`
+	TargetBranch string `json:"target_branch,omitempty"`
+}

@@ -1,13 +1,26 @@
 name: Release
 
 on:
+  schedule:
+    # Weekly scheduled release: every Thursday at 17:00 UTC+8 (09:00 UTC).
+    # Automatically skips when main has no new commits since the latest v* tag.
+    - cron: "0 9 * * 4"
   push:
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
+      bump:
+        description: "SemVer bump when tag is omitted (patch / minor / major)"
+        required: false
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
       tag:
-        description: "Release tag (e.g. v0.3.0; defaults to current ref)"
+        description: "Explicit release tag (e.g. v0.4.0; optional)"
         required: false
         default: ""
 
@@ -19,35 +32,118 @@ jobs:
     name: Build CLI Archives
     runs-on: ubuntu-latest
     outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
         with:
-          go-version: "1.23"
+          fetch-depth: 0
 
       - name: Resolve release tag & version
         id: meta
         shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_BUMP: ${{ inputs.bump }}
         run: |
           set -euo pipefail
-          TAG="${INPUT_TAG}"
-          if [[ -z "${TAG}" ]]; then
+          git fetch --tags --force origin
+
+          latest_semver_tag() {
+            git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true
+          }
+
+          bump_semver() {
+            local base="$1"
+            local kind="$2"
+            if [[ -z "${base}" ]]; then
+              echo "v0.1.0"
+              return
+            fi
+            local stripped="${base#v}"
+            local major minor patch
+            IFS='.' read -r major minor patch <<< "${stripped}"
+            major="${major:-0}"
+            minor="${minor:-0}"
+            patch="${patch:-0}"
+            case "${kind}" in
+              major)
+                echo "v$((major + 1)).0.0"
+                ;;
+              minor)
+                echo "v${major}.$((minor + 1)).0"
+                ;;
+              *)
+                echo "v${major}.${minor}.$((patch + 1))"
+                ;;
+            esac
+          }
+
+          ensure_tag_pushed() {
+            local tag="$1"
+            if git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
+              echo "Using existing tag ${tag}"
+              return
+            fi
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${tag}" -m "Release ${tag}"
+            git push origin "${tag}"
+            echo "Created and pushed new tag ${tag}"
+          }
+
+          SHOULD_RELEASE="true"
+          TAG=""
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
             TAG="${GITHUB_REF_NAME}"
+            if [[ "${TAG}" != v* ]]; then
+              echo "Release tag must start with 'v' (got: ${TAG})" >&2
+              exit 1
+            fi
+          elif [[ "${GITHUB_EVENT_NAME}" == "schedule" ]]; then
+            LAST_TAG="$(latest_semver_tag)"
+            if [[ -n "${LAST_TAG}" ]]; then
+              COMMITS_SINCE="$(git rev-list --count "${LAST_TAG}..HEAD")"
+              if [[ "${COMMITS_SINCE}" == "0" ]]; then
+                echo "No new commits on main since ${LAST_TAG}; skipping weekly scheduled release."
+                SHOULD_RELEASE="false"
+              else
+                TAG="$(bump_semver "${LAST_TAG}" "patch")"
+                ensure_tag_pushed "${TAG}"
+              fi
+            else
+              TAG="v0.1.0"
+              ensure_tag_pushed "${TAG}"
+            fi
+          else
+            # workflow_dispatch (manual on-demand release)
+            if [[ -n "${INPUT_TAG}" ]]; then
+              TAG="${INPUT_TAG}"
+              if [[ "${TAG}" != v* ]]; then
+                echo "Release tag must start with 'v' (got: ${TAG})" >&2
+                exit 1
+              fi
+            else
+              LAST_TAG="$(latest_semver_tag)"
+              TAG="$(bump_semver "${LAST_TAG}" "${INPUT_BUMP:-patch}")"
+            fi
+            ensure_tag_pushed "${TAG}"
           fi
-          if [[ "${TAG}" != v* ]]; then
-            echo "Release tag must start with 'v' (got: ${TAG})" >&2
-            exit 1
-          fi
+
           VER="${TAG#v}"
+          echo "should_release=${SHOULD_RELEASE}" >> "${GITHUB_OUTPUT}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${VER}" >> "${GITHUB_OUTPUT}"
 
+      - uses: actions/setup-go@v5
+        if: steps.meta.outputs.should_release == 'true'
+        with:
+          go-version: "1.23"
+
       - name: Cross-compile and package hive CLI (6 platforms)
+        if: steps.meta.outputs.should_release == 'true'
         shell: bash
         env:
           TAG: ${{ steps.meta.outputs.tag }}
@@ -89,6 +185,7 @@ jobs:
           ls -lh dist/cli
 
       - uses: actions/upload-artifact@v4
+        if: steps.meta.outputs.should_release == 'true'
         with:
           name: cli-bundles
           path: dist/cli/*
@@ -97,8 +194,11 @@ jobs:
     name: Build macOS Desktop (arm64 DMG & ZIP)
     runs-on: macos-latest
     needs: build-cli
+    if: needs.build-cli.outputs.should_release == 'true'
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build-cli.outputs.tag }}
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -171,6 +271,7 @@ jobs:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
     needs: [build-cli, build-macos-desktop]
+    if: needs.build-cli.outputs.should_release == 'true'
     steps:
       - name: Download all release artifacts
         uses: actions/download-artifact@v4

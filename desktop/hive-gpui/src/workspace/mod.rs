@@ -39,9 +39,10 @@ use crate::fs_browser::{
 };
 use crate::llm_quota::{LlmQuotaSnapshot, fetch_all_llm_quotas};
 use crate::models::{
-    BoardPost, DiffLineComment, DiffViewMode, GitContext, ListeningPort, Member, NavRailMode,
-    ProjectGroup, QuickCommand, SavedSessionTabs, SavedTabDescriptor, Session, SessionStatus,
-    SettingsCategory, StreamEvent, SubRepoSpec, TurnEvent, WriteLease, add_diff_line_comment,
+    BoardPost, CreateProjectTabMode, CreateWorktreeProjectInput, DiffLineComment, DiffViewMode,
+    GitContext, ListeningPort, Member, NavRailMode, ProjectGroup, QuickCommand, RepoWorktreePlan,
+    SavedSessionTabs, SavedTabDescriptor, Session, SessionStatus, SettingsCategory, StreamEvent,
+    SubRepoSpec, TurnEvent, WorktreeBranchMode, WorktreeRepoRow, WriteLease, add_diff_line_comment,
     format_diff_review_markdown, group_diff_comments_by_file, remove_diff_line_comment,
     sort_members_for_display,
 };
@@ -511,6 +512,21 @@ pub struct SubRepoSelection {
     pub isolate_write: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct CreateProjectWorktreeState {
+    pub tab_mode: CreateProjectTabMode,
+    pub branch_mode: WorktreeBranchMode,
+    pub target_branch_input: Entity<TextField>,
+    pub source_label: String,
+    pub rows: Vec<WorktreeRepoRow>,
+    pub init_submodules: bool,
+    pub link_shared: bool,
+    pub fetching: bool,
+    pub creating: bool,
+    pub status_note: String,
+    pub error_note: String,
+}
+
 pub enum ModalState {
     CommandPalette {
         query: Entity<TextField>,
@@ -525,6 +541,7 @@ pub enum ModalState {
         scanned_dir: String,
         sub_entries: Vec<SubRepoSelection>,
         sub_filter_input: Entity<TextField>,
+        wt: CreateProjectWorktreeState,
     },
     NewSession {
         repo_root: String,
@@ -6570,6 +6587,20 @@ impl WorkspaceApp {
                 spec,
             })
             .collect();
+        let target_branch_input = cx.new(|cx| TextField::new("输入分支名称", p, cx));
+        let wt = CreateProjectWorktreeState {
+            tab_mode: CreateProjectTabMode::Standard,
+            branch_mode: WorktreeBranchMode::NewBranch,
+            target_branch_input,
+            source_label: String::new(),
+            rows: Vec::new(),
+            init_submodules: false,
+            link_shared: false,
+            fetching: false,
+            creating: false,
+            status_note: String::new(),
+            error_note: String::new(),
+        };
         self.open_modal(
             ModalState::CreateProject {
                 import_dir: Some(dir.clone()),
@@ -6579,6 +6610,7 @@ impl WorkspaceApp {
                 scanned_dir: dir,
                 sub_entries,
                 sub_filter_input,
+                wt,
             },
             cx,
         );
@@ -7275,6 +7307,20 @@ impl WorkspaceApp {
                 spec,
             })
             .collect();
+        let target_branch_input = cx.new(|cx| TextField::new("输入分支名称", p, cx));
+        let wt = CreateProjectWorktreeState {
+            tab_mode: CreateProjectTabMode::Standard,
+            branch_mode: WorktreeBranchMode::NewBranch,
+            target_branch_input,
+            source_label: String::new(),
+            rows: Vec::new(),
+            init_submodules: false,
+            link_shared: false,
+            fetching: false,
+            creating: false,
+            status_note: String::new(),
+            error_note: String::new(),
+        };
         let fh = name_input.read(cx).focus_handle(cx);
         window.focus(&fh, cx);
         self.open_modal(
@@ -7286,10 +7332,353 @@ impl WorkspaceApp {
                 scanned_dir: norm_parent,
                 sub_entries,
                 sub_filter_input,
+                wt,
             },
             cx,
         );
         self.pending_project_target_group_id = target_group_id;
+    }
+
+    /// Collects Git repository directories belonging to an existing Hive project (either a standalone
+    /// Git repo itself or all child Git repositories attached to a multi-repo project).
+    pub fn collect_project_source_git_dirs(&self, project_root: &str) -> Vec<String> {
+        let norm_root = std::fs::canonicalize(project_root)
+            .unwrap_or_else(|_| PathBuf::from(project_root))
+            .to_string_lossy()
+            .to_string();
+        let root_path = Path::new(&norm_root);
+        if root_path.join(".git").exists() {
+            return vec![norm_root];
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        fn push_if_dir(raw: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let p = std::fs::canonicalize(trimmed)
+                .unwrap_or_else(|_| PathBuf::from(trimmed))
+                .to_string_lossy()
+                .to_string();
+            if Path::new(&p).is_dir() && seen.insert(p.clone()) {
+                out.push(p);
+            }
+        }
+
+        if let Some(saved_subs) = self.prefs.project_sub_dirs.get(&norm_root) {
+            for p in saved_subs {
+                push_if_dir(p, &mut seen, &mut out);
+            }
+        }
+        for s in &self.sessions {
+            if paths_refer_same_dir(&s.repo_root, &norm_root) {
+                for sr in s.valid_sub_repos() {
+                    let p = if !sr.effective_path.trim().is_empty() {
+                        sr.effective_path.as_str()
+                    } else {
+                        sr.path.as_str()
+                    };
+                    push_if_dir(p, &mut seen, &mut out);
+                }
+            }
+        }
+        if out.is_empty() {
+            for entry in self.daemon.scan_child_entries(&norm_root) {
+                if entry.is_git {
+                    push_if_dir(&entry.path, &mut seen, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    /// Expands a chosen source directory (single Git repo or outer directory of child Git repos)
+    /// into concrete repository directories.
+    pub fn expand_worktree_source_dirs(&self, raw_dirs: &[String]) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for raw in raw_dirs {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = std::fs::canonicalize(trimmed)
+                .unwrap_or_else(|_| PathBuf::from(trimmed))
+                .to_string_lossy()
+                .to_string();
+            let p = Path::new(&norm);
+            if !p.is_dir() {
+                continue;
+            }
+            if p.join(".git").exists() {
+                if seen.insert(norm.clone()) {
+                    out.push(norm);
+                }
+                continue;
+            }
+            let children = self.daemon.scan_child_entries(&norm);
+            let mut added_git = false;
+            for ch in children {
+                if ch.is_git {
+                    let cn = std::fs::canonicalize(&ch.path)
+                        .unwrap_or_else(|_| PathBuf::from(&ch.path))
+                        .to_string_lossy()
+                        .to_string();
+                    if seen.insert(cn.clone()) {
+                        out.push(cn);
+                    }
+                    added_git = true;
+                }
+            }
+            if !added_git && seen.insert(norm.clone()) {
+                out.push(norm);
+            }
+        }
+        out
+    }
+
+    /// Asynchronously inspects local & remote branches for selected source repos inside the
+    /// CreateProject Worktree modal without blocking UI rendering.
+    pub fn load_worktree_sources_into_modal(
+        &mut self,
+        dirs: Vec<String>,
+        label: String,
+        append: bool,
+        fetch_remote: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let expanded = self.expand_worktree_source_dirs(&dirs);
+        if expanded.is_empty() {
+            if let Some(ModalState::CreateProject { wt, .. }) = &mut self.modal {
+                wt.error_note = "所选目录未包含有效的 Git 仓库".to_string();
+                wt.fetching = false;
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Some(ModalState::CreateProject { wt, .. }) = &mut self.modal {
+            wt.fetching = true;
+            wt.error_note.clear();
+            if !append && !label.is_empty() {
+                wt.source_label = label.clone();
+            }
+            wt.status_note = if fetch_remote {
+                format!("正在同步 {} 个源仓库的远端分支...", expanded.len())
+            } else {
+                format!("正在读取 {} 个源仓库的分支信息...", expanded.len())
+            };
+        }
+        cx.notify();
+
+        let daemon = self.daemon.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { daemon.inspect_repo_branches(&expanded, fetch_remote) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(ModalState::CreateProject { wt, .. }) = &mut app.modal {
+                    wt.fetching = false;
+                    match res {
+                        Ok(infos) => {
+                            let existing_by_path: HashMap<String, WorktreeRepoRow> = wt
+                                .rows
+                                .iter()
+                                .map(|r| (r.info.source_path.clone(), r.clone()))
+                                .collect();
+                            let mut next_rows = if append {
+                                wt.rows.clone()
+                            } else {
+                                Vec::new()
+                            };
+                            for info in infos {
+                                let key = info.source_path.clone();
+                                if let Some(prev) = existing_by_path.get(&key) {
+                                    let mut updated = WorktreeRepoRow::from_info(info);
+                                    updated.selected = prev.selected;
+                                    updated.reference_only = prev.reference_only;
+                                    if !prev.base_ref.trim().is_empty() {
+                                        updated.base_ref = prev.base_ref.clone();
+                                    }
+                                    if append {
+                                        if let Some(slot) = next_rows
+                                            .iter_mut()
+                                            .find(|r| r.info.source_path == key)
+                                        {
+                                            *slot = updated;
+                                        } else {
+                                            next_rows.push(updated);
+                                        }
+                                    } else {
+                                        next_rows.push(updated);
+                                    }
+                                } else {
+                                    next_rows.push(WorktreeRepoRow::from_info(info));
+                                }
+                            }
+                            let any_submodules = next_rows
+                                .iter()
+                                .any(|r| r.selected && r.info.has_submodules);
+                            if !append && any_submodules {
+                                wt.init_submodules = true;
+                            }
+                            let warn_count = next_rows
+                                .iter()
+                                .filter(|r| !r.info.fetch_warning.is_empty())
+                                .count();
+                            let git_count = next_rows.iter().filter(|r| r.info.is_git).count();
+                            let remote_count =
+                                next_rows.iter().filter(|r| r.info.has_remote).count();
+                            wt.rows = next_rows;
+                            wt.status_note = if warn_count > 0 {
+                                format!(
+                                    "已加载 {git_count} 个 Git 仓库（{remote_count} 个含远端，{warn_count} 个远端同步跳过/离线，可直接使用本地分支）"
+                                )
+                            } else if fetch_remote {
+                                format!(
+                                    "远端同步完成：已加载 {git_count} 个 Git 仓库（{remote_count} 个含远端）"
+                                )
+                            } else {
+                                format!(
+                                    "已加载 {git_count} 个 Git 仓库（{remote_count} 个含远端 · 默认以来源仓库当前分支为源分支）"
+                                )
+                            };
+                        }
+                        Err(err) => {
+                            wt.error_note = format!("读取仓库分支失败: {err}");
+                            wt.status_note.clear();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Asynchronously creates a single-repo or multi-repo Git Worktree project from the modal state.
+    pub fn submit_worktree_project_from_modal(
+        &mut self,
+        project_name: String,
+        parent_dir: String,
+        cx: &mut Context<Self>,
+    ) {
+        let name = project_name.trim().to_string();
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+        {
+            if let Some(ModalState::CreateProject { wt, .. }) = &mut self.modal {
+                wt.error_note = "请输入有效的项目名称".to_string();
+            }
+            cx.notify();
+            return;
+        }
+        let parent = parent_dir.trim().to_string();
+        if parent.is_empty() {
+            if let Some(ModalState::CreateProject { wt, .. }) = &mut self.modal {
+                wt.error_note = "请指定新项目的存放目录".to_string();
+            }
+            cx.notify();
+            return;
+        }
+
+        let input = match &mut self.modal {
+            Some(ModalState::CreateProject { wt, .. }) => {
+                if wt.creating {
+                    return;
+                }
+                let target_branch = wt.target_branch_input.read(cx).text().trim().to_string();
+                let selected_rows: Vec<&WorktreeRepoRow> =
+                    wt.rows.iter().filter(|r| r.selected).collect();
+                if selected_rows.is_empty() {
+                    wt.error_note = "请至少选择一个源仓库".to_string();
+                    cx.notify();
+                    return;
+                }
+                let has_worktree_repo = selected_rows
+                    .iter()
+                    .any(|r| r.info.is_git && !r.reference_only);
+                if has_worktree_repo && target_branch.is_empty() {
+                    wt.error_note = match wt.branch_mode {
+                        WorktreeBranchMode::NewBranch => "请输入要创建的新分支名称".to_string(),
+                        WorktreeBranchMode::CheckoutExisting => {
+                            "请选择或输入要检出的已有分支名称".to_string()
+                        }
+                    };
+                    cx.notify();
+                    return;
+                }
+
+                let action_str = match wt.branch_mode {
+                    WorktreeBranchMode::NewBranch => "new_branch",
+                    WorktreeBranchMode::CheckoutExisting => "checkout",
+                };
+                let repos: Vec<RepoWorktreePlan> = selected_rows
+                    .into_iter()
+                    .map(|r| {
+                        let action = if !r.info.is_git || r.reference_only {
+                            "reference".to_string()
+                        } else {
+                            action_str.to_string()
+                        };
+                        RepoWorktreePlan {
+                            name: r.info.name.clone(),
+                            source_path: r.info.source_path.clone(),
+                            action,
+                            base_ref: r.base_ref.trim().to_string(),
+                            target_branch: target_branch.clone(),
+                        }
+                    })
+                    .collect();
+
+                wt.creating = true;
+                wt.error_note.clear();
+                wt.status_note = format!("正在创建 Worktree 项目 {name}...");
+                CreateWorktreeProjectInput {
+                    project_name: name.clone(),
+                    parent_dir: parent,
+                    repos,
+                    init_submodules: wt.init_submodules,
+                    link_shared: wt.link_shared,
+                    shared_dirs: Vec::new(),
+                }
+            }
+            _ => return,
+        };
+        cx.notify();
+
+        let daemon = self.daemon.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { daemon.create_worktree_project(&input) })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(created) => {
+                    app.close_modal(cx);
+                    app.finalize_add_project(
+                        created.project_root,
+                        None,
+                        created.sub_repos,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    if let Some(ModalState::CreateProject { wt, .. }) = &mut app.modal {
+                        wt.creating = false;
+                        wt.status_note.clear();
+                        wt.error_note = format!("创建失败（已自动回滚）: {err}");
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn open_rename_project_modal(

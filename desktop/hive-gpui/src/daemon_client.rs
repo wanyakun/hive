@@ -13,9 +13,9 @@ use std::time::Duration;
 use std::os::unix::net::UnixStream;
 
 use crate::models::{
-    BoardPost, CreateSessionResult, GitCommitSummary, GitContext, GitFileStatus, Member,
-    PlanThread, Session, SessionStatus, StreamEvent, SubRepoSpec, TerminalWakeEvent, TurnEvent,
-    WriteLease,
+    BoardPost, CreateSessionResult, CreateWorktreeProjectInput, CreateWorktreeProjectResult,
+    GitCommitSummary, GitContext, GitFileStatus, Member, PlanThread, RepoBranchInfo, Session,
+    SessionStatus, StreamEvent, SubRepoSpec, TerminalWakeEvent, TurnEvent, WriteLease,
 };
 
 #[derive(Debug, Serialize)]
@@ -266,6 +266,114 @@ impl DaemonClient {
             return Vec::new();
         }
         crate::fs_browser::scan_child_entries_local(root_path)
+    }
+
+    /// Inspects local/remote branches and worktree status for one or more source repositories.
+    /// Uses `hived` RPC first and seamlessly falls back to local `hive project inspect-branches --json`
+    /// if a long-running daemon predates the RPC method.
+    pub fn inspect_repo_branches(
+        &self,
+        dirs: &[String],
+        fetch_remote: bool,
+    ) -> Result<Vec<RepoBranchInfo>> {
+        if dirs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Ok(Some(infos)) = self.call::<Value, Option<Vec<RepoBranchInfo>>>(
+            "worktree.inspect_branches",
+            Some(json!({
+                "dirs": dirs,
+                "fetch_remote": fetch_remote
+            })),
+        ) {
+            return Ok(infos);
+        }
+
+        let hive_bin = locate_hive_binary().unwrap_or_else(|| PathBuf::from("hive"));
+        let mut cmd = Command::new(&hive_bin);
+        cmd.args(["project", "inspect-branches", "--json"]);
+        if fetch_remote {
+            cmd.arg("--fetch");
+        }
+        for d in dirs {
+            cmd.arg(d);
+        }
+        let out = cmd
+            .output()
+            .with_context(|| format!("执行 {} project inspect-branches 失败", hive_bin.display()))?;
+        if !out.status.success() {
+            let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(anyhow!(
+                "检视仓库分支失败: {}",
+                if err_txt.is_empty() {
+                    format!("exit {}", out.status)
+                } else {
+                    err_txt
+                }
+            ));
+        }
+        let parsed: Vec<RepoBranchInfo> =
+            serde_json::from_slice(&out.stdout).context("解析 inspect-branches JSON 失败")?;
+        Ok(parsed)
+    }
+
+    /// Creates a single-repo or multi-repo Git Worktree project transactionally.
+    /// Uses `hived` RPC first and falls back to `hive project create-wt --json --no-session --plan-json -`
+    /// when connected to an older running daemon.
+    pub fn create_worktree_project(
+        &self,
+        input: &CreateWorktreeProjectInput,
+    ) -> Result<CreateWorktreeProjectResult> {
+        match self.call::<&CreateWorktreeProjectInput, CreateWorktreeProjectResult>(
+            "worktree.create_project",
+            Some(input),
+        ) {
+            Ok(res) => return Ok(res),
+            Err(err) => {
+                let msg = err.to_string().to_lowercase();
+                if !msg.contains("unknown method")
+                    && !msg.contains("not found")
+                    && !msg.contains("连接 hived 失败")
+                {
+                    return Err(err);
+                }
+            }
+        }
+
+        let hive_bin = locate_hive_binary().unwrap_or_else(|| PathBuf::from("hive"));
+        let payload = serde_json::to_vec(input).context("序列化 Worktree 计划失败")?;
+        let mut child = Command::new(&hive_bin)
+            .args([
+                "project",
+                "create-wt",
+                "--json",
+                "--no-session",
+                "--plan-json",
+                "-",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .with_context(|| format!("启动 {} project create-wt 失败", hive_bin.display()))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&payload)?;
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(anyhow!(
+                "{}",
+                if err_txt.is_empty() {
+                    format!("创建 Worktree 项目失败 (exit {})", out.status)
+                } else {
+                    err_txt
+                }
+            ));
+        }
+        let parsed: CreateWorktreeProjectResult =
+            serde_json::from_slice(&out.stdout).context("解析 create-wt JSON 失败")?;
+        Ok(parsed)
     }
 
     pub fn delete_session(&self, session_id: &str) -> Result<()> {

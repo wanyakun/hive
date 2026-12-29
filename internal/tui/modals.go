@@ -150,11 +150,50 @@ func (m *BoardModel) launchModalRepoRoot() string {
 
 func (m *BoardModel) openAddProjectModal() {
 	m.modal = modalAddProject
+	m.addProjWorktreeMode = false
+	m.addProjBusy = false
+	m.addProjFocus = 0
+	m.addProjBranchModeIdx = 0
+	m.addProjBranchInfos = nil
+	m.addProjBranchHint = ""
 	m.input = newTextInput("输入路径（Tab 补全下钻 / · ↑↓ 选目录 · → 接受灰字补全）")
 	m.input.SetValue("")
 	m.input.Focus()
 	m.pathCandidateIdx = 0
 	m.refreshPathCompletion("")
+
+	srcDefault := m.effectiveRepoRoot()
+	parentDefault := ""
+	if srcDefault != "" {
+		parentDefault = filepath.Dir(srcDefault)
+	}
+	m.addProjSrcInput = newTextInput("源仓库或项目目录路径")
+	m.addProjSrcInput.SetValue(srcDefault)
+	m.addProjNameInput = newTextInput("新项目名称")
+	m.addProjParentInput = newTextInput("新项目存放父目录")
+	m.addProjParentInput.SetValue(parentDefault)
+	m.addProjTargetInput = newTextInput("目标分支名称")
+	m.addProjBaseInput = newTextInput("留空默认使用各来源仓库当前分支")
+}
+
+func (m *BoardModel) syncAddProjWorktreeFocus() {
+	m.addProjSrcInput.Blur()
+	m.addProjNameInput.Blur()
+	m.addProjParentInput.Blur()
+	m.addProjTargetInput.Blur()
+	m.addProjBaseInput.Blur()
+	switch m.addProjFocus {
+	case 0:
+		m.addProjSrcInput.Focus()
+	case 1:
+		m.addProjNameInput.Focus()
+	case 2:
+		m.addProjParentInput.Focus()
+	case 4:
+		m.addProjTargetInput.Focus()
+	case 5:
+		m.addProjBaseInput.Focus()
+	}
 }
 
 func (m *BoardModel) openThemePickerModal() {
@@ -704,6 +743,88 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 		return nil
 
 	case modalAddProject:
+		if key == "ctrl+w" {
+			m.addProjWorktreeMode = !m.addProjWorktreeMode
+			if m.addProjWorktreeMode {
+				m.addProjFocus = 1
+				if strings.TrimSpace(m.addProjSrcInput.Value()) == "" {
+					m.addProjFocus = 0
+				}
+				m.syncAddProjWorktreeFocus()
+				if src := strings.TrimSpace(m.addProjSrcInput.Value()); src != "" {
+					m.addProjBusy = true
+					return m.inspectAddProjBranchesCmd(src, false)
+				}
+			} else {
+				m.input.Focus()
+			}
+			return nil
+		}
+		if m.addProjWorktreeMode {
+			if m.addProjBusy {
+				return nil
+			}
+			switch key {
+			case "ctrl+f":
+				src := strings.TrimSpace(m.addProjSrcInput.Value())
+				if src != "" {
+					m.addProjBusy = true
+					m.addProjBranchHint = "正在同步远端分支..."
+					return m.inspectAddProjBranchesCmd(src, true)
+				}
+				return nil
+			case "tab", "down":
+				m.addProjFocus = (m.addProjFocus + 1) % 6
+				m.syncAddProjWorktreeFocus()
+				return nil
+			case "shift+tab", "up":
+				m.addProjFocus = (m.addProjFocus + 5) % 6
+				m.syncAddProjWorktreeFocus()
+				return nil
+			case "left", "right", " ":
+				if m.addProjFocus == 3 {
+					m.addProjBranchModeIdx = (m.addProjBranchModeIdx + 1) % 2
+					return nil
+				}
+			case "enter":
+				if m.addProjFocus == 3 {
+					m.addProjBranchModeIdx = (m.addProjBranchModeIdx + 1) % 2
+					return nil
+				}
+				src := strings.TrimSpace(m.addProjSrcInput.Value())
+				name := strings.TrimSpace(m.addProjNameInput.Value())
+				parent := strings.TrimSpace(m.addProjParentInput.Value())
+				target := strings.TrimSpace(m.addProjTargetInput.Value())
+				baseRef := strings.TrimSpace(m.addProjBaseInput.Value())
+				if src == "" || name == "" || parent == "" || target == "" {
+					m.setNotice("请完整填写源仓库目录、新项目名称、存放目录与目标分支名称", true)
+					return nil
+				}
+				action := "new_branch"
+				if m.addProjBranchModeIdx == 1 {
+					action = "checkout"
+				}
+				m.addProjBusy = true
+				if !m.isPopupMode() {
+					m.modal = modalNone
+				}
+				return m.createWorktreeProjectCmd(src, name, parent, action, target, baseRef)
+			}
+			var cmd tea.Cmd
+			switch m.addProjFocus {
+			case 0:
+				m.addProjSrcInput, cmd = m.addProjSrcInput.Update(msg)
+			case 1:
+				m.addProjNameInput, cmd = m.addProjNameInput.Update(msg)
+			case 2:
+				m.addProjParentInput, cmd = m.addProjParentInput.Update(msg)
+			case 4:
+				m.addProjTargetInput, cmd = m.addProjTargetInput.Update(msg)
+			case 5:
+				m.addProjBaseInput, cmd = m.addProjBaseInput.Update(msg)
+			}
+			return cmd
+		}
 		switch key {
 		case "up", "ctrl+p":
 			if m.pathCandidateIdx > 0 {
@@ -1503,17 +1624,68 @@ func (m *BoardModel) renderModal(width, height int) string {
 		return m.renderModalFrame("切换界面与代码高亮主题 (Ctrl+T)", lines, width, height, thW)
 
 	case modalAddProject:
-		boxW := minInt(82, maxInt(44, width-6))
+		boxW := minInt(84, maxInt(48, width-6))
 		if m.isPopupMode() {
-			boxW = maxInt(44, width)
+			boxW = maxInt(48, width)
 		}
-		innerW := maxInt(20, boxW-4)
+		innerW := maxInt(24, boxW-4)
+		tabImport := styleTabActive.Render("[1] 导入已有目录")
+		tabWT := styleTabInactive.Render("[2] 基于分支新建 Worktree (Ctrl+W)")
+		if m.addProjWorktreeMode {
+			tabImport = styleTabInactive.Render("[1] 导入已有目录 (Ctrl+W)")
+			tabWT = styleTabActive.Render("[2] 基于分支新建 Worktree")
+		}
+		if m.addProjWorktreeMode {
+			inpW := maxInt(20, innerW-18)
+			m.addProjSrcInput.Width = inpW
+			m.addProjNameInput.Width = inpW
+			m.addProjParentInput.Width = inpW
+			m.addProjTargetInput.Width = inpW
+			m.addProjBaseInput.Width = inpW
+			mark := func(idx int, label string) string {
+				if m.addProjFocus == idx {
+					return styleOK.Render("▸ " + label)
+				}
+				return styleMuted.Render("  " + label)
+			}
+			modeLabel := "● 创建新分支  ○ 检出已有分支"
+			if m.addProjBranchModeIdx == 1 {
+				modeLabel = "○ 创建新分支  ● 检出已有分支"
+			}
+			lines := []string{
+				tabImport + "  " + tabWT,
+				styleDivider.Render(strings.Repeat("─", innerW)),
+				mark(0, "源仓库目录: ") + renderSafeTextInput(m.addProjSrcInput),
+				mark(1, "新项目名称: ") + renderSafeTextInput(m.addProjNameInput),
+				mark(2, "存放父目录: ") + renderSafeTextInput(m.addProjParentInput),
+				mark(3, "分支方式:   ") + styleHeaderMeta.Render(modeLabel),
+				mark(4, "目标分支名: ") + renderSafeTextInput(m.addProjTargetInput),
+				mark(5, "源分支(可选):") + renderSafeTextInput(m.addProjBaseInput),
+			}
+			if m.addProjBranchHint != "" {
+				lines = append(lines, "", styleMuted.Render("仓库探测: "+truncateANSI(m.addProjBranchHint, maxInt(16, innerW-10))))
+			}
+			if m.addProjBusy {
+				lines = append(lines, styleWarn.Render("⏳ 正在处理 Git Worktree / 同步远端，请稍候..."))
+			}
+			if m.notice != "" && m.noticeIsErr {
+				lines = append(lines, "", styleError.Render("✗ "+m.notice))
+			}
+			lines = append(lines,
+				"",
+				styleMuted.Render("Tab/↑↓ 切项 │ ←/→ 切分支方式 │ Ctrl+F 同步远端 │ Enter 创建 │ Ctrl+W 切回导入 │ Esc 取消"),
+			)
+			return m.renderModalFrame("新建项目 · 基于分支创建 Worktree", lines, width, height, boxW)
+		}
+
 		m.input.Width = maxInt(20, innerW-12)
 		inputLine := renderSafeTextInput(m.input)
 		if m.pathInlineSuffix != "" {
 			inputLine += styleMuted.Render("  → " + m.pathInlineSuffix)
 		}
 		lines := []string{
+			tabImport + "  " + tabWT,
+			styleDivider.Render(strings.Repeat("─", innerW)),
 			styleHeaderMeta.Render("目录路径: ") + inputLine,
 			styleDivider.Render(strings.Repeat("─", innerW)),
 		}
@@ -1533,10 +1705,10 @@ func (m *BoardModel) renderModal(width, height int) string {
 		}
 		lines = append(lines,
 			"",
-			styleMuted.Render("支持任意本地文件夹、Git 主仓或已有 Linked Worktree（0 强制 Worktree）"),
+			styleMuted.Render("支持任意本地文件夹、Git 主仓或已有 Linked Worktree（按 Ctrl+W 切至基于分支新建 Worktree）"),
 			styleMuted.Render("Tab 补全并下钻 /  │  ↑/↓ 选目录  │  → 接受灰字补全  │  Enter 添加  │  Esc 取消"),
 		)
-		return m.renderModalFrame("添加项目目录 (0 强制 Worktree)", lines, width, height, boxW)
+		return m.renderModalFrame("添加 / 新建项目", lines, width, height, boxW)
 
 	case modalLaunchpad:
 		boxW := minInt(84, maxInt(44, width-6))

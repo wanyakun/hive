@@ -283,10 +283,12 @@ func PrepareSubRepos(hiveHome, sessionID, sessionName string, specs []store.SubR
 					rollback()
 					return nil, fmt.Errorf("创建子仓库 worktree 目录失败: %w", err)
 				}
-				if _, wtErr := runGit(normPath, "worktree", "add", "-B", targetBranch, wtPath, "HEAD"); wtErr != nil {
+				finalBr, _, wtErr := addSingleRepoWorktree(normPath, wtPath, "checkout", sp.BaseBranch, targetBranch)
+				if wtErr != nil {
 					rollback()
 					return nil, fmt.Errorf("子仓库 %s 创建 worktree 失败: %w", sp.Name, wtErr)
 				}
+				targetBranch = finalBr
 				if normWT, werr := NormalizePath(wtPath); werr == nil {
 					wtPath = normWT
 				}

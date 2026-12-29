@@ -86,6 +86,212 @@ pub struct SubRepoSpec {
     pub effective_path: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepoBranchInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub source_path: String,
+    #[serde(default)]
+    pub main_repo_path: String,
+    #[serde(default)]
+    pub is_git: bool,
+    #[serde(default)]
+    pub has_remote: bool,
+    #[serde(default)]
+    pub has_submodules: bool,
+    #[serde(default)]
+    pub source_branch: String,
+    #[serde(default)]
+    pub default_base_ref: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub local_branches: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub remote_branches: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub checked_out_branches: BTreeMap<String, String>,
+    #[serde(default)]
+    pub fetch_warning: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepoWorktreePlan {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub source_path: String,
+    pub action: String, // "new_branch" | "checkout" | "reference"
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_ref: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_branch: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateWorktreeProjectInput {
+    pub project_name: String,
+    pub parent_dir: String,
+    pub repos: Vec<RepoWorktreePlan>,
+    #[serde(default)]
+    pub init_submodules: bool,
+    #[serde(default)]
+    pub link_shared: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_dirs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateWorktreeProjectResult {
+    #[serde(default)]
+    pub project_root: String,
+    #[serde(default)]
+    pub single_repo: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sub_repos: Vec<SubRepoSpec>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CreateProjectTabMode {
+    #[default]
+    Standard,
+    Worktree,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorktreeBranchMode {
+    #[default]
+    NewBranch,
+    CheckoutExisting,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeBranchMatch {
+    Empty,
+    Local(String),
+    LocalOccupied(String),
+    Remote(String),
+    NotFound,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorktreeRepoRow {
+    pub selected: bool,
+    pub info: RepoBranchInfo,
+    pub base_ref: String,
+    pub reference_only: bool,
+    pub picking_base: bool,
+}
+
+impl WorktreeRepoRow {
+    pub fn from_info(info: RepoBranchInfo) -> Self {
+        let base_ref = if !info.default_base_ref.trim().is_empty() {
+            info.default_base_ref.clone()
+        } else {
+            info.source_branch.clone()
+        };
+        let is_git = info.is_git;
+        Self {
+            selected: is_git,
+            info,
+            base_ref,
+            reference_only: !is_git,
+            picking_base: false,
+        }
+    }
+
+    pub fn all_base_candidates(&self) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        for b in &self.info.local_branches {
+            out.push((b.clone(), false));
+        }
+        for b in &self.info.remote_branches {
+            out.push((b.clone(), true));
+        }
+        if out.is_empty() && !self.info.source_branch.is_empty() {
+            out.push((self.info.source_branch.clone(), false));
+        }
+        out
+    }
+
+    pub fn match_target_branch(&self, target: &str) -> WorktreeBranchMatch {
+        let want = target.trim();
+        if want.is_empty() {
+            return WorktreeBranchMatch::Empty;
+        }
+        if self.info.remote_branches.iter().any(|r| r == want) {
+            return WorktreeBranchMatch::Remote(want.to_string());
+        }
+        if self.info.local_branches.iter().any(|l| l == want) {
+            if let Some(used_at) = self.info.checked_out_branches.get(want) {
+                return WorktreeBranchMatch::LocalOccupied(used_at.clone());
+            }
+            return WorktreeBranchMatch::Local(want.to_string());
+        }
+        if let Some(rem) = self
+            .info
+            .remote_branches
+            .iter()
+            .find(|r| r.as_str() == format!("origin/{want}"))
+            .or_else(|| {
+                self.info
+                    .remote_branches
+                    .iter()
+                    .find(|r| r.ends_with(&format!("/{want}")))
+            })
+        {
+            return WorktreeBranchMatch::Remote(rem.clone());
+        }
+        WorktreeBranchMatch::NotFound
+    }
+}
+
+/// Aggregates candidate existing branches across all selected Git source rows for dropdown selection.
+/// Returns `(branch_name, is_remote_only, repo_hit_count)` sorted by hit count descending.
+pub fn aggregate_candidate_branches(rows: &[WorktreeRepoRow]) -> Vec<(String, bool, usize)> {
+    let mut local_hits: BTreeMap<String, usize> = BTreeMap::new();
+    let mut remote_hits: BTreeMap<String, usize> = BTreeMap::new();
+
+    for row in rows {
+        if !row.selected || !row.info.is_git || row.reference_only {
+            continue;
+        }
+        let mut seen_short = std::collections::HashSet::new();
+        for b in &row.info.local_branches {
+            *local_hits.entry(b.clone()).or_insert(0) += 1;
+            seen_short.insert(b.clone());
+        }
+        for r in &row.info.remote_branches {
+            *remote_hits.entry(r.clone()).or_insert(0) += 1;
+            if let Some((_, short)) = r.split_once('/') {
+                if !short.is_empty() && seen_short.insert(short.to_string()) {
+                    *remote_hits.entry(short.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    let mut combined: BTreeMap<String, (bool, usize)> = BTreeMap::new();
+    for (name, cnt) in local_hits {
+        combined.insert(name, (false, cnt));
+    }
+    for (name, cnt) in remote_hits {
+        combined
+            .entry(name)
+            .and_modify(|e| e.1 += cnt)
+            .or_insert((true, cnt));
+    }
+
+    let mut out: Vec<(String, bool, usize)> = combined
+        .into_iter()
+        .map(|(name, (is_remote, cnt))| (name, is_remote, cnt))
+        .collect();
+    out.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    out
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     #[serde(default)]
@@ -1306,5 +1512,63 @@ mod tests {
 
         // Empty list returns empty Markdown
         assert_eq!(format_diff_review_markdown(&[]), "");
+    }
+
+    #[test]
+    fn test_worktree_repo_row_matching_and_branch_aggregation() {
+        let mut checked_out = BTreeMap::new();
+        checked_out.insert("develop".to_string(), "/tmp/repo-a".to_string());
+
+        let row_a = WorktreeRepoRow::from_info(RepoBranchInfo {
+            name: "repo-a".into(),
+            source_path: "/tmp/repo-a".into(),
+            main_repo_path: "/tmp/repo-a".into(),
+            is_git: true,
+            has_remote: true,
+            has_submodules: false,
+            source_branch: "develop".into(),
+            default_base_ref: "develop".into(),
+            local_branches: vec!["develop".into(), "main".into()],
+            remote_branches: vec!["origin/main".into(), "origin/topic/v2".into()],
+            checked_out_branches: checked_out,
+            fetch_warning: String::new(),
+        });
+        let row_b = WorktreeRepoRow::from_info(RepoBranchInfo {
+            name: "repo-b".into(),
+            source_path: "/tmp/repo-b".into(),
+            main_repo_path: "/tmp/repo-b".into(),
+            is_git: true,
+            has_remote: false,
+            has_submodules: false,
+            source_branch: "main".into(),
+            default_base_ref: "main".into(),
+            local_branches: vec!["main".into()],
+            remote_branches: vec![],
+            checked_out_branches: BTreeMap::new(),
+            fetch_warning: String::new(),
+        });
+
+        assert_eq!(row_a.base_ref, "develop");
+        assert_eq!(row_b.base_ref, "main");
+        assert_eq!(
+            row_a.match_target_branch("develop"),
+            WorktreeBranchMatch::LocalOccupied("/tmp/repo-a".into())
+        );
+        assert_eq!(
+            row_a.match_target_branch("main"),
+            WorktreeBranchMatch::Local("main".into())
+        );
+        assert_eq!(
+            row_a.match_target_branch("topic/v2"),
+            WorktreeBranchMatch::Remote("origin/topic/v2".into())
+        );
+        assert_eq!(
+            row_b.match_target_branch("topic/v2"),
+            WorktreeBranchMatch::NotFound
+        );
+
+        let agg = aggregate_candidate_branches(&[row_a, row_b]);
+        assert_eq!(agg.first().map(|x| (x.0.as_str(), x.2)), Some(("main", 2)));
+        assert!(agg.iter().any(|(name, is_remote, _)| name == "topic/v2" && *is_remote));
     }
 }

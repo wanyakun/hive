@@ -337,6 +337,19 @@ type BoardModel struct {
 	dragStartX            int
 	dragStartWidth        int
 	lastResizeAt          time.Time
+	// AddProject / Create Worktree Project modal state
+	addProjWorktreeMode   bool
+	addProjFocus          int // 0=sourceDir 1=projectName 2=parentDir 3=branchMode 4=targetBranch 5=baseRef
+	addProjSrcInput       textinput.Model
+	addProjNameInput      textinput.Model
+	addProjParentInput    textinput.Model
+	addProjBranchModeIdx  int // 0=new_branch 1=checkout
+	addProjTargetInput    textinput.Model
+	addProjBaseInput      textinput.Model
+	addProjBranchInfos    []worktree.RepoBranchInfo
+	addProjBranchHint     string
+	addProjBusy           bool
+
 	treeVisibleRowNode    []int
 	treeCursorInitialized bool
 	pressedLeftActionID   string
@@ -945,7 +958,18 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.previewScroll = 0
 		return m, nil
 
+	case addProjBranchesLoadedMsg:
+		m.addProjBusy = false
+		if msg.err != nil {
+			m.addProjBranchHint = "同步失败: " + msg.err.Error()
+			return m, nil
+		}
+		m.addProjBranchInfos = msg.infos
+		m.addProjBranchHint = summarizeRepoBranchInfos(msg.infos)
+		return m, nil
+
 	case projectsUpdatedMsg:
+		m.addProjBusy = false
 		if msg.err != nil {
 			m.setNotice("项目目录操作失败: "+msg.err.Error(), true)
 			return m, nil

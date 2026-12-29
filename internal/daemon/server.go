@@ -563,6 +563,55 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 		}
 		return okResp(req.ID, children)
 
+	case "worktree.inspect_branches":
+		var p InspectRepoBranchesParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return badParams(req.ID, err)
+		}
+		infos, err := worktree.InspectRepoBranches(p.Dirs, p.FetchRemote)
+		if err != nil {
+			return errResp(req.ID, err)
+		}
+		return okResp(req.ID, infos)
+
+	case "worktree.create_project":
+		var p CreateWorktreeProjectParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return badParams(req.ID, err)
+		}
+		plans := make([]worktree.RepoWorktreePlan, 0, len(p.Repos))
+		for _, r := range p.Repos {
+			plans = append(plans, worktree.RepoWorktreePlan{
+				Name:         r.Name,
+				SourcePath:   r.SourcePath,
+				Action:       r.Action,
+				BaseRef:      r.BaseRef,
+				TargetBranch: r.TargetBranch,
+			})
+		}
+		sharedDirs := p.SharedDirs
+		if len(sharedDirs) == 0 && p.LinkShared {
+			cfgRoot := p.ParentDir
+			if len(plans) > 0 && plans[0].SourcePath != "" {
+				cfgRoot = plans[0].SourcePath
+			}
+			if cfg, cerr := config.LoadRepoConfig(cfgRoot); cerr == nil && len(cfg.Worktree.SharedDirs) > 0 {
+				sharedDirs = cfg.Worktree.SharedDirs
+			}
+		}
+		res, err := worktree.CreateWorktreeProject(worktree.CreateWorktreeProjectInput{
+			ProjectName:    p.ProjectName,
+			ParentDir:      p.ParentDir,
+			Repos:          plans,
+			InitSubmodules: p.InitSubmodules,
+			LinkShared:     p.LinkShared,
+			SharedDirs:     sharedDirs,
+		})
+		if err != nil {
+			return errResp(req.ID, err)
+		}
+		return okResp(req.ID, res)
+
 	case "session.list":
 		var p ListSessionsParams
 		if err := json.Unmarshal(req.Params, &p); err != nil {

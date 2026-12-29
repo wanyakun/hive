@@ -71,6 +71,7 @@ func newRootCmd() *cobra.Command {
 		newUpCmd(),
 		newCockpitCmd(),
 		newDesktopCmd(),
+		newProjectCmd(),
 		newCoordCmd(),
 		newListSessionsCmd(),
 		newRemoveSessionCmd(),
