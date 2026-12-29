@@ -111,6 +111,10 @@ func postTypeBadge(postType string) string {
 		return lipgloss.NewStyle().Bold(true).Foreground(colorPrimary).Render("[REVIEW]")
 	case "DECISION":
 		return lipgloss.NewStyle().Bold(true).Foreground(colorSuccess).Render("[DECISION]")
+	case "QUESTION":
+		return lipgloss.NewStyle().Bold(true).Foreground(colorWarn).Render("[QUESTION]")
+	case "PROGRESS":
+		return styleMuted.Render("[PROGRESS]")
 	case "SYSTEM_ALERT":
 		return lipgloss.NewStyle().Bold(true).Foreground(colorDanger).Render("[ALERT]")
 	case "HUMAN_STEER":

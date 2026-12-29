@@ -216,7 +216,9 @@ func renderWorkspaceTreeBox(m *BoardModel, width, height int) string {
 			}
 			isActiveSess := n.sessionID == m.sessionID
 			lockTag := ""
-			if n.leaseOwner != "" {
+			if n.multiLeaseTag != "" {
+				lockTag = truncateANSI(n.multiLeaseTag, maxInt(10, innerW/2))
+			} else if n.leaseOwner != "" {
 				lockTag = " 🔒@" + n.leaseOwner
 			}
 			unreadTag := ""
@@ -286,7 +288,7 @@ func renderWorkspaceTreeBox(m *BoardModel, width, height int) string {
 			brand := agentBrandGlyph(mem.Driver)
 
 			lockMark := ""
-			if !isRetired && n.leaseOwner == mem.Name {
+			if !isRetired && (n.hasWriteLock || n.leaseOwner == mem.Name) {
 				lockMark = " 🔒"
 			}
 			unreadMark := ""

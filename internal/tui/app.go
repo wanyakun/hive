@@ -161,6 +161,14 @@ type actionResultMsg struct {
 	reload bool
 }
 
+type decisionAnsweredMsg struct {
+	postSeq int
+	choice  string
+	label   string
+	res     daemon.AnswerDecisionResult
+	err     error
+}
+
 type paneLaunchedMsg struct {
 	target  string
 	backend string
@@ -254,15 +262,15 @@ type BoardModel struct {
 	planGoalInput textinput.Model
 	planLineInput textinput.Model
 
-	exePath         string
-	exeModTime      time.Time
-	lastStatCheck   time.Time
-	updateNotified  bool
-	reloadRequested  bool
-	reloadSessionID  string
+	exePath           string
+	exeModTime        time.Time
+	lastStatCheck     time.Time
+	updateNotified    bool
+	reloadRequested   bool
+	reloadSessionID   string
 	cockpitSessionID  string
 	cockpitStartCoord bool
-	cockpitFocusMod  time.Time
+	cockpitFocusMod   time.Time
 
 	subCh        chan daemon.StreamEvent
 	subCancel    context.CancelFunc
@@ -1208,6 +1216,33 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case decisionAnsweredMsg:
+		if msg.err != nil {
+			m.setNotice(fmt.Sprintf("决策卡 #%d 拍板失败: %v", msg.postSeq, msg.err), true)
+			return m, nil
+		}
+		if msg.res.QuestionPost.Seq > 0 {
+			m.upsertPostPreservingSelection(msg.res.QuestionPost)
+		}
+		if msg.res.AnswerPost.Seq > 0 {
+			m.upsertPostPreservingSelection(msg.res.AnswerPost)
+			if msg.res.AnswerPost.Seq > m.status.Session.LatestSeq {
+				m.status.Session.LatestSeq = msg.res.AnswerPost.Seq
+			}
+		}
+		if msg.res.Lease.SessionID != "" {
+			m.applyLeaseUpdate(msg.res.Lease)
+		}
+		if msg.res.AnswerPost.Seq > 0 {
+			m.setNotice(fmt.Sprintf("✓ 已对决策卡 #%d 拍板: [%s] %s (#%d)", msg.postSeq, msg.choice, msg.label, msg.res.AnswerPost.Seq), false)
+		} else {
+			m.setNotice(fmt.Sprintf("✓ 已对决策卡 #%d 拍板: [%s] %s", msg.postSeq, msg.choice, msg.label), false)
+		}
+		if m.mode == viewSession && m.sessionID != "" {
+			return m, tea.Batch(m.loadSnapshotCmd(m.sessionID, false), m.loadSessionsCmd(false))
+		}
+		return m, nil
+
 	case attachFinishedMsg:
 		if msg.isCoord {
 			if msg.err != nil {
@@ -1730,6 +1765,9 @@ func (m *BoardModel) handleSessionKey(msg tea.KeyMsg) tea.Cmd {
 	if handled, cmd := m.handleFilesTabKey(msg); handled {
 		return cmd
 	}
+	if handled, cmd := m.handleBoardDecisionShortcut(msg); handled {
+		return cmd
+	}
 
 	switch msg.String() {
 	case "Q":
@@ -2117,7 +2155,7 @@ func (m *BoardModel) applyStreamEvent(ev daemon.StreamEvent) {
 			}
 		}
 		if ev.Lease != nil {
-			m.status.Lease = *ev.Lease
+			m.applyLeaseUpdate(*ev.Lease)
 		}
 		if ev.Summary != "" {
 			m.setNotice(ev.Summary, false)
@@ -2125,7 +2163,7 @@ func (m *BoardModel) applyStreamEvent(ev daemon.StreamEvent) {
 
 	case "lock":
 		if ev.Lease != nil {
-			m.status.Lease = *ev.Lease
+			m.applyLeaseUpdate(*ev.Lease)
 		}
 		if ev.Summary != "" {
 			m.setNotice(ev.Summary, false)
@@ -2186,7 +2224,7 @@ func (m *BoardModel) applyStreamEvent(ev daemon.StreamEvent) {
 			}
 		}
 		if ev.Lease != nil {
-			m.status.Lease = *ev.Lease
+			m.applyLeaseUpdate(*ev.Lease)
 			if m.sessionID != "" {
 				m.sessionStatuses[m.sessionID] = m.status
 			}
@@ -2441,14 +2479,7 @@ func (m *BoardModel) renderSessionHeaderLines(width int) []string {
 		sessLabel = "(未选择)"
 	}
 
-	lockStr := styleMuted.Render("🔓无锁")
-	if m.status.Lease.OwnerMember != "" {
-		if m.status.Lease.Status == "stale_alert" {
-			lockStr = styleError.Render("⚠🔒@" + m.status.Lease.OwnerMember)
-		} else {
-			lockStr = styleWarn.Render("🔒@" + m.status.Lease.OwnerMember)
-		}
-	}
+	lockStr := formatMultiRepoLeaseSummaryHeader(m.status, maxInt(14, width/3))
 
 	line1 := fmt.Sprintf("%s %s  %s  %s  %s",
 		styleBrand.Render("HIVE"),
@@ -2978,6 +3009,79 @@ func (m *BoardModel) updatePlanCmd(goalTitle, goalLine string) tea.Cmd {
 			err:    err,
 			reload: true,
 		}
+	}
+}
+
+func (m *BoardModel) handleBoardDecisionShortcut(msg tea.KeyMsg) (bool, tea.Cmd) {
+	key := msg.String()
+	if len(key) != 1 || key[0] < '1' || key[0] > '9' {
+		return false, nil
+	}
+	if m.isCockpitLeft() || m.isCockpitCenter() || m.inlineViewerOpen {
+		return false, nil
+	}
+	if m.focusPane != focusRight && !m.isCockpitRight() {
+		return false, nil
+	}
+	if m.activeTab != tabBoard || m.sessionID == "" {
+		return false, nil
+	}
+	post := m.currentPost()
+	if post == nil || len(post.Options) == 0 || strings.TrimSpace(post.AnsweredOption) != "" {
+		return false, nil
+	}
+	idx := int(key[0] - '0')
+	if idx < 1 || idx > len(post.Options) {
+		return false, nil
+	}
+	return true, m.answerDecisionCmd(post, idx)
+}
+
+func (m *BoardModel) answerDecisionCmd(post *store.BoardPost, optionIdx int) tea.Cmd {
+	if m.sessionID == "" || post == nil || optionIdx < 1 || optionIdx > len(post.Options) {
+		return nil
+	}
+	sid := m.sessionID
+	postSeq := post.Seq
+	choice := fmt.Sprintf("%d", optionIdx)
+	label := decisionOptionDisplayLabel(post.Options[optionIdx-1], optionIdx-1)
+	m.setNotice(fmt.Sprintf("正在对决策卡 #%d 拍板 [%s] %s...", postSeq, choice, label), false)
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var res daemon.AnswerDecisionResult
+		err := m.client.Call(ctx, "board.answer", daemon.AnswerDecisionParams{
+			SessionID: sid,
+			PostSeq:   postSeq,
+			Actor:     "human",
+			Choice:    choice,
+		}, &res)
+		return decisionAnsweredMsg{
+			postSeq: postSeq,
+			choice:  choice,
+			label:   label,
+			res:     res,
+			err:     err,
+		}
+	}
+}
+
+func (m *BoardModel) applyLeaseUpdate(lease store.WriteLease) {
+	if len(m.status.Leases) > 0 {
+		updated := false
+		for i := range m.status.Leases {
+			if m.status.Leases[i].RepoRoot == lease.RepoRoot || (lease.RepoRoot == "" && m.status.Leases[i].RepoRoot == m.status.Session.RepoRoot) {
+				m.status.Leases[i] = lease
+				updated = true
+				break
+			}
+		}
+		if !updated && strings.TrimSpace(lease.RepoRoot) != "" {
+			m.status.Leases = append(m.status.Leases, lease)
+		}
+	}
+	if lease.RepoRoot == "" || m.status.Lease.RepoRoot == "" || lease.RepoRoot == m.status.Lease.RepoRoot || lease.RepoRoot == m.status.Session.RepoRoot {
+		m.status.Lease = lease
 	}
 }
 
