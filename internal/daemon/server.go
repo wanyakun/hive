@@ -236,6 +236,9 @@ func (s *Server) Start(ctx context.Context) error {
 	// Self-heal any legacy persisted `attached` rows so human terminal inspection never blocks future task wakeups.
 	_, _ = s.store.MigrateLegacyAttachedStates(runCtx)
 
+	// Start lightweight kernel trigger engine (condition/cron) and optional authenticated inbound webhook bridge.
+	s.startTriggerAndBridge(runCtx)
+
 	// Start L0 deterministic watchdog loop (0 tokens, 2s cadence for fast OOM & disk circuit breaking).
 	s.wg.Add(1)
 	go func() {
@@ -284,6 +287,7 @@ func (s *Server) Stop() {
 		if s.cancel != nil {
 			s.cancel()
 		}
+		s.stopTriggerAndBridge()
 		if s.scheduler != nil {
 			s.scheduler.CancelAllAndWait()
 		}
@@ -484,7 +488,7 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 		if phase == "" {
 			phase = cfg.Swarm.DefaultPhase
 		}
-		res, err := s.store.CreateSession(ctx, store.CreateSessionInput{
+		createIn := store.CreateSessionInput{
 			Name:        p.Name,
 			RepoRoot:    repoRoot,
 			Mode:        p.Mode,
@@ -494,7 +498,13 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 			CoordModel:  coordModel,
 			Templates:   cfg.RosterTemplate,
 			Empty:       p.Empty,
-		})
+		}
+		if strings.TrimSpace(p.Template) != "" {
+			if _, terr := s.applyTemplateToCreateSession(ctx, repoRoot, p.Template, &createIn); terr != nil {
+				return memoryErrResp(req.ID, terr)
+			}
+		}
+		res, err := s.store.CreateSession(ctx, createIn)
 		if err != nil {
 			return errResp(req.ID, err)
 		}
@@ -624,8 +634,19 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 		if err := s.store.ArchiveSession(ctx, p.SessionID); err != nil {
 			return errResp(req.ID, err)
 		}
+		respPayload := map[string]any{"archived": p.SessionID}
+		if strings.TrimSpace(p.MemoryNote) != "" {
+			memDoc, merr := s.appendArchiveMemory(ctx, p.SessionID, p.MemoryNote)
+			if merr != nil {
+				return errResp(req.ID, merr)
+			}
+			if memDoc != nil {
+				respPayload["memory_version"] = memDoc.Version
+				respPayload["memory_path"] = memDoc.Path
+			}
+		}
 		_ = ExportBoardMarkdown(ctx, s.paths.ArchivesDir, s.store, p.SessionID)
-		return okResp(req.ID, map[string]any{"archived": p.SessionID})
+		return okResp(req.ID, respPayload)
 
 	case "session.delete":
 		var p SessionIDParams
@@ -1051,6 +1072,7 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 			}(p.SessionID)
 		}
 		if !post.Silent {
+			s.notifyExternalBridgeIfNeeded(ctx, sess, cfg, post)
 			if coordMember, cerr := s.store.GetMember(ctx, p.SessionID, "coord"); cerr == nil {
 				s.waker.WakeIfNeeded(ctx, sess, coordMember, post)
 			}
@@ -1452,6 +1474,23 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 			return errResp(req.ID, err)
 		}
 		return okResp(req.ID, res)
+
+	case "memory.read", "memory.write", "template.list":
+		resp, _ := s.HandleMemoryRPC(ctx, req)
+		return resp
+
+	case "trigger.add":
+		return s.handleTriggerAdd(ctx, req)
+
+	case "trigger.list":
+		return s.handleTriggerList(ctx, req)
+
+	case "trigger.cancel":
+		return s.handleTriggerCancel(ctx, req)
+
+	case "peer.add", "peer.list", "peer.ping", "peer.remove":
+		resp, _ := s.DispatchPeerRPC(ctx, req)
+		return resp
 
 	default:
 		return RPCResponse{
@@ -1906,6 +1945,7 @@ func (s *Server) postSystemAlert(ctx context.Context, sessionID, title, body, ve
 	if coordMember, cerr := s.store.GetMember(ctx, sessionID, "coord"); cerr == nil {
 		s.waker.WakeIfNeeded(ctx, sess, coordMember, post)
 	}
+	s.notifyExternalBridgeIfNeeded(ctx, sess, nil, post)
 }
 
 func (s *Server) completeAndAdvancePlanDAG(ctx context.Context, sessionID, completeThreadID, commitSHA string, postSeq int) (*store.Session, error) {

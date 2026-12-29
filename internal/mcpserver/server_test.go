@@ -111,8 +111,8 @@ func TestMCPToolsAndFourLayerAntiCrossTalk(t *testing.T) {
 
 	listResp := sendRPC(t, inW, br, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 	tools := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 8 {
-		t.Fatalf("expected 8 MCP tools, got %d", len(tools))
+	if len(tools) != 14 {
+		t.Fatalf("expected 14 MCP tools, got %d", len(tools))
 	}
 
 	var coordToken string
@@ -341,4 +341,214 @@ func TestMCPExtendedToolsDAGSilentDecisionAndMultiRepo(t *testing.T) {
 
 	_ = inW.Close()
 	<-done
+}
+
+// TestMCPMemoryAndTriggerToolsWithCrossSessionGuardrail covers T-17:
+// validates all 6 new MCP tools (hive_memory_read, hive_memory_write, hive_wait_external,
+// hive_trigger_cron, hive_trigger_list, hive_trigger_cancel) and strict LockedSessionID isolation.
+func TestMCPMemoryAndTriggerToolsWithCrossSessionGuardrail(t *testing.T) {
+	cli, repo, sA, sB := setupDaemonForMCP(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Unlocked coordinator exercises all 6 new MCP tools end-to-end.
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	coordSrv := New(cli, Options{DefaultWorkDir: repo})
+	done := make(chan error, 1)
+	go func() { done <- coordSrv.Serve(ctx, inR, outW) }()
+	br := bufio.NewReader(outR)
+
+	callOK := func(id int, tool string, args map[string]any) string {
+		t.Helper()
+		resp := sendRPC(t, inW, br, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      tool,
+				"arguments": args,
+			},
+		})
+		res := resp["result"].(map[string]any)
+		txt := res["content"].([]any)[0].(map[string]any)["text"].(string)
+		if res["isError"].(bool) {
+			t.Fatalf("tool %s returned error: %s", tool, txt)
+		}
+		return txt
+	}
+
+	// Verify tools/list exposes all 14 tools including the 6 new ones.
+	listResp := sendRPC(t, inW, br, map[string]any{"jsonrpc": "2.0", "id": 100, "method": "tools/list"})
+	toolNames := map[string]bool{}
+	for _, raw := range listResp["result"].(map[string]any)["tools"].([]any) {
+		toolNames[raw.(map[string]any)["name"].(string)] = true
+	}
+	for _, want := range []string{
+		"hive_memory_read", "hive_memory_write",
+		"hive_wait_external", "hive_trigger_cron", "hive_trigger_list", "hive_trigger_cancel",
+	} {
+		if !toolNames[want] {
+			t.Fatalf("expected tool %q in tools/list, got %+v", want, toolNames)
+		}
+	}
+
+	// Memory read (v0) -> append (v1) -> set with expected_version=1 (v2) -> stale expected_version=1 conflict.
+	m0 := callOK(101, "hive_memory_read", map[string]any{"session_id": sA.Session.ID})
+	if !strings.Contains(m0, `"version": 0`) {
+		t.Fatalf("expected initial memory version 0, got:\n%s", m0)
+	}
+
+	m1 := callOK(102, "hive_memory_write", map[string]any{
+		"session_id": sA.Session.ID,
+		"mode":       "append",
+		"title":      "MCP 经验",
+		"summary":    "统一经由 resolveIdentity 校验隔离边界。",
+	})
+	if !strings.Contains(m1, `"version": 1`) || !strings.Contains(m1, "resolveIdentity") {
+		t.Fatalf("unexpected memory append output:\n%s", m1)
+	}
+
+	m2 := callOK(103, "hive_memory_write", map[string]any{
+		"session_id":       sA.Session.ID,
+		"mode":             "set",
+		"content":          "# 项目记忆\n已通过 CAS 更新\n",
+		"expected_version": 1,
+	})
+	if !strings.Contains(m2, `"version": 2`) {
+		t.Fatalf("unexpected memory set output:\n%s", m2)
+	}
+
+	conflictResp := sendRPC(t, inW, br, map[string]any{
+		"jsonrpc": "2.0", "id": 104, "method": "tools/call",
+		"params": map[string]any{
+			"name": "hive_memory_write",
+			"arguments": map[string]any{
+				"session_id":       sA.Session.ID,
+				"mode":             "set",
+				"content":          "stale overwrite",
+				"expected_version": 1,
+			},
+		},
+	})
+	conflictRes := conflictResp["result"].(map[string]any)
+	conflictTxt := conflictRes["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !conflictRes["isError"].(bool) || !strings.Contains(conflictTxt, "MEMORY_VERSION_CONFLICT") {
+		t.Fatalf("expected MEMORY_VERSION_CONFLICT on stale expected_version, got %+v", conflictResp)
+	}
+
+	// Register condition trigger on Session A and cron trigger on Session B.
+	condTxt := callOK(105, "hive_wait_external", map[string]any{
+		"session_id":    sA.Session.ID,
+		"agent":         "coord",
+		"name":          "wait-ci",
+		"cmd":           "test -f ci.done",
+		"interval_secs": 10,
+		"timeout_secs":  300,
+		"wake_member":   "gpt",
+		"wake_prompt":   "CI 已绿，请继续合并",
+	})
+	var condTrg store.Trigger
+	if err := json.Unmarshal([]byte(condTxt), &condTrg); err != nil || condTrg.ID == "" || condTrg.Kind != "condition" {
+		t.Fatalf("unexpected condition trigger result: %s (err=%v)", condTxt, err)
+	}
+
+	cronTxt := callOK(106, "hive_trigger_cron", map[string]any{
+		"session_id":  sB.Session.ID,
+		"agent":       "coord",
+		"name":        "session-b-cron",
+		"expr":        "*/15 * * * *",
+		"wake_member": "coord",
+		"wake_prompt": "定时巡检",
+		"max_runs":    5,
+	})
+	var cronTrgB store.Trigger
+	if err := json.Unmarshal([]byte(cronTxt), &cronTrgB); err != nil || cronTrgB.ID == "" || cronTrgB.Kind != "cron" {
+		t.Fatalf("unexpected cron trigger result: %s (err=%v)", cronTxt, err)
+	}
+
+	// List Session A triggers (must include condTrg and NOT Session B's cronTrgB).
+	listATxt := callOK(107, "hive_trigger_list", map[string]any{
+		"session_id": sA.Session.ID,
+		"status":     "active",
+	})
+	if !strings.Contains(listATxt, condTrg.ID) || strings.Contains(listATxt, cronTrgB.ID) {
+		t.Fatalf("expected Session A trigger list to contain only %s, got:\n%s", condTrg.ID, listATxt)
+	}
+
+	// Cancel condTrg on Session A.
+	cancelTxt := callOK(108, "hive_trigger_cancel", map[string]any{
+		"session_id": sA.Session.ID,
+		"trigger_id": condTrg.ID,
+	})
+	if !strings.Contains(cancelTxt, `"status": "cancelled"`) {
+		t.Fatalf("expected cancelled trigger status, got:\n%s", cancelTxt)
+	}
+
+	_ = inW.Close()
+	<-done
+
+	// 2. Headless worker locked strictly to Session A & @gpt:
+	//    - Cross-session access to Session B on ALL 6 new tools MUST fail with PERMISSION_DENIED.
+	//    - Cancelling Session B's trigger ID without passing session_id MUST fail (scoped to Session A -> TRIGGER_NOT_FOUND).
+	wInR, wInW := io.Pipe()
+	wOutR, wOutW := io.Pipe()
+	workerSrv := New(cli, Options{
+		LockedSessionID: sA.Session.ID,
+		LockedAgent:     "gpt",
+		DefaultWorkDir:  repo,
+	})
+	wDone := make(chan error, 1)
+	go func() { wDone <- workerSrv.Serve(ctx, wInR, wOutW) }()
+	wBr := bufio.NewReader(wOutR)
+
+	crossCases := []struct {
+		tool string
+		args map[string]any
+	}{
+		{"hive_memory_read", map[string]any{"session_id": sB.Session.ID}},
+		{"hive_memory_write", map[string]any{"session_id": sB.Session.ID, "mode": "append", "title": "x", "summary": "y"}},
+		{"hive_wait_external", map[string]any{"session_id": sB.Session.ID, "cmd": "true"}},
+		{"hive_trigger_cron", map[string]any{"session_id": sB.Session.ID, "expr": "@hourly"}},
+		{"hive_trigger_list", map[string]any{"session_id": sB.Session.ID}},
+		{"hive_trigger_cancel", map[string]any{"session_id": sB.Session.ID, "trigger_id": cronTrgB.ID}},
+	}
+	for i, tc := range crossCases {
+		resp := sendRPC(t, wInW, wBr, map[string]any{
+			"jsonrpc": "2.0", "id": 200 + i, "method": "tools/call",
+			"params": map[string]any{"name": tc.tool, "arguments": tc.args},
+		})
+		res := resp["result"].(map[string]any)
+		txt := res["content"].([]any)[0].(map[string]any)["text"].(string)
+		if !res["isError"].(bool) || !strings.Contains(txt, "PERMISSION_DENIED") {
+			t.Fatalf("expected PERMISSION_DENIED for locked worker calling %s on Session B, got %+v", tc.tool, resp)
+		}
+	}
+
+	// Attempting to cancel Session B's trigger_id while omitting session_id is scoped to Session A and MUST fail.
+	crossCancel := sendRPC(t, wInW, wBr, map[string]any{
+		"jsonrpc": "2.0", "id": 250, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "hive_trigger_cancel",
+			"arguments": map[string]any{"trigger_id": cronTrgB.ID},
+		},
+	})
+	ccRes := crossCancel["result"].(map[string]any)
+	ccTxt := ccRes["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !ccRes["isError"].(bool) || !strings.Contains(ccTxt, "TRIGGER_NOT_FOUND") {
+		t.Fatalf("expected TRIGGER_NOT_FOUND when Session A worker attempts to cancel Session B trigger, got %+v", crossCancel)
+	}
+
+	// Allowed self-session hive_memory_read succeeds for locked worker.
+	selfMem := sendRPC(t, wInW, wBr, map[string]any{
+		"jsonrpc": "2.0", "id": 251, "method": "tools/call",
+		"params": map[string]any{"name": "hive_memory_read", "arguments": map[string]any{}},
+	})
+	if selfMem["result"].(map[string]any)["isError"].(bool) {
+		t.Fatalf("expected locked worker self-session hive_memory_read to succeed, got %+v", selfMem)
+	}
+
+	_ = wInW.Close()
+	<-wDone
 }

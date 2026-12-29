@@ -12,6 +12,7 @@ import (
 	"github.com/wanyakun/hive/internal/config"
 	"github.com/wanyakun/hive/internal/driver"
 	"github.com/wanyakun/hive/internal/gate"
+	"github.com/wanyakun/hive/internal/memory"
 	"github.com/wanyakun/hive/internal/store"
 	"github.com/wanyakun/hive/internal/sysproc"
 )
@@ -38,13 +39,9 @@ type Scheduler struct {
 
 func newScheduler(srv *Server) *Scheduler {
 	return &Scheduler{
-		srv:     srv,
-		enabled: true,
-		drivers: map[string]driver.Driver{
-			"agy":    driver.NewAgyDriver(),
-			"codex":  driver.NewCodexDriver(),
-			"claude": driver.NewClaudeDriver(),
-		},
+		srv:           srv,
+		enabled:       true,
+		drivers:       driver.NewDefaultDrivers(),
 		activeTurns:   make(map[string]activeTurnEntry),
 		circuitBroken: make(map[string]string),
 		sessionCount:  make(map[string]int),
@@ -335,11 +332,15 @@ func (sc *Scheduler) drainSession(sessionID string) {
 			sc.mu.Unlock()
 			return
 		}
-		drv, ok := sc.drivers[m.Driver]
-		if !ok {
-			delete(sc.pending[sessionID], name)
-			sc.mu.Unlock()
-			continue
+		var drv driver.Driver
+		if strings.TrimSpace(m.RemotePeer) == "" {
+			var ok bool
+			drv, ok = sc.drivers[m.Driver]
+			if !ok {
+				delete(sc.pending[sessionID], name)
+				sc.mu.Unlock()
+				continue
+			}
 		}
 
 		timeoutMins := cfg.Limits.TurnTimeoutMins
@@ -445,12 +446,19 @@ func (sc *Scheduler) runMemberTurn(
 		fmt.Sprintf("开始无头执行 (%s / trigger #%d)", member.Driver, triggerSeq), "", 0, 0)
 
 	workDir := gate.ResolveMemberRepoWorkDir(sess, &member, "")
+	soulContent := memory.LoadMemberSoul(sess.RepoRoot, member.Name, member.Role)
+	var memoryContent string
+	if memDoc, merr := memory.ReadMemory(sess.RepoRoot); merr == nil && memDoc != nil {
+		memoryContent = memory.PromptExcerpt(memDoc.Content)
+	}
 	prompt := driver.BuildTurnPrompt(driver.PromptInput{
 		Session:          *sess,
 		Member:           member,
 		Lease:            *lease,
 		WorkDir:          workDir,
 		CharterRules:     cfg.Charter.Rules,
+		SoulContent:      soulContent,
+		MemoryContent:    memoryContent,
 		UnreadPosts:      unread,
 		ReviewRound:      reviewRound,
 		Gates:            cfg.Gates,
@@ -470,24 +478,40 @@ func (sc *Scheduler) runMemberTurn(
 	}
 
 	var boundPID int
-	res, runErr := drv.RunTurn(turnCtx, req, driver.TurnHooks{
-		OnPID: func(pid int) {
-			boundPID = pid
-			sc.mu.Lock()
-			if e, ok := sc.activeTurns[turnKey(sess.ID, member.Name)]; ok {
-				e.pid = pid
-				sc.activeTurns[turnKey(sess.ID, member.Name)] = e
-			}
-			sc.mu.Unlock()
-			_ = sc.srv.store.BindTurnPID(bgCtx, sess.ID, turn.ID, member.Name, pid)
-		},
-		OnNativeSessionID: func(nativeID string) {
-			_ = sc.srv.store.BindNativeSessionID(bgCtx, sess.ID, member.Name, nativeID)
-		},
-		OnEvent: func(ev driver.NormalizedEvent) {
-			sc.emitTurnEvent(bgCtx, sess.ID, turn.ID, member.Name, ev.Kind, ev.Summary, ev.Detail, ev.TokensIn, ev.TokensOut)
-		},
-	})
+	var res *driver.TurnResult
+	var runErr error
+	if peerName := strings.TrimSpace(member.RemotePeer); peerName != "" {
+		rdrv, rerr := sc.srv.ResolveRemoteDriver(peerName, member.Driver)
+		if rerr != nil {
+			runErr = fmt.Errorf("resolve remote peer %q: %w", peerName, rerr)
+		} else {
+			drv = rdrv
+		}
+	}
+	if runErr == nil {
+		if drv == nil {
+			runErr = fmt.Errorf("no driver available for %q", member.Driver)
+		} else {
+			res, runErr = drv.RunTurn(turnCtx, req, driver.TurnHooks{
+				OnPID: func(pid int) {
+					boundPID = pid
+					sc.mu.Lock()
+					if e, ok := sc.activeTurns[turnKey(sess.ID, member.Name)]; ok {
+						e.pid = pid
+						sc.activeTurns[turnKey(sess.ID, member.Name)] = e
+					}
+					sc.mu.Unlock()
+					_ = sc.srv.store.BindTurnPID(bgCtx, sess.ID, turn.ID, member.Name, pid)
+				},
+				OnNativeSessionID: func(nativeID string) {
+					_ = sc.srv.store.BindNativeSessionID(bgCtx, sess.ID, member.Name, nativeID)
+				},
+				OnEvent: func(ev driver.NormalizedEvent) {
+					sc.emitTurnEvent(bgCtx, sess.ID, turn.ID, member.Name, ev.Kind, ev.Summary, ev.Detail, ev.TokensIn, ev.TokensOut)
+				},
+			})
+		}
+	}
 
 	var tokensIn, tokensOut int
 	if res != nil {

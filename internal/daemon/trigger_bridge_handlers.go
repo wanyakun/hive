@@ -105,11 +105,18 @@ func (s *Server) SetBridgeInboundToken(token string) {
 }
 
 // SetTriggerEngineOptions overrides trigger.Engine options before startTriggerAndBridge is called.
+// If an engine is already running (e.g. started by Server.Start), it is stopped and cleared so the
+// next startTriggerAndBridge call constructs a fresh engine with the overridden options.
 func (s *Server) SetTriggerEngineOptions(opts trigger.Options) {
 	rt := s.getTriggerBridgeRuntime()
 	rt.mu.Lock()
+	oldEng := rt.engine
+	rt.engine = nil
 	rt.engineOpts = opts
 	rt.mu.Unlock()
+	if oldEng != nil {
+		oldEng.Stop()
+	}
 }
 
 // TriggerEngine returns the active trigger.Engine associated with this Server (nil if not started).

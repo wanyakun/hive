@@ -179,7 +179,9 @@ ORDER BY t.next_check_at ASC, t.id ASC`, nowUnix)
 	return out, rows.Err()
 }
 
-// UpdateTriggerState updates execution state, run count, check timestamps, and last result for a trigger.
+// UpdateTriggerState atomically updates execution state for an active trigger.
+// If the trigger was concurrently transitioned to a terminal state (e.g. cancelled),
+// the row is left untouched and its current persisted state is returned.
 func (s *Store) UpdateTriggerState(
 	ctx context.Context,
 	triggerID, status string,
@@ -194,18 +196,14 @@ func (s *Store) UpdateTriggerState(
 	default:
 		return nil, fmt.Errorf("invalid trigger status %q", status)
 	}
-	res, err := s.db.ExecContext(
+	if _, err := s.db.ExecContext(
 		ctx,
 		`UPDATE session_triggers
 		 SET status = ?, run_count = ?, last_checked_at = ?, next_check_at = ?, last_result = ?
-		 WHERE id = ?`,
+		 WHERE id = ? AND status = 'active'`,
 		status, runCount, lastCheckedAt, nextCheckAt, lastResult, triggerID,
-	)
-	if err != nil {
+	); err != nil {
 		return nil, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, ErrTriggerNotFound
 	}
 	return s.GetTrigger(ctx, "", triggerID)
 }

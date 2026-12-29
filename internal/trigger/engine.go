@@ -222,6 +222,9 @@ func (e *Engine) evaluateCondition(ctx context.Context, sess *store.Session, trg
 		if err != nil {
 			return err
 		}
+		if updated.Status != "fired" || updated.RunCount != nextRun {
+			return nil
+		}
 		if e.cb.OnFired != nil {
 			return e.cb.OnFired(ctx, FireEvent{
 				Trigger: *updated,
@@ -238,6 +241,9 @@ func (e *Engine) evaluateCondition(ctx context.Context, sess *store.Session, trg
 		updated, err := e.store.UpdateTriggerState(ctx, trg.ID, "expired", trg.RunCount, nowUnix, 0, lastResult)
 		if err != nil {
 			return err
+		}
+		if updated.Status != "expired" {
+			return nil
 		}
 		if e.cb.OnExpired != nil {
 			return e.cb.OnExpired(ctx, ExpireEvent{
@@ -269,6 +275,9 @@ func (e *Engine) evaluateCron(ctx context.Context, sess *store.Session, trg stor
 		updated, err := e.store.UpdateTriggerState(ctx, trg.ID, "expired", trg.RunCount, nowUnix, 0, "cron expired")
 		if err != nil {
 			return err
+		}
+		if updated.Status != "expired" {
+			return nil
 		}
 		if e.cb.OnExpired != nil {
 			return e.cb.OnExpired(ctx, ExpireEvent{
@@ -307,6 +316,9 @@ func (e *Engine) evaluateCron(ctx context.Context, sess *store.Session, trg stor
 	updated, err := e.store.UpdateTriggerState(ctx, trg.ID, nextStatus, nextRun, nowUnix, nextCheckAt, lastResult)
 	if err != nil {
 		return err
+	}
+	if updated.Status == "cancelled" || updated.RunCount != nextRun {
+		return nil
 	}
 	if e.cb.OnFired != nil {
 		return e.cb.OnFired(ctx, FireEvent{

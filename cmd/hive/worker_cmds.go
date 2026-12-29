@@ -359,7 +359,7 @@ func newWorkerAdoptCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "adopt <name>",
-		Short: "将外部已有的 agy / codex 原生会话无损纳管进当前 Hive Session（支持 @coord 与外部已有 Worktree）",
+		Short: "将外部已有的 AI CLI 原生会话无损纳管进当前 Hive Session（支持 @coord 与外部已有 Worktree）",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -411,7 +411,7 @@ func newWorkerAdoptCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&nativeID, "native-id", "", "已有原生 agy conversation_id 或 codex thread_id")
 	cmd.Flags().StringVar(&role, "role", "worker", "成员角色（coordinator | worker | verifier | monitor）")
-	cmd.Flags().StringVar(&driver, "driver", "codex", "底层 CLI 驱动（agy | codex）")
+	cmd.Flags().StringVar(&driver, "driver", "codex", "底层 CLI 驱动（agy | codex | claude | gemini | opencode | acp）")
 	cmd.Flags().StringVar(&model, "model", "", "绑定模型名（留空继承原会话/CLI 默认）")
 	cmd.Flags().StringVar(&workspace, "workspace", "inherit", "工作区模式（inherit 原地目录 | worktree 新建分支 | external 已有目录 | readonly 只读）")
 	cmd.Flags().StringVar(&worktreePath, "worktree-path", "", "可选：绑定外部已有目录/Worktree（搭配 --workspace external 使用，不新建且防误删）")

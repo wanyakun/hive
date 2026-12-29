@@ -7,7 +7,11 @@ func TestNewRootCmdBuildsWithoutFlagConflicts(t *testing.T) {
 	if root == nil {
 		t.Fatalf("expected non-nil root command")
 	}
-	want := []string{"cockpit", "desktop", "worker", "daemon", "_cockpit-left", "_cockpit-center", "_cockpit-right"}
+	want := []string{
+		"cockpit", "desktop", "worker", "daemon",
+		"memory", "templates", "trigger", "decide", "review-diff", "serve", "peer",
+		"_cockpit-left", "_cockpit-center", "_cockpit-right",
+	}
 	for _, name := range want {
 		found := false
 		for _, c := range root.Commands() {
@@ -65,8 +69,18 @@ func TestNewRootCmdBuildsWithoutFlagConflicts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("find new cmd: %v", err)
 	}
-	if newCmd.Flags().Lookup("mode") == nil {
-		t.Fatalf("expected --mode flag on hive new")
+	for _, f := range []string{"mode", "template"} {
+		if newCmd.Flags().Lookup(f) == nil {
+			t.Fatalf("expected --%s flag on hive new", f)
+		}
+	}
+
+	archiveCmd, _, err := root.Find([]string{"archive"})
+	if err != nil {
+		t.Fatalf("find archive cmd: %v", err)
+	}
+	if archiveCmd.Flags().Lookup("remember") == nil {
+		t.Fatalf("expected --remember flag on hive archive")
 	}
 }
 

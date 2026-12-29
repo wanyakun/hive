@@ -58,6 +58,7 @@ type CreateSessionParams struct {
 	Name        string              `json:"name"`
 	RepoRoot    string              `json:"repo_root"`
 	Mode        string              `json:"mode,omitempty"`
+	Template    string              `json:"template,omitempty"`
 	SubRepos    []store.SubRepoSpec `json:"sub_repos,omitempty"`
 	CoordDriver string              `json:"coord_driver"`
 	CoordModel  string              `json:"coord_model"`
@@ -80,8 +81,9 @@ type ResolveSessionParams struct {
 }
 
 type SessionIDParams struct {
-	SessionID string `json:"session_id"`
-	Force     bool   `json:"force,omitempty"`
+	SessionID  string `json:"session_id"`
+	Force      bool   `json:"force,omitempty"`
+	MemoryNote string `json:"memory_note,omitempty"`
 }
 
 type AddWorkerParams struct {

@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/wanyakun/hive/internal/daemon"
+	"github.com/wanyakun/hive/internal/memory"
 	"github.com/wanyakun/hive/internal/store"
 )
 
@@ -535,6 +536,148 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		}, &m)
 		return m, err
 
+	case "hive_memory_read":
+		sid, _, err := s.resolveIdentity(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		var doc memory.MemoryDoc
+		err = s.client.Call(ctx, "memory.read", daemon.MemoryReadParams{
+			SessionID: sid,
+		}, &doc)
+		return doc, err
+
+	case "hive_memory_write":
+		sid, _, err := s.resolveIdentity(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		mode := strings.ToLower(strings.TrimSpace(argString(args, "mode")))
+		content := argString(args, "content")
+		title := argString(args, "title")
+		summary := argString(args, "summary")
+		if mode == "" && content == "" && (strings.TrimSpace(title) != "" || strings.TrimSpace(summary) != "") {
+			mode = "append"
+		}
+		var expPtr *int
+		if v, ok := argInt(args, "expected_version"); ok {
+			exp := v
+			expPtr = &exp
+		}
+		var doc memory.MemoryDoc
+		err = s.client.Call(ctx, "memory.write", daemon.MemoryWriteParams{
+			SessionID:       sid,
+			Content:         content,
+			ExpectedVersion: expPtr,
+			Mode:            mode,
+			Title:           title,
+			Summary:         summary,
+		}, &doc)
+		return doc, err
+
+	case "hive_wait_external":
+		sid, agent, err := s.resolveIdentity(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		cmdExpr := strings.TrimSpace(argString(args, "cmd", "expr"))
+		if cmdExpr == "" {
+			return nil, fmt.Errorf("hive_wait_external 需要提供非空 cmd 探测命令")
+		}
+		wakeMember := strings.TrimPrefix(strings.TrimSpace(argString(args, "wake_member")), "@")
+		if wakeMember == "" {
+			wakeMember = agent
+		}
+		if wakeMember == "" {
+			wakeMember = "coord"
+		}
+		intervalSecs := 15
+		if v, ok := argInt(args, "interval_secs"); ok && v > 0 {
+			intervalSecs = v
+		}
+		timeoutSecs := 3600
+		if v, ok := argInt(args, "timeout_secs"); ok && v >= 0 {
+			timeoutSecs = v
+		}
+		var trg store.Trigger
+		err = s.client.Call(ctx, "trigger.add", daemon.TriggerAddParams{
+			SessionID:    sid,
+			Kind:         "condition",
+			Name:         strings.TrimSpace(argString(args, "name")),
+			Expr:         cmdExpr,
+			IntervalSecs: intervalSecs,
+			TimeoutSecs:  timeoutSecs,
+			WakeMember:   wakeMember,
+			WakePrompt:   strings.TrimSpace(argString(args, "wake_prompt", "prompt")),
+			MaxRuns:      1,
+		}, &trg)
+		return trg, err
+
+	case "hive_trigger_cron":
+		sid, agent, err := s.resolveIdentity(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		expr := strings.TrimSpace(argString(args, "expr"))
+		if expr == "" {
+			return nil, fmt.Errorf("hive_trigger_cron 需要提供非空 expr（如 \"*/5 * * * *\" 或 \"@every 5m\"）")
+		}
+		wakeMember := strings.TrimPrefix(strings.TrimSpace(argString(args, "wake_member")), "@")
+		if wakeMember == "" {
+			wakeMember = agent
+		}
+		if wakeMember == "" {
+			wakeMember = "coord"
+		}
+		maxRuns := 0
+		if v, ok := argInt(args, "max_runs"); ok && v >= 0 {
+			maxRuns = v
+		}
+		timeoutSecs := 0
+		if v, ok := argInt(args, "timeout_secs"); ok && v >= 0 {
+			timeoutSecs = v
+		}
+		var trg store.Trigger
+		err = s.client.Call(ctx, "trigger.add", daemon.TriggerAddParams{
+			SessionID:   sid,
+			Kind:        "cron",
+			Name:        strings.TrimSpace(argString(args, "name")),
+			Expr:        expr,
+			TimeoutSecs: timeoutSecs,
+			WakeMember:  wakeMember,
+			WakePrompt:  strings.TrimSpace(argString(args, "wake_prompt", "prompt")),
+			MaxRuns:     maxRuns,
+		}, &trg)
+		return trg, err
+
+	case "hive_trigger_list":
+		sid, _, err := s.resolveIdentity(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		var list []store.Trigger
+		err = s.client.Call(ctx, "trigger.list", daemon.TriggerListParams{
+			SessionID: sid,
+			Status:    strings.TrimSpace(argString(args, "status")),
+		}, &list)
+		return list, err
+
+	case "hive_trigger_cancel":
+		sid, _, err := s.resolveIdentity(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		triggerID := strings.TrimSpace(argString(args, "trigger_id"))
+		if triggerID == "" {
+			return nil, fmt.Errorf("hive_trigger_cancel 需要提供 trigger_id")
+		}
+		var trg store.Trigger
+		err = s.client.Call(ctx, "trigger.cancel", daemon.TriggerCancelParams{
+			SessionID: sid,
+			TriggerID: triggerID,
+		}, &trg)
+		return trg, err
+
 	default:
 		return nil, fmt.Errorf("unknown tool %q", name)
 	}
@@ -689,6 +832,90 @@ func toolDefinitions() []map[string]any {
 					"force":          map[string]any{"type": "boolean"},
 				},
 				"required": []string{"name"},
+			},
+		},
+		{
+			"name":        "hive_memory_read",
+			"description": "读取当前 Hive Session 所属项目的长期记忆库（.hive/MEMORY.md）及其乐观锁版本号。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "可选：目标 Hive Session ID"},
+				},
+			},
+		},
+		{
+			"name":        "hive_memory_write",
+			"description": "写入或追加项目长期记忆库（.hive/MEMORY.md，16 KiB 有界自动淘汰 + 乐观锁 expected_version 防并发覆盖）。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id":       map[string]any{"type": "string", "description": "可选：目标 Hive Session ID"},
+					"mode":             map[string]any{"type": "string", "enum": []string{"set", "append"}, "description": "写入模式：append 追加经验条目，set 全量乐观锁覆盖"},
+					"content":          map[string]any{"type": "string", "description": "set 模式的完整正文（或 append 模式的摘要回退）"},
+					"expected_version": map[string]any{"type": "integer", "description": "set 模式乐观锁期望版本号（0=仅新建，N=匹配当前版本，-1=强制覆盖）"},
+					"title":            map[string]any{"type": "string", "description": "append 模式的记忆条目标题"},
+					"summary":          map[string]any{"type": "string", "description": "append 模式的记忆条目正文"},
+				},
+			},
+		},
+		{
+			"name":        "hive_wait_external",
+			"description": "注册内核轻量条件触发器：由 hived 低频轮询执行探测命令（0 Token），退出码为 0 时自动发帖并唤醒目标成员，超时自动发出回查告警。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id":    map[string]any{"type": "string"},
+					"agent":         map[string]any{"type": "string"},
+					"cmd":           map[string]any{"type": "string", "description": "条件探测命令（在仓库根目录执行，退出码 0 触发）"},
+					"name":          map[string]any{"type": "string", "description": "可选：触发器名称"},
+					"interval_secs": map[string]any{"type": "integer", "description": "轮询间隔秒数（默认 15）"},
+					"timeout_secs":  map[string]any{"type": "integer", "description": "超时告警秒数（默认 3600，0=不超时）"},
+					"wake_member":   map[string]any{"type": "string", "description": "条件满足时唤醒的目标成员（默认当前 agent 或 coord）"},
+					"wake_prompt":   map[string]any{"type": "string", "description": "唤醒时附带的说明或提示词"},
+				},
+				"required": []string{"cmd"},
+			},
+		},
+		{
+			"name":        "hive_trigger_cron",
+			"description": "注册内核定时巡检触发器（支持标准 5 段 Cron 及 @every/@hourly/@daily），到点自动发帖并唤醒指定成员。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id":   map[string]any{"type": "string"},
+					"agent":        map[string]any{"type": "string"},
+					"expr":         map[string]any{"type": "string", "description": "Cron 表达式（如 */5 * * * * 或 @every 10m）"},
+					"name":         map[string]any{"type": "string", "description": "可选：触发器名称"},
+					"wake_member":  map[string]any{"type": "string", "description": "到点唤醒的目标成员（默认当前 agent 或 coord）"},
+					"wake_prompt":  map[string]any{"type": "string", "description": "定时巡检提示词"},
+					"max_runs":     map[string]any{"type": "integer", "description": "最大触发次数（0=不限）"},
+					"timeout_secs": map[string]any{"type": "integer", "description": "可选有效期秒数（0=不限）"},
+				},
+				"required": []string{"expr"},
+			},
+		},
+		{
+			"name":        "hive_trigger_list",
+			"description": "列出当前 Hive Session 内的轻量触发器（仅限当前隔离 Session，禁止跨会话查询）。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string"},
+					"status":     map[string]any{"type": "string", "enum": []string{"active", "fired", "expired", "cancelled"}, "description": "可选：按状态筛选"},
+				},
+			},
+		},
+		{
+			"name":        "hive_trigger_cancel",
+			"description": "取消当前 Hive Session 内指定 ID 的活跃触发器。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string"},
+					"trigger_id": map[string]any{"type": "string", "description": "待取消的触发器 ID"},
+				},
+				"required": []string{"trigger_id"},
 			},
 		},
 	}

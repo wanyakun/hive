@@ -22,6 +22,7 @@ func newNewSessionCmd() *cobra.Command {
 		coordModel  string
 		repoDir     string
 		mode        string
+		templateID  string
 		phase       string
 		empty       bool
 		launch      bool
@@ -57,6 +58,7 @@ func newNewSessionCmd() *cobra.Command {
 				Name:        name,
 				RepoRoot:    repoDir,
 				Mode:        normMode,
+				Template:    strings.TrimSpace(templateID),
 				CoordDriver: coordDriver,
 				CoordModel:  coordModel,
 				Phase:       phase,
@@ -103,6 +105,7 @@ func newNewSessionCmd() *cobra.Command {
 	cmd.Flags().StringVar(&coordModel, "model", "", "Coordinator 默认模型")
 	cmd.Flags().StringVar(&repoDir, "repo", "", "目标 Git 仓库路径（默认为当前目录）")
 	cmd.Flags().StringVar(&mode, "mode", "", "会话模式（solo | team | writing | research，默认 team）")
+	cmd.Flags().StringVar(&templateID, "template", "", "团队预设模板 ID（如 fullstack-redblue | writing-editorial | research-synthesis，自动初始化角色与 SOUL.md）")
 	cmd.Flags().StringVar(&phase, "phase", "", "初始阶段名称（默认读取 .hive.toml）")
 	cmd.Flags().BoolVar(&empty, "empty", false, "跳过 .hive.toml 模板，仅创建 @coord")
 	cmd.Flags().BoolVar(&launch, "launch", false, "创建后直接 exec 进入原生 @coord 对话")
@@ -246,9 +249,10 @@ func newStatusCmd() *cobra.Command {
 }
 
 func newArchiveSessionCmd() *cobra.Command {
+	var remember string
 	cmd := &cobra.Command{
 		Use:   "archive <session>",
-		Short: "归档 Hive Session，释放主工作树占用并导出只读 BOARD.md",
+		Short: "归档 Hive Session，释放主工作树占用、导出只读 BOARD.md 并可选沉淀经验至 .hive/MEMORY.md",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -265,16 +269,24 @@ func newArchiveSessionCmd() *cobra.Command {
 				return err
 			}
 			var res map[string]any
-			if err := client.Call(ctx, "session.archive", daemon.SessionIDParams{SessionID: sess.ID}, &res); err != nil {
+			if err := client.Call(ctx, "session.archive", daemon.SessionIDParams{
+				SessionID:  sess.ID,
+				MemoryNote: strings.TrimSpace(remember),
+			}, &res); err != nil {
 				return err
 			}
 			if flagJSON {
 				return printJSON(res)
 			}
-			fmt.Printf("已归档 Hive Session：%s (%s)，已释放主工作树占用。\n", sess.ID, sess.Name)
+			if strings.TrimSpace(remember) != "" {
+				fmt.Printf("已归档 Hive Session：%s (%s)，已释放主工作树占用并沉淀经验至 .hive/MEMORY.md。\n", sess.ID, sess.Name)
+			} else {
+				fmt.Printf("已归档 Hive Session：%s (%s)，已释放主工作树占用。\n", sess.ID, sess.Name)
+			}
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&remember, "remember", "", "归档时顺带追加沉淀至项目 .hive/MEMORY.md 的经验摘要")
 	return cmd
 }
 
