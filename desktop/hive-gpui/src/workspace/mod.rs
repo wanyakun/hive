@@ -39,9 +39,11 @@ use crate::fs_browser::{
 };
 use crate::llm_quota::{LlmQuotaSnapshot, fetch_all_llm_quotas};
 use crate::models::{
-    BoardPost, DiffViewMode, GitContext, ListeningPort, Member, NavRailMode, ProjectGroup,
-    QuickCommand, SavedSessionTabs, SavedTabDescriptor, Session, SessionStatus, SettingsCategory,
-    StreamEvent, SubRepoSpec, TurnEvent, sort_members_for_display,
+    BoardPost, DiffLineComment, DiffViewMode, GitContext, ListeningPort, Member, NavRailMode,
+    ProjectGroup, QuickCommand, SavedSessionTabs, SavedTabDescriptor, Session, SessionStatus,
+    SettingsCategory, StreamEvent, SubRepoSpec, TurnEvent, add_diff_line_comment,
+    format_diff_review_markdown, group_diff_comments_by_file, remove_diff_line_comment,
+    sort_members_for_display,
 };
 use crate::terminal::{TerminalLinkTarget, TerminalSession, TerminalView, TerminalViewEvent};
 use crate::text_input::{TextField, TextFieldEvent};
@@ -691,12 +693,21 @@ pub struct WorkspaceApp {
     // Right inspector & composer inputs
     pub right_tab: RightInspectorTab,
     pub post_type: String,
+    pub post_silent: bool,
     pub post_mentions_input: Entity<TextField>,
     pub post_lock_input: Entity<TextField>,
     pub post_title_input: Entity<TextField>,
     pub post_body_input: Entity<TextField>,
     pub plan_title_input: Entity<TextField>,
     pub plan_line_input: Entity<TextField>,
+    pub answering_decision_seqs: HashSet<i32>,
+
+    // Git Diff line-level review comments (#6.5)
+    pub diff_comments: Vec<DiffLineComment>,
+    pub diff_comment_next_id: u64,
+    pub active_diff_comment_anchor: Option<(String, String, usize, String)>,
+    pub diff_comment_input: Entity<TextField>,
+    pub diff_review_target: String,
 
     // Center multi-tab workspace (remembered per session!)
     pub session_tabs: HashMap<String, SessionTabSet>,
@@ -777,12 +788,23 @@ impl WorkspaceApp {
             cx.new(|cx| TextField::new("以 @human 插话发言，Enter 直接发送...", palette, cx));
         let plan_title_input = cx.new(|cx| TextField::new("输入全局主目标标题", palette, cx));
         let plan_line_input = cx.new(|cx| TextField::new("输入阶段目标与当前策略说明", palette, cx));
+        let diff_comment_input = cx.new(|cx| {
+            TextField::new("输入行级审阅意见，Enter 添加，Esc 取消...", palette, cx)
+                .with_borderless()
+        });
 
         // Pressing Enter in post_body_input immediately sends @human board message!
         cx.subscribe(&post_body_input, |this, _, ev: &TextFieldEvent, cx| {
             if matches!(ev, TextFieldEvent::Submit(_)) {
                 this.submit_board_post(cx);
             }
+        })
+        .detach();
+
+        cx.subscribe(&diff_comment_input, |this, _, ev: &TextFieldEvent, cx| match ev {
+            TextFieldEvent::Changed(_) => cx.notify(),
+            TextFieldEvent::Submit(_) => this.commit_active_diff_comment(cx),
+            TextFieldEvent::Escape => this.cancel_active_diff_comment(cx),
         })
         .detach();
 
@@ -1010,12 +1032,19 @@ impl WorkspaceApp {
             show_uninstalled_agents: false,
             right_tab: RightInspectorTab::Explorer,
             post_type: "HUMAN_STEER".to_string(),
+            post_silent: false,
             post_mentions_input,
             post_lock_input,
             post_title_input,
             post_body_input,
             plan_title_input,
             plan_line_input,
+            answering_decision_seqs: HashSet::new(),
+            diff_comments: Vec::new(),
+            diff_comment_next_id: 1,
+            active_diff_comment_anchor: None,
+            diff_comment_input,
+            diff_review_target: String::new(),
             session_tabs: HashMap::new(),
             pinned_tab_ids: HashSet::new(),
             next_tab_id: 1,
@@ -1128,6 +1157,7 @@ impl WorkspaceApp {
             &self.post_body_input,
             &self.plan_title_input,
             &self.plan_line_input,
+            &self.diff_comment_input,
         ] {
             field.update(cx, |f, cx| {
                 f.set_palette(palette);
@@ -1751,9 +1781,15 @@ impl WorkspaceApp {
             if post.author.eq_ignore_ascii_case("human") {
                 continue;
             }
-            let cat = classify_board_post_category(&post.post_type);
+            let cat = if !post.silent && post.has_decision_card() && !post.is_decision_answered() {
+                ActivityCategory::NeedsAttention
+            } else {
+                classify_board_post_category(&post.post_type)
+            };
             let title = if !post.title.trim().is_empty() {
                 post.title.trim().to_string()
+            } else if !post.ask.trim().is_empty() {
+                post.ask.trim().to_string()
             } else {
                 post.body.lines().next().unwrap_or("").trim().to_string()
             };
@@ -1786,7 +1822,7 @@ impl WorkspaceApp {
                 },
                 summary: summary.clone(),
                 timestamp: post.created_at.max(now_ts),
-                unread: true,
+                unread: !post.silent,
             };
             push_unique(
                 &mut self.activity_items,
@@ -1794,7 +1830,8 @@ impl WorkspaceApp {
                 &self.read_activity_ids,
                 item,
             );
-            if self.prefs.enable_os_notifications
+            if !post.silent
+                && self.prefs.enable_os_notifications
                 && !notified_members_this_tick.contains(&post.author)
                 && matches!(
                     cat,
@@ -1894,6 +1931,11 @@ impl WorkspaceApp {
             self.active_member_name.clear();
             self.active_sub_repo_dir = None;
             self.plan_focused = false;
+            self.diff_comments.clear();
+            self.active_diff_comment_anchor = None;
+            self.diff_review_target.clear();
+            self.answering_decision_seqs.clear();
+            self.diff_comment_input.update(cx, |f, cx| f.clear(cx));
             if let Some(s) = self.sessions.iter().find(|x| x.id == session_id) {
                 self.selected_project_root = s.repo_root.clone();
             }
@@ -6816,23 +6858,244 @@ impl WorkspaceApp {
             .trim_start_matches('@')
             .to_string();
 
-        match self.daemon.post_board(
+        let silent = self.post_silent || self.post_type.eq_ignore_ascii_case("PROGRESS");
+        match self.daemon.post_board_ext(
             &self.active_session_id,
             &self.post_type,
             mentions,
             &title,
             &body,
             &lock_to,
+            silent,
         ) {
             Ok(_) => {
                 self.post_body_input.update(cx, |f, cx| f.clear(cx));
                 self.post_title_input.update(cx, |f, cx| f.clear(cx));
                 self.post_lock_input.update(cx, |f, cx| f.clear(cx));
+                self.post_silent = false;
                 self.refresh_active_data(false, cx);
-                self.set_toast("已发送 @human 留言并通知相关角色", false, cx);
+                self.set_toast(
+                    if silent {
+                        "已发送静默留言（不触发唤醒）"
+                    } else {
+                        "已发送 @human 留言并通知相关角色"
+                    },
+                    false,
+                    cx,
+                );
             }
             Err(err) => {
                 self.set_toast(format!("发帖失败: {err}"), true, cx);
+            }
+        }
+    }
+
+    /// Submits a structured human decision (`board.answer`) for a decision card post and refreshes the board.
+    pub fn answer_decision_card(
+        &mut self,
+        post_seq: i32,
+        choice: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_session_id.is_empty() {
+            self.set_toast("请先选择或创建 Hive Session", true, cx);
+            return;
+        }
+        let choice_trimmed = choice.trim().to_string();
+        if choice_trimmed.is_empty() {
+            return;
+        }
+        if self
+            .board_posts
+            .iter()
+            .any(|p| p.seq == post_seq && p.is_decision_answered())
+            || !self.answering_decision_seqs.insert(post_seq)
+        {
+            return;
+        }
+        let res =
+            self.daemon
+                .answer_decision(&self.active_session_id, post_seq, &choice_trimmed, "");
+        self.answering_decision_seqs.remove(&post_seq);
+        match res {
+            Ok(_) => {
+                self.refresh_active_data(false, cx);
+                self.set_toast(
+                    format!("已拍板决策 #{post_seq}：{choice_trimmed}"),
+                    false,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.set_toast(format!("提交决策失败: {err}"), true, cx);
+            }
+        }
+    }
+
+    pub fn open_diff_comment_editor(
+        &mut self,
+        file_path: String,
+        side: String,
+        line_no: usize,
+        code_snippet: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_diff_comment_anchor = Some((file_path, side, line_no, code_snippet));
+        self.diff_comment_input.update(cx, |f, cx| f.clear(cx));
+        let fh = self.diff_comment_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    pub fn commit_active_diff_comment(&mut self, cx: &mut Context<Self>) {
+        let Some((file_path, side, line_no, code_snippet)) =
+            self.active_diff_comment_anchor.clone()
+        else {
+            return;
+        };
+        let comment = self.diff_comment_input.read(cx).text().trim().to_string();
+        if comment.is_empty() {
+            self.set_toast("请输入审阅批注内容", true, cx);
+            return;
+        }
+        if add_diff_line_comment(
+            &mut self.diff_comments,
+            &mut self.diff_comment_next_id,
+            file_path,
+            side,
+            line_no,
+            code_snippet,
+            comment,
+        )
+        .is_some()
+        {
+            self.active_diff_comment_anchor = None;
+            self.diff_comment_input.update(cx, |f, cx| f.clear(cx));
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_active_diff_comment(&mut self, cx: &mut Context<Self>) {
+        self.active_diff_comment_anchor = None;
+        self.diff_comment_input.update(cx, |f, cx| f.clear(cx));
+        cx.notify();
+    }
+
+    pub fn delete_diff_comment(&mut self, id: u64, cx: &mut Context<Self>) {
+        if remove_diff_line_comment(&mut self.diff_comments, id) {
+            cx.notify();
+        }
+    }
+
+    pub fn clear_diff_comments(&mut self, cx: &mut Context<Self>) {
+        self.diff_comments.clear();
+        self.active_diff_comment_anchor = None;
+        self.diff_comment_input.update(cx, |f, cx| f.clear(cx));
+        cx.notify();
+    }
+
+    pub fn diff_review_candidates(&self) -> Vec<String> {
+        let Some(st) = &self.session_status else {
+            return Vec::new();
+        };
+        st.members
+            .iter()
+            .filter(|m| !m.is_retired() && !m.name.eq_ignore_ascii_case("human"))
+            .map(|m| m.name.clone())
+            .collect()
+    }
+
+    pub fn effective_diff_review_target(&self) -> String {
+        let candidates = self.diff_review_candidates();
+        if candidates.is_empty() {
+            return String::new();
+        }
+        let chosen = self.diff_review_target.trim();
+        if !chosen.is_empty() && candidates.iter().any(|c| c == chosen) {
+            return chosen.to_string();
+        }
+        let active = self.active_member_name.trim();
+        if !active.is_empty() && candidates.iter().any(|c| c == active) {
+            return active.to_string();
+        }
+        if let Some(st) = &self.session_status {
+            let lock_owner = st.lease.owner_member.trim();
+            if !lock_owner.is_empty() && candidates.iter().any(|c| c == lock_owner) {
+                return lock_owner.to_string();
+            }
+            if let Some(worker) = st
+                .members
+                .iter()
+                .find(|m| !m.is_retired() && m.role.eq_ignore_ascii_case("worker"))
+            {
+                return worker.name.clone();
+            }
+        }
+        candidates[0].clone()
+    }
+
+    pub fn cycle_diff_review_target(&mut self, cx: &mut Context<Self>) {
+        let candidates = self.diff_review_candidates();
+        if candidates.len() <= 1 {
+            return;
+        }
+        let current = self.effective_diff_review_target();
+        let next_idx = candidates
+            .iter()
+            .position(|c| c == &current)
+            .map(|i| (i + 1) % candidates.len())
+            .unwrap_or(0);
+        self.diff_review_target = candidates[next_idx].clone();
+        cx.notify();
+    }
+
+    pub fn send_diff_review_comments(&mut self, cx: &mut Context<Self>) {
+        if self.active_session_id.is_empty() {
+            self.set_toast("请先选择活跃 Hive Session 后再发送审查批注", true, cx);
+            return;
+        }
+        if self.diff_comments.is_empty() {
+            return;
+        }
+        let target = self.effective_diff_review_target();
+        if target.is_empty() {
+            self.set_toast("当前会话暂无可派发的活跃角色", true, cx);
+            return;
+        }
+        let body = format_diff_review_markdown(&self.diff_comments);
+        if body.is_empty() {
+            return;
+        }
+        let grouped = group_diff_comments_by_file(&self.diff_comments);
+        let count = self.diff_comments.len();
+        let title = if grouped.len() == 1 {
+            let file = grouped.keys().next().cloned().unwrap_or_default();
+            format!("Diff 审查批注：{file}（{count} 条）")
+        } else {
+            format!("Diff 审查批注：{} 个文件（{count} 条）", grouped.len())
+        };
+
+        match self.daemon.post_board_review(
+            &self.active_session_id,
+            &target,
+            &title,
+            &body,
+            &target,
+        ) {
+            Ok(_) => {
+                self.diff_comments.clear();
+                self.active_diff_comment_anchor = None;
+                self.diff_comment_input.update(cx, |f, cx| f.clear(cx));
+                self.refresh_active_data(false, cx);
+                self.set_toast(
+                    format!("已发送 {count} 条 Diff 审查批注给 @{target} 并移交写锁"),
+                    false,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.set_toast(format!("发送 Diff 审查批注失败: {err}"), true, cx);
             }
         }
     }

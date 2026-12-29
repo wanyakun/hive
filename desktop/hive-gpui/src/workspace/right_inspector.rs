@@ -19,6 +19,7 @@ use crate::fs_browser::{
     split_dir_and_filename,
 };
 use crate::icons::{UiIcon, agent_brand_icon, ui_icon, ui_tooltip};
+use crate::models::{BoardPost, DecisionOption, Session, WriteLease};
 use crate::theme::ThemePalette;
 use crate::workspace::left_sidebar::format_compact_age;
 use crate::workspace::{
@@ -1592,21 +1593,47 @@ impl WorkspaceApp {
 
     fn render_board_plan_view(&self, cx: &mut Context<Self>) -> gpui::Div {
         let p = self.palette;
-        let plan = self
-            .active_session()
-            .map(|s| s.parsed_plan())
-            .unwrap_or_default();
+        let active_sess = self.active_session();
+        let plan = active_sess.map(|s| s.parsed_plan()).unwrap_or_default();
         let lock_owner = self
             .session_status
             .as_ref()
             .map(|s| s.lease.owner_member.clone())
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                self.active_session()
+                active_sess
                     .map(|s| s.lock_owner.clone())
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or_else(|| "-".to_string());
+        let active_leases: Vec<(String, String)> = self
+            .session_status
+            .as_ref()
+            .map(|st| {
+                st.leases
+                    .iter()
+                    .filter(|l| {
+                        !l.status.eq_ignore_ascii_case("released")
+                            && !l.repo_root.trim().is_empty()
+                    })
+                    .map(|l| {
+                        let repo = lease_short_repo_name(l, active_sess);
+                        let owner = if l.owner_member.trim().is_empty() {
+                            "-".to_string()
+                        } else {
+                            l.owner_member.trim().to_string()
+                        };
+                        (repo, owner)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_multi_leases = active_leases.len() > 1;
+        let multi_lease_summary = active_leases
+            .iter()
+            .map(|(repo, owner)| format!("{repo}: 🔒@{owner}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
         let active_members: Vec<String> = self
             .session_status
             .as_ref()
@@ -1675,6 +1702,7 @@ impl WorkspaceApp {
                     .gap_1()
                     .child(
                         div()
+                            .id("bp-hdr-lock-badge")
                             .px_1p5()
                             .py(px(1.0))
                             .rounded(px(4.0))
@@ -1682,7 +1710,18 @@ impl WorkspaceApp {
                             .text_color(p.warning)
                             .text_size(crate::theme::ui_px(10.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(format!("🔒 @{lock_owner}")),
+                            .when(has_multi_leases, |this| {
+                                this.tooltip(ui_tooltip(
+                                    "多仓子仓写锁分布",
+                                    multi_lease_summary.clone(),
+                                    p,
+                                ))
+                            })
+                            .child(if has_multi_leases {
+                                format!("🔒 {} 仓锁", active_leases.len())
+                            } else {
+                                format!("🔒 @{lock_owner}")
+                            }),
                     )
                     .child(header_icon_btn(
                         "bp-refresh",
@@ -1695,6 +1734,57 @@ impl WorkspaceApp {
                         }),
                     )),
             );
+
+        // Compact multi-repo write-lock ribbon directly under top header when >1 sub-repo leases exist
+        let multi_lease_bar = has_multi_leases.then(|| {
+            let mut row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.0))
+                .px_2p5()
+                .py_1()
+                .bg(p.bg_sidebar)
+                .border_b_1()
+                .border_color(p.border);
+            for (idx, (repo, owner)) in active_leases.iter().enumerate() {
+                if idx > 0 {
+                    row = row.child(
+                        div()
+                            .text_size(crate::theme::ui_px(9.5))
+                            .text_color(p.text_muted)
+                            .child("·"),
+                    );
+                }
+                row = row.child(
+                    div()
+                        .id(("bp-multi-lease", idx))
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .px_1p5()
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(p.bg_elevated)
+                        .border_1()
+                        .border_color(p.border)
+                        .text_size(crate::theme::ui_px(9.5))
+                        .child(
+                            div()
+                                .font_family(SharedString::from("Menlo"))
+                                .text_color(p.text_secondary)
+                                .child(format!("{repo}:")),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.warning)
+                                .child(format!("🔒@{owner}")),
+                        ),
+                );
+            }
+            row
+        });
 
         // Collapsible compact PLAN & Write-Lock Card
         let plan_section = if self.plan_card_collapsed {
@@ -1913,12 +2003,34 @@ impl WorkspaceApp {
                 let mut th_box = div()
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
+                    .gap(px(4.0))
                     .pt_1()
                     .border_t_1()
                     .border_color(p.border);
                 for th in plan.threads {
-                    th_box = th_box.child(
+                    let (st_bg, st_fg) = match th.status.trim().to_ascii_lowercase().as_str() {
+                        "done" => (p.success_bg, p.success),
+                        "in_progress" => (p.accent_bg, p.accent),
+                        "blocked" => (p.danger_bg, p.danger),
+                        _ => (p.bg_sidebar, p.text_muted),
+                    };
+                    let deps_str = if th.deps.is_empty() {
+                        String::new()
+                    } else {
+                        format!("← {}", th.deps.join(", "))
+                    };
+                    let deliverable_summary = if !th.deliverable.trim().is_empty() {
+                        th.deliverable.trim().to_string()
+                    } else {
+                        th.summary.trim().to_string()
+                    };
+                    let short_sha = compact_commit_ref(&th.commit_sha);
+                    let has_meta_row = !deps_str.is_empty()
+                        || !deliverable_summary.is_empty()
+                        || !short_sha.is_empty()
+                        || th.post_seq > 0;
+
+                    let mut th_item = div().flex().flex_col().gap(px(2.0)).child(
                         div()
                             .flex()
                             .items_center()
@@ -1927,19 +2039,109 @@ impl WorkspaceApp {
                             .text_size(crate::theme::ui_px(10.5))
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_color(p.text_primary)
-                                    .truncate()
-                                    .child(th.name),
+                                    .when(!th.id.trim().is_empty(), |r| {
+                                        r.child(
+                                            div()
+                                                .px_1()
+                                                .rounded(px(3.0))
+                                                .bg(p.bg_sidebar)
+                                                .font_family(SharedString::from("Menlo"))
+                                                .text_size(crate::theme::ui_px(9.0))
+                                                .text_color(p.text_muted)
+                                                .child(th.id.clone()),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(p.text_primary)
+                                            .truncate()
+                                            .child(th.name),
+                                    )
+                                    .when(!th.owner.trim().is_empty(), |r| {
+                                        r.child(
+                                            div()
+                                                .text_size(crate::theme::ui_px(9.5))
+                                                .text_color(p.text_muted)
+                                                .child(format!("@{}", th.owner.trim())),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
-                                    .text_size(crate::theme::ui_px(9.5))
-                                    .text_color(p.accent)
+                                    .px_1()
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .bg(st_bg)
+                                    .text_size(crate::theme::ui_px(9.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(st_fg)
                                     .child(th.status),
                             ),
                     );
+
+                    if has_meta_row {
+                        th_item = th_item.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .pl_1()
+                                .when(!deps_str.is_empty(), |r| {
+                                    r.child(
+                                        div()
+                                            .px_1()
+                                            .py(px(0.5))
+                                            .rounded(px(3.0))
+                                            .bg(p.info_bg)
+                                            .font_family(SharedString::from("Menlo"))
+                                            .text_size(crate::theme::ui_px(9.0))
+                                            .text_color(p.info)
+                                            .child(deps_str),
+                                    )
+                                })
+                                .when(!deliverable_summary.is_empty(), |r| {
+                                    r.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(crate::theme::ui_px(9.5))
+                                            .text_color(p.text_secondary)
+                                            .truncate()
+                                            .child(format!("产出: {deliverable_summary}")),
+                                    )
+                                })
+                                .when(!short_sha.is_empty(), |r| {
+                                    r.child(
+                                        div()
+                                            .px_1()
+                                            .rounded(px(3.0))
+                                            .bg(p.bg_sidebar)
+                                            .font_family(SharedString::from("Menlo"))
+                                            .text_size(crate::theme::ui_px(8.5))
+                                            .text_color(p.text_muted)
+                                            .child(short_sha),
+                                    )
+                                })
+                                .when(th.post_seq > 0, |r| {
+                                    r.child(
+                                        div()
+                                            .font_family(SharedString::from("Menlo"))
+                                            .text_size(crate::theme::ui_px(9.0))
+                                            .text_color(p.text_muted)
+                                            .child(format!("#{}", th.post_seq)),
+                                    )
+                                }),
+                        );
+                    }
+                    th_box = th_box.child(th_item);
                 }
                 card = card.child(th_box);
             }
@@ -1971,7 +2173,9 @@ impl WorkspaceApp {
                 let badge_color = match post.post_type.as_str() {
                     "HUMAN_STEER" => p.accent,
                     "BLOCKER" | "CHANGES_REQUESTED" | "SYSTEM_ALERT" => p.danger,
+                    "REVIEW" if post.verdict.eq_ignore_ascii_case("CHANGES_REQUESTED") => p.danger,
                     "APPROVAL" | "PATCH" => p.success,
+                    "PROGRESS" => p.text_muted,
                     _ => p.info,
                 };
                 let mentions_str = if post.mentions.is_empty() {
@@ -1984,6 +2188,311 @@ impl WorkspaceApp {
                         .join(" ")
                 };
                 let author_for_reply = post.author.clone();
+                let author_for_dec_reply = post.author.clone();
+                let has_untrusted = !post.untrusted_source.trim().is_empty();
+                let untrusted_src = post.untrusted_source.trim().to_string();
+                let lock_badge_text = if post.lock_after.is_empty() {
+                    String::new()
+                } else if !post.lock_repo.trim().is_empty() {
+                    format!("🔒[{}]→@{}", post.lock_repo.trim(), post.lock_after)
+                } else {
+                    format!("🔒→@{}", post.lock_after)
+                };
+                let has_decision = post.has_decision_card();
+                let decision_answered = post.is_decision_answered();
+
+                let decision_card = has_decision.then(|| {
+                    let mut dec = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .mt_1()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .bg(if decision_answered {
+                            p.bg_sidebar
+                        } else {
+                            p.bg_canvas
+                        })
+                        .border_1()
+                        .border_color(if decision_answered {
+                            p.success
+                        } else {
+                            p.accent
+                        });
+
+                    dec = dec.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(if decision_answered {
+                                        p.success_bg
+                                    } else {
+                                        p.accent_bg
+                                    })
+                                    .text_size(crate::theme::ui_px(9.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if decision_answered {
+                                        p.success
+                                    } else {
+                                        p.accent
+                                    })
+                                    .child(if decision_answered {
+                                        "人类决策卡 · 已完成"
+                                    } else {
+                                        "⚡ 需要人类决策"
+                                    }),
+                            ),
+                    );
+
+                    if !post.ask.trim().is_empty() {
+                        dec = dec.child(
+                            div()
+                                .text_size(crate::theme::ui_px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child(post.ask.clone()),
+                        );
+                    }
+
+                    if !decision_answered {
+                        if !post.options.is_empty() {
+                            let mut opts_box = div().flex().flex_col().gap_1();
+                            for (opt_idx, opt) in post.options.iter().enumerate() {
+                                let label = if !opt.label.trim().is_empty() {
+                                    opt.label.trim().to_string()
+                                } else if !opt.id.trim().is_empty() {
+                                    opt.id.trim().to_string()
+                                } else {
+                                    format!("选项 {}", opt_idx + 1)
+                                };
+                                let choice_val = {
+                                    let raw = opt.id_or_label();
+                                    if raw.is_empty() {
+                                        format!("{}", opt_idx + 1)
+                                    } else {
+                                        raw.to_string()
+                                    }
+                                };
+                                let seq_for_click = post.seq;
+                                let is_rec = opt.recommended;
+                                let desc = opt.description.trim().to_string();
+
+                                opts_box = opts_box.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "bp-dec-{}-opt-{}",
+                                            post.seq, opt_idx
+                                        )))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .px_2()
+                                        .py_1p5()
+                                        .rounded(px(5.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .bg(if is_rec {
+                                            p.accent_bg
+                                        } else {
+                                            p.bg_elevated
+                                        })
+                                        .border_1()
+                                        .border_color(if is_rec {
+                                            p.accent
+                                        } else {
+                                            p.border_strong
+                                        })
+                                        .hover(move |s| {
+                                            s.bg(if is_rec { p.accent_bg } else { p.bg_hover })
+                                                .border_color(p.accent)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |app, _, _, cx| {
+                                                app.answer_decision_card(
+                                                    seq_for_click,
+                                                    choice_val.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .font_family(SharedString::from(
+                                                                    "Menlo",
+                                                                ))
+                                                                .text_size(crate::theme::ui_px(
+                                                                    10.5,
+                                                                ))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(if is_rec {
+                                                                    p.accent
+                                                                } else {
+                                                                    p.text_muted
+                                                                })
+                                                                .child(format!("{}.", opt_idx + 1)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_size(crate::theme::ui_px(
+                                                                    11.5,
+                                                                ))
+                                                                .font_weight(if is_rec {
+                                                                    FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    FontWeight::MEDIUM
+                                                                })
+                                                                .text_color(p.text_primary)
+                                                                .child(label),
+                                                        ),
+                                                )
+                                                .when(is_rec, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(p.accent)
+                                                            .text_color(p.bg_canvas)
+                                                            .text_size(crate::theme::ui_px(9.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child("推荐"),
+                                                    )
+                                                }),
+                                        )
+                                        .when(!desc.is_empty(), |btn| {
+                                            btn.child(
+                                                div()
+                                                    .pl_3()
+                                                    .text_size(crate::theme::ui_px(10.0))
+                                                    .text_color(p.text_muted)
+                                                    .child(desc),
+                                            )
+                                        }),
+                                );
+                            }
+                            dec = dec.child(opts_box);
+                        } else {
+                            dec = dec.child(
+                                div()
+                                    .id(SharedString::from(format!("bp-dec-{}-reply", post.seq)))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .bg(p.bg_elevated)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(crate::theme::ui_px(10.5))
+                                    .text_color(p.accent)
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.append_board_mention(&author_for_dec_reply, cx);
+                                        }),
+                                    )
+                                    .child(format!("点击在下方回复 @{} 拍板", post.author)),
+                            );
+                        }
+                    } else {
+                        let answered_label = resolve_answered_option_label(post);
+                        let status_text = if post.answered_by_seq > 0 {
+                            format!("✓ 已拍板：{} (#{})", answered_label, post.answered_by_seq)
+                        } else {
+                            format!("✓ 已拍板：{}", answered_label)
+                        };
+                        dec = dec.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(5.0))
+                                .bg(p.success_bg)
+                                .border_1()
+                                .border_color(p.success)
+                                .text_size(crate::theme::ui_px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.success)
+                                .child(status_text),
+                        );
+
+                        if !post.options.is_empty() {
+                            let mut disabled_opts = div().flex().flex_col().gap(px(3.0));
+                            for (opt_idx, opt) in post.options.iter().enumerate() {
+                                let is_chosen = option_matches_answer(opt, opt_idx, &post.answered_option);
+                                let label = if !opt.label.trim().is_empty() {
+                                    opt.label.trim().to_string()
+                                } else {
+                                    opt.id.trim().to_string()
+                                };
+                                disabled_opts = disabled_opts.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .px_2()
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(if is_chosen {
+                                            p.success_bg
+                                        } else {
+                                            p.bg_elevated
+                                        })
+                                        .border_1()
+                                        .border_color(if is_chosen {
+                                            p.success
+                                        } else {
+                                            p.border
+                                        })
+                                        .text_size(crate::theme::ui_px(10.5))
+                                        .text_color(if is_chosen {
+                                            p.success
+                                        } else {
+                                            p.text_muted
+                                        })
+                                        .child(format!(
+                                            "{}. {}",
+                                            opt_idx + 1,
+                                            label
+                                        ))
+                                        .when(is_chosen, |r| {
+                                            r.child(
+                                                div()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child("✓"),
+                                            )
+                                        }),
+                                );
+                            }
+                            dec = dec.child(disabled_opts);
+                        }
+                    }
+
+                    dec
+                });
 
                 stream = stream.child(
                     div()
@@ -1994,7 +2503,13 @@ impl WorkspaceApp {
                         .rounded(px(6.0))
                         .bg(p.bg_elevated)
                         .border_1()
-                        .border_color(p.border)
+                        .border_color(if has_decision && !decision_answered {
+                            p.accent
+                        } else if has_untrusted {
+                            p.warning
+                        } else {
+                            p.border
+                        })
                         .child(
                             div()
                                 .flex()
@@ -2004,6 +2519,7 @@ impl WorkspaceApp {
                                 .child(
                                     div()
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
                                         .gap_1()
                                         .min_w_0()
@@ -2044,17 +2560,55 @@ impl WorkspaceApp {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(badge_color)
                                                 .child(post.post_type.clone()),
-                                        ),
+                                        )
+                                        .when(post.silent, |row| {
+                                            row.child(
+                                                div()
+                                                    .px_1()
+                                                    .py(px(1.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(p.bg_sidebar)
+                                                    .border_1()
+                                                    .border_color(p.border)
+                                                    .text_size(crate::theme::ui_px(8.5))
+                                                    .text_color(p.text_muted)
+                                                    .child("静默"),
+                                            )
+                                        })
+                                        .when(has_untrusted, |row| {
+                                            row.child(
+                                                div()
+                                                    .id(("bp-untrusted-badge", p_idx))
+                                                    .px_1()
+                                                    .py(px(1.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(p.warning_bg)
+                                                    .border_1()
+                                                    .border_color(p.warning)
+                                                    .text_size(crate::theme::ui_px(8.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.warning)
+                                                    .tooltip(ui_tooltip(
+                                                        "外部不可信来源内容",
+                                                        format!("来源: {untrusted_src}"),
+                                                        p,
+                                                    ))
+                                                    .child("⚠ 外部来源"),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .text_size(crate::theme::ui_px(9.5))
                                         .text_color(p.text_muted)
                                         .child(format_relative_ts(post.created_at)),
                                 ),
                         )
                         .when(
-                            !mentions_str.is_empty() || !post.lock_after.is_empty(),
+                            !mentions_str.is_empty()
+                                || !lock_badge_text.is_empty()
+                                || !post.commits.is_empty(),
                             |this| {
                                 this.child(
                                     div()
@@ -2066,13 +2620,26 @@ impl WorkspaceApp {
                                         .when(!mentions_str.is_empty(), |row| {
                                             row.child(div().text_color(p.accent).child(mentions_str))
                                         })
-                                        .when(!post.lock_after.is_empty(), |row| {
+                                        .when(!lock_badge_text.is_empty(), |row| {
                                             row.child(
                                                 div()
                                                     .text_color(p.warning)
-                                                    .child(format!("🔒→@{}", post.lock_after)),
+                                                    .child(lock_badge_text),
                                             )
-                                        }),
+                                        })
+                                        .children(post.commits.iter().map(|(repo, sha)| {
+                                            div()
+                                                .px_1()
+                                                .rounded(px(3.0))
+                                                .bg(p.bg_sidebar)
+                                                .font_family(SharedString::from("Menlo"))
+                                                .text_size(crate::theme::ui_px(9.0))
+                                                .text_color(p.text_muted)
+                                                .child(format!(
+                                                    "{repo}:{}",
+                                                    compact_commit_ref(sha)
+                                                ))
+                                        })),
                                 )
                             },
                         )
@@ -2085,12 +2652,19 @@ impl WorkspaceApp {
                                     .child(post.title.clone()),
                             )
                         })
-                        .child(
-                            div()
-                                .text_size(crate::theme::ui_px(11.5))
-                                .text_color(p.text_secondary)
-                                .child(post.body.clone()),
-                        ),
+                        .when(!post.body.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .text_size(crate::theme::ui_px(11.5))
+                                    .text_color(if post.silent {
+                                        p.text_muted
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .child(post.body.clone()),
+                            )
+                        })
+                        .when_some(decision_card, |this, dec| this.child(dec)),
                 );
             }
         }
@@ -2151,7 +2725,7 @@ impl WorkspaceApp {
                     .items_center()
                     .gap(px(3.0))
                     .children(
-                        ["HUMAN_STEER", "STATUS", "BLOCKER", "APPROVAL"]
+                        ["HUMAN_STEER", "STATUS", "PROGRESS", "BLOCKER", "APPROVAL"]
                             .into_iter()
                             .enumerate()
                             .map(|(i, kind)| {
@@ -2175,11 +2749,48 @@ impl WorkspaceApp {
                                         MouseButton::Left,
                                         cx.listener(move |app, _, _, cx| {
                                             app.post_type = k.clone();
+                                            if k == "PROGRESS" {
+                                                app.post_silent = true;
+                                            }
                                             cx.notify();
                                         }),
                                     )
                                     .child(kind)
                             }),
+                    )
+                    .child(
+                        div()
+                            .id("post-silent-toggle")
+                            .px_1p5()
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if self.post_silent {
+                                p.bg_active
+                            } else {
+                                p.bg_sidebar
+                            })
+                            .border_1()
+                            .border_color(if self.post_silent {
+                                p.border_strong
+                            } else {
+                                p.border
+                            })
+                            .text_size(crate::theme::ui_px(9.0))
+                            .text_color(if self.post_silent {
+                                p.text_primary
+                            } else {
+                                p.text_muted
+                            })
+                            .tooltip(ui_tooltip("静默发送：记录进展但不唤醒任何成员", "", p))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|app, _, _, cx| {
+                                    app.post_silent = !app.post_silent;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if self.post_silent { "✓ 静默" } else { "静默" }),
                     ),
             )
             .when(!active_members.is_empty(), |this| this.child(mention_chips))
@@ -2224,6 +2835,7 @@ impl WorkspaceApp {
             .size_full()
             .min_h_0()
             .child(header)
+            .when_some(multi_lease_bar, |this, bar| this.child(bar))
             .child(plan_section)
             .child(stream)
             .child(composer)
@@ -4441,4 +5053,135 @@ fn sc_group_header(
                 .on_mouse_down(MouseButton::Left, on_group_action)
                 .child(btn_glyph),
         )
+}
+
+fn lease_short_repo_name(lease: &WriteLease, session: Option<&Session>) -> String {
+    let norm = lease.repo_root.trim().trim_end_matches('/');
+    if let Some(sess) = session {
+        for sr in &sess.sub_repos {
+            let p1 = sr.path.trim().trim_end_matches('/');
+            let p2 = sr.effective_path.trim().trim_end_matches('/');
+            if (!p1.is_empty() && p1 == norm) || (!p2.is_empty() && p2 == norm) {
+                if !sr.name.trim().is_empty() {
+                    return sr.name.trim().to_string();
+                }
+            }
+        }
+    }
+    if norm.is_empty() {
+        "repo".to_string()
+    } else {
+        Path::new(norm)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| norm.to_string())
+    }
+}
+
+fn compact_commit_ref(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("doc-sha256:") {
+        return trimmed.chars().take(18).collect();
+    }
+    if trimmed.len() > 7 {
+        trimmed.chars().take(7).collect()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn option_matches_answer(opt: &DecisionOption, opt_idx: usize, answered: &str) -> bool {
+    let ans = answered.trim();
+    if ans.is_empty() {
+        return false;
+    }
+    if !opt.id.trim().is_empty() && opt.id.trim().eq_ignore_ascii_case(ans) {
+        return true;
+    }
+    if !opt.label.trim().is_empty() && opt.label.trim().eq_ignore_ascii_case(ans) {
+        return true;
+    }
+    ans.parse::<usize>().ok() == Some(opt_idx + 1)
+}
+
+fn resolve_answered_option_label(post: &BoardPost) -> String {
+    let ans = post.answered_option.trim();
+    for (idx, opt) in post.options.iter().enumerate() {
+        if option_matches_answer(opt, idx, ans) {
+            if !opt.label.trim().is_empty() {
+                return opt.label.trim().to_string();
+            }
+            if !opt.id.trim().is_empty() {
+                return opt.id.trim().to_string();
+            }
+        }
+    }
+    ans.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::SubRepoSpec;
+
+    #[test]
+    fn test_lease_short_repo_name_prefers_sub_repo_spec_and_falls_back_to_basename() {
+        let sess = Session {
+            repo_root: "/tmp/workspace".into(),
+            sub_repos: vec![SubRepoSpec {
+                name: "api-py".into(),
+                path: "/tmp/workspace/backend-service".into(),
+                effective_path: "/tmp/workspace/backend-service-wt".into(),
+                is_git: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let l1 = WriteLease {
+            repo_root: "/tmp/workspace/backend-service-wt/".into(),
+            owner_member: "py".into(),
+            ..Default::default()
+        };
+        assert_eq!(lease_short_repo_name(&l1, Some(&sess)), "api-py");
+
+        let l2 = WriteLease {
+            repo_root: "/tmp/workspace/ios".into(),
+            owner_member: "ios".into(),
+            ..Default::default()
+        };
+        assert_eq!(lease_short_repo_name(&l2, Some(&sess)), "ios");
+    }
+
+    #[test]
+    fn test_resolve_answered_option_label_matches_id_label_and_ordinal() {
+        let mut post = BoardPost {
+            ask: "选择方案？".into(),
+            options: vec![
+                DecisionOption {
+                    id: "opt_a".into(),
+                    label: "保守灰度".into(),
+                    description: String::new(),
+                    recommended: true,
+                },
+                DecisionOption {
+                    id: "opt_b".into(),
+                    label: "直接全量".into(),
+                    description: String::new(),
+                    recommended: false,
+                },
+            ],
+            answered_option: "opt_a".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_answered_option_label(&post), "保守灰度");
+
+        post.answered_option = "2".into();
+        assert_eq!(resolve_answered_option_label(&post), "直接全量");
+
+        post.answered_option = "自定义方案".into();
+        assert_eq!(resolve_answered_option_label(&post), "自定义方案");
+    }
 }

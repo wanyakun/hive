@@ -10,7 +10,31 @@ where
     Ok(opt.unwrap_or_default())
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DecisionOption {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub label: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub description: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub recommended: bool,
+}
+
+impl DecisionOption {
+    /// Returns `id` if non-empty, otherwise `label`, matching backend `board.answer` choice resolution.
+    pub fn id_or_label(&self) -> &str {
+        let id = self.id.trim();
+        if !id.is_empty() {
+            id
+        } else {
+            self.label.trim()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlanThread {
     #[serde(default)]
     pub id: String,
@@ -22,6 +46,14 @@ pub struct PlanThread {
     pub status: String,
     #[serde(default)]
     pub summary: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub deps: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub deliverable: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub commit_sha: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub post_seq: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -202,6 +234,10 @@ pub struct Member {
     pub created_at: i64,
     #[serde(default)]
     pub live_terminals: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub primary_repo: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub remote_peer: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -338,6 +374,36 @@ pub struct BoardPost {
     pub review_round: i32,
     #[serde(default)]
     pub created_at: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub lock_repo: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub commits: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub silent: bool,
+    #[serde(
+        default,
+        alias = "ask_question",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ask: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub options: Vec<DecisionOption>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub answered_option: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub answered_by_seq: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub untrusted_source: String,
+}
+
+impl BoardPost {
+    pub fn has_decision_card(&self) -> bool {
+        !self.ask.trim().is_empty() || !self.options.is_empty()
+    }
+
+    pub fn is_decision_answered(&self) -> bool {
+        !self.answered_option.trim().is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -385,9 +451,147 @@ pub struct SessionStatus {
     #[serde(default)]
     pub lease: WriteLease,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub leases: Vec<WriteLease>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub members: Vec<Member>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub recent_posts: Vec<BoardPost>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiffLineComment {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub file_path: String,
+    #[serde(default)]
+    pub line_no: usize,
+    #[serde(default)]
+    pub side: String,
+    #[serde(default)]
+    pub code_snippet: String,
+    #[serde(default)]
+    pub comment: String,
+}
+
+fn diff_side_sort_rank(side: &str) -> u8 {
+    match side.trim().to_ascii_lowercase().as_str() {
+        "old" | "del" | "left" | "-" => 0,
+        "context" | "ctx" => 1,
+        "new" | "add" | "right" | "+" => 2,
+        _ => 3,
+    }
+}
+
+pub fn diff_side_display_label(side: &str) -> &'static str {
+    match side.trim().to_ascii_lowercase().as_str() {
+        "old" | "del" | "left" | "-" => "旧行",
+        "new" | "add" | "right" | "+" => "新行",
+        _ => "上下文",
+    }
+}
+
+/// Appends a non-empty `DiffLineComment` using a monotonically increasing ID.
+pub fn add_diff_line_comment(
+    comments: &mut Vec<DiffLineComment>,
+    next_id: &mut u64,
+    file_path: impl Into<String>,
+    side: impl Into<String>,
+    line_no: usize,
+    code_snippet: impl Into<String>,
+    comment: impl Into<String>,
+) -> Option<u64> {
+    let text = comment.into().trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    if *next_id == 0 {
+        *next_id = 1;
+    }
+    let id = *next_id;
+    *next_id = next_id.saturating_add(1);
+    comments.push(DiffLineComment {
+        id,
+        file_path: file_path.into().trim().to_string(),
+        line_no,
+        side: side.into().trim().to_string(),
+        code_snippet: code_snippet.into(),
+        comment: text,
+    });
+    Some(id)
+}
+
+/// Removes a single `DiffLineComment` by its ID, returning true if an item was removed.
+pub fn remove_diff_line_comment(comments: &mut Vec<DiffLineComment>, id: u64) -> bool {
+    let before = comments.len();
+    comments.retain(|c| c.id != id);
+    comments.len() != before
+}
+
+/// Deterministically groups comments by file path (alphabetical) and sorts each file's comments
+/// by `(line_no, side, id)`.
+pub fn group_diff_comments_by_file(
+    comments: &[DiffLineComment],
+) -> BTreeMap<String, Vec<DiffLineComment>> {
+    let mut grouped: BTreeMap<String, Vec<DiffLineComment>> = BTreeMap::new();
+    for c in comments {
+        if c.comment.trim().is_empty() {
+            continue;
+        }
+        let key = if c.file_path.trim().is_empty() {
+            "(unknown)".to_string()
+        } else {
+            c.file_path.trim().to_string()
+        };
+        grouped.entry(key).or_default().push(c.clone());
+    }
+    for list in grouped.values_mut() {
+        list.sort_by(|a, b| {
+            a.line_no
+                .cmp(&b.line_no)
+                .then_with(|| diff_side_sort_rank(&a.side).cmp(&diff_side_sort_rank(&b.side)))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+    grouped
+}
+
+/// Formats line-level Git Diff comments into a structured Markdown review body grouped by file
+/// and sorted by line number, emitting standard `file:line` references for AI agents.
+pub fn format_diff_review_markdown(comments: &[DiffLineComment]) -> String {
+    let grouped = group_diff_comments_by_file(comments);
+    let total: usize = grouped.values().map(Vec::len).sum();
+    if total == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    out.push_str(&format!(
+        "以下共 {total} 条 Git Diff 行级审查批注（涉及 {} 个文件），请逐项修改后重新提交：\n",
+        grouped.len()
+    ));
+    for (file_path, items) in &grouped {
+        out.push_str(&format!("\n### `{file_path}`\n"));
+        for c in items {
+            let side_lbl = diff_side_display_label(&c.side);
+            out.push_str(&format!(
+                "- **`{file_path}:{}`** ({side_lbl}): {}\n",
+                c.line_no,
+                c.comment.trim()
+            ));
+            let snippet = c.code_snippet.trim_matches(['\r', '\n']);
+            if !snippet.trim().is_empty() {
+                let single_line = snippet.replace('\t', "    ");
+                let fence = if single_line.contains('`') { "``" } else { "`" };
+                let pad = if single_line.starts_with('`') || single_line.ends_with('`') {
+                    " "
+                } else {
+                    ""
+                };
+                out.push_str(&format!("  > {fence}{pad}{single_line}{pad}{fence}\n"));
+            }
+        }
+    }
+    out.trim_end().to_string()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -838,5 +1042,269 @@ mod tests {
         let valid = sess.valid_sub_repos();
         assert_eq!(valid.len(), 1);
         assert_eq!(valid[0].name, "vendor-sub");
+    }
+
+    #[test]
+    fn test_board_post_and_session_status_new_fields_and_legacy_compat() {
+        // 1. Full new protocol JSON payload (Decision card + silent + untrusted_source + multi-repo commits)
+        let rich_json = r#"{
+            "session_id": "hs_01",
+            "seq": 12,
+            "author": "coord",
+            "mentions": ["human"],
+            "type": "BLOCKER",
+            "title": "确认发布策略",
+            "body": "请选择灰度发布方案",
+            "lock_repo": "api-py",
+            "commits": {
+                "api-py": "1111111aaaaaaa",
+                "ios": "2222222bbbbbbb"
+            },
+            "silent": true,
+            "ask": "是否先灰度 10% 流量？",
+            "options": [
+                {
+                    "id": "opt_canary",
+                    "label": "灰度 10%",
+                    "description": "先观察 30 分钟错误率",
+                    "recommended": true
+                },
+                {
+                    "id": "opt_full",
+                    "label": "直接全量",
+                    "description": "跳过灰度直接发布",
+                    "recommended": false
+                }
+            ],
+            "answered_option": "opt_canary",
+            "answered_by_seq": 13,
+            "untrusted_source": "github-issue#42"
+        }"#;
+        let rich: BoardPost = serde_json::from_str(rich_json).unwrap();
+        assert_eq!(rich.seq, 12);
+        assert_eq!(rich.lock_repo, "api-py");
+        assert_eq!(rich.commits.get("api-py").map(String::as_str), Some("1111111aaaaaaa"));
+        assert_eq!(rich.commits.get("ios").map(String::as_str), Some("2222222bbbbbbb"));
+        assert!(rich.silent);
+        assert_eq!(rich.ask, "是否先灰度 10% 流量？");
+        assert_eq!(rich.options.len(), 2);
+        assert_eq!(rich.options[0].id, "opt_canary");
+        assert_eq!(rich.options[0].label, "灰度 10%");
+        assert_eq!(rich.options[0].description, "先观察 30 分钟错误率");
+        assert!(rich.options[0].recommended);
+        assert_eq!(rich.options[0].id_or_label(), "opt_canary");
+        assert!(!rich.options[1].recommended);
+        assert_eq!(rich.answered_option, "opt_canary");
+        assert_eq!(rich.answered_by_seq, 13);
+        assert_eq!(rich.untrusted_source, "github-issue#42");
+        assert!(rich.has_decision_card());
+        assert!(rich.is_decision_answered());
+
+        // 2. Legacy JSON missing all new fields
+        let legacy_json = r#"{
+            "session_id": "hs_old",
+            "seq": 3,
+            "author": "worker",
+            "type": "PATCH",
+            "body": "legacy post"
+        }"#;
+        let legacy: BoardPost = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.seq, 3);
+        assert!(legacy.lock_repo.is_empty());
+        assert!(legacy.commits.is_empty());
+        assert!(!legacy.silent);
+        assert!(legacy.ask.is_empty());
+        assert!(legacy.options.is_empty());
+        assert!(legacy.answered_option.is_empty());
+        assert_eq!(legacy.answered_by_seq, 0);
+        assert!(legacy.untrusted_source.is_empty());
+        assert!(!legacy.has_decision_card());
+        assert!(!legacy.is_decision_answered());
+
+        // 3. Explicit null values must deserialize cleanly into defaults
+        let null_json = r#"{
+            "session_id": "hs_null",
+            "seq": 4,
+            "author": "worker",
+            "mentions": null,
+            "type": "PROGRESS",
+            "lock_repo": null,
+            "commits": null,
+            "silent": null,
+            "ask": null,
+            "options": null,
+            "answered_option": null,
+            "answered_by_seq": null,
+            "untrusted_source": null
+        }"#;
+        let nulled: BoardPost = serde_json::from_str(null_json).unwrap();
+        assert!(nulled.mentions.is_empty());
+        assert!(nulled.commits.is_empty());
+        assert!(nulled.options.is_empty());
+        assert!(!nulled.silent);
+        assert_eq!(nulled.answered_by_seq, 0);
+
+        // 4. SessionStatus multi-repo leases + Member primary_repo/remote_peer compatibility
+        let status_json = r#"{
+            "session": { "id": "hs_multi", "repo_root": "/tmp/ws" },
+            "lease": { "session_id": "hs_multi", "repo_root": "/tmp/ws", "owner_member": "coord" },
+            "leases": [
+                { "session_id": "hs_multi", "repo_root": "/tmp/ws/api-py", "owner_member": "py" },
+                { "session_id": "hs_multi", "repo_root": "/tmp/ws/ios", "owner_member": "ios" }
+            ],
+            "members": [
+                { "name": "py", "role": "worker", "primary_repo": "api-py", "remote_peer": "mac-mini" },
+                { "name": "legacy-w", "role": "worker" }
+            ]
+        }"#;
+        let status: SessionStatus = serde_json::from_str(status_json).unwrap();
+        assert_eq!(status.leases.len(), 2);
+        assert_eq!(status.leases[0].owner_member, "py");
+        assert_eq!(status.leases[1].owner_member, "ios");
+        assert_eq!(status.members[0].primary_repo, "api-py");
+        assert_eq!(status.members[0].remote_peer, "mac-mini");
+        assert!(status.members[1].primary_repo.is_empty());
+        assert!(status.members[1].remote_peer.is_empty());
+
+        let status_null_leases: SessionStatus =
+            serde_json::from_str(r#"{ "leases": null }"#).unwrap();
+        assert!(status_null_leases.leases.is_empty());
+    }
+
+    #[test]
+    fn test_plan_thread_dag_fields_and_legacy_compat() {
+        let dag_json = r#"{
+            "id": "t3",
+            "name": "联调支付接口",
+            "owner": "ios",
+            "status": "pending",
+            "summary": "等待后端 schema 与签名库完成",
+            "deps": ["t1", "t2"],
+            "deliverable": "ios/PaymentClient.swift + 单测",
+            "commit_sha": "deadbeef1234",
+            "post_seq": 27
+        }"#;
+        let th: PlanThread = serde_json::from_str(dag_json).unwrap();
+        assert_eq!(th.id, "t3");
+        assert_eq!(th.deps, vec!["t1", "t2"]);
+        assert_eq!(th.deliverable, "ios/PaymentClient.swift + 单测");
+        assert_eq!(th.commit_sha, "deadbeef1234");
+        assert_eq!(th.post_seq, 27);
+
+        let legacy_th: PlanThread = serde_json::from_str(
+            r#"{ "id": "t0", "name": "旧线程", "status": "done", "deps": null }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_th.id, "t0");
+        assert!(legacy_th.deps.is_empty());
+        assert!(legacy_th.deliverable.is_empty());
+        assert!(legacy_th.commit_sha.is_empty());
+        assert_eq!(legacy_th.post_seq, 0);
+    }
+
+    #[test]
+    fn test_diff_line_comments_crud_grouping_and_markdown() {
+        let mut comments: Vec<DiffLineComment> = Vec::new();
+        let mut next_id: u64 = 1;
+
+        // Blank comments must be rejected
+        assert_eq!(
+            add_diff_line_comment(&mut comments, &mut next_id, "src/a.rs", "new", 10, "let x = 1;", "   "),
+            None
+        );
+        assert!(comments.is_empty());
+
+        // Add comments across multiple files in unsorted order
+        let id1 = add_diff_line_comment(
+            &mut comments,
+            &mut next_id,
+            "src/zeta.rs",
+            "new",
+            42,
+            "unwrap()",
+            "避免直接 unwrap，请返回 anyhow 错误",
+        )
+        .unwrap();
+        let id2 = add_diff_line_comment(
+            &mut comments,
+            &mut next_id,
+            "src/alpha.rs",
+            "new",
+            25,
+            "let timeout = 1;",
+            "超时时间过短，建议至少 5 秒",
+        )
+        .unwrap();
+        let id3 = add_diff_line_comment(
+            &mut comments,
+            &mut next_id,
+            "src/alpha.rs",
+            "new",
+            10,
+            "pub fn run()",
+            "需要补充文档注释",
+        )
+        .unwrap();
+        let id4 = add_diff_line_comment(
+            &mut comments,
+            &mut next_id,
+            "src/alpha.rs",
+            "old",
+            10,
+            "fn run()",
+            "确认旧签名没有外部调用方遗漏",
+        )
+        .unwrap();
+        let id5 = add_diff_line_comment(
+            &mut comments,
+            &mut next_id,
+            "src/mid.rs",
+            "new",
+            7,
+            "todo!()",
+            "临时占位，记得删除",
+        )
+        .unwrap();
+
+        assert_eq!((id1, id2, id3, id4, id5), (1, 2, 3, 4, 5));
+        assert_eq!(comments.len(), 5);
+
+        // Remove one comment and verify unknown id returns false
+        assert!(remove_diff_line_comment(&mut comments, id5));
+        assert!(!remove_diff_line_comment(&mut comments, 999));
+        assert_eq!(comments.len(), 4);
+
+        // Verify deterministic multi-file alphabetical grouping and intra-file line+side sorting
+        let grouped = group_diff_comments_by_file(&comments);
+        let keys: Vec<&str> = grouped.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["src/alpha.rs", "src/zeta.rs"]);
+        let alpha = &grouped["src/alpha.rs"];
+        assert_eq!(alpha.len(), 3);
+        assert_eq!((alpha[0].line_no, alpha[0].side.as_str()), (10, "old"));
+        assert_eq!((alpha[1].line_no, alpha[1].side.as_str()), (10, "new"));
+        assert_eq!((alpha[2].line_no, alpha[2].side.as_str()), (25, "new"));
+
+        // Verify formatted Markdown review body
+        let md = format_diff_review_markdown(&comments);
+        assert!(md.contains("共 4 条 Git Diff 行级审查批注（涉及 2 个文件）"));
+        assert!(md.contains("### `src/alpha.rs`"));
+        assert!(md.contains("### `src/zeta.rs`"));
+        assert!(md.contains("- **`src/alpha.rs:10`** (旧行): 确认旧签名没有外部调用方遗漏"));
+        assert!(md.contains("- **`src/alpha.rs:10`** (新行): 需要补充文档注释"));
+        assert!(md.contains("- **`src/alpha.rs:25`** (新行): 超时时间过短，建议至少 5 秒"));
+        assert!(md.contains("- **`src/zeta.rs:42`** (新行): 避免直接 unwrap，请返回 anyhow 错误"));
+        assert!(md.contains("> `unwrap()`"));
+        assert!(!md.contains("src/mid.rs"));
+
+        let pos_alpha_10_old = md.find("`src/alpha.rs:10`** (旧行)").unwrap();
+        let pos_alpha_10_new = md.find("`src/alpha.rs:10`** (新行)").unwrap();
+        let pos_alpha_25 = md.find("`src/alpha.rs:25`").unwrap();
+        let pos_zeta_42 = md.find("`src/zeta.rs:42`").unwrap();
+        assert!(pos_alpha_10_old < pos_alpha_10_new);
+        assert!(pos_alpha_10_new < pos_alpha_25);
+        assert!(pos_alpha_25 < pos_zeta_42);
+
+        // Empty list returns empty Markdown
+        assert_eq!(format_diff_review_markdown(&[]), "");
     }
 }
