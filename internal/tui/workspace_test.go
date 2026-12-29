@@ -2184,3 +2184,100 @@ func TestMemberRowMatchesDesktopLayoutWithoutTTYOrRedundantDriverLine(t *testing
 		}
 	}
 }
+
+func TestMultiRepoGitTabAndInstantDeleteProjectModal(t *testing.T) {
+	t.Setenv("HIVE_HOME", t.TempDir())
+	ApplyTheme("hive-dark")
+
+	tmp := t.TempDir()
+	outer := filepath.Join(tmp, "multi-ws")
+	repoA := filepath.Join(outer, "svc-a")
+	repoB := filepath.Join(outer, "svc-b")
+	if err := os.MkdirAll(repoA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := &multiSessionFakeClient{
+		statuses: map[string]store.SessionStatus{
+			"hs_multi_1": {
+				Session: store.Session{ID: "hs_multi_1", Name: "multi-sess", RepoRoot: outer, Status: "active"},
+				Members: []store.Member{{SessionID: "hs_multi_1", Name: "coord", Role: "coordinator", Driver: "agy", State: "waiting"}},
+			},
+		},
+		posts: map[string][]store.BoardPost{},
+		gitCtxs: map[string]worktree.GitContext{
+			outer: {
+				WorkDir:       outer,
+				FolderName:    "multi-ws",
+				IsGit:         false,
+				ModifiedCount: 1,
+				SubRepos: []worktree.GitContext{
+					{
+						WorkDir:          repoA,
+						FolderName:       "svc-a",
+						IsGit:            true,
+						IsLinkedWorktree: true,
+						Branch:           "feat/multi",
+						HeadSHA:          "abc1234",
+						ModifiedCount:    1,
+						ChangedFiles:     []worktree.GitFileStatus{{Code: " M", Path: "main.go"}},
+					},
+					{
+						WorkDir:          repoB,
+						FolderName:       "svc-b",
+						IsGit:            true,
+						IsLinkedWorktree: true,
+						Branch:           "feat/multi",
+						HeadSHA:          "def5678",
+					},
+				},
+			},
+		},
+	}
+
+	rightM := NewBoardModelWithOptions(fc, BoardOptions{
+		InitialSessionID: "hs_multi_1",
+		RepoRoot:         outer,
+		CockpitRole:      "right",
+		WorkspaceMode:    true,
+	})
+	defer rightM.Close()
+	rightM.Update(tea.WindowSizeMsg{Width: 68, Height: 30})
+	rightM.Update(rightM.loadSnapshotCmd("hs_multi_1", false)())
+	rightM.Update(rightM.loadGitContextForDirCmd("coord", outer, false)())
+	rightM.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
+
+	view := ansi.Strip(rightM.View())
+	if strings.Contains(view, "不是 Git 仓库") {
+		t.Fatalf("multi-repo outer workspace must render per-repo git list, not non-git notice:\n%s", view)
+	}
+	for _, want := range []string{"Git(1)", "共 2 个 Git 仓库", "svc-a", "svc-b", "main.go", "✓洁净"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected %q in multi-repo Git tab, got:\n%s", want, view)
+		}
+	}
+	flat := flattenGitChangedFiles(rightM.gitCtx)
+	if len(flat) != 1 || flat[0].WorkDir != repoA || flat[0].Path != "main.go" {
+		t.Fatalf("unexpected flattened multi-repo files: %+v", flat)
+	}
+
+	// Verify openConfirmDeleteProjectModal opens immediately without blocking.
+	leftM := NewBoardModelWithOptions(fc, BoardOptions{
+		InitialSessionID: "hs_multi_1",
+		RepoRoot:         outer,
+		WorkspaceMode:    true,
+	})
+	defer leftM.Close()
+	leftM.Update(tea.WindowSizeMsg{Width: 80, Height: 28})
+	_ = leftM.openConfirmDeleteProjectModal(outer)
+	if leftM.modal != modalConfirmDeleteProject {
+		t.Fatalf("expected modalConfirmDeleteProject, got %v", leftM.modal)
+	}
+	modalView := ansi.Strip(leftM.View())
+	if !strings.Contains(modalView, "删除项目") || !strings.Contains(modalView, "multi-ws") {
+		t.Fatalf("expected delete project confirmation modal content, got:\n%s", modalView)
+	}
+}

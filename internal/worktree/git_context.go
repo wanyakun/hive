@@ -3,7 +3,9 @@ package worktree
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 )
 
 // GitFileStatus describes a single modified/staged/untracked file in a working tree.
@@ -28,11 +30,19 @@ type GitContext struct {
 	UntrackedCount   int             `json:"untracked_count"`
 	ChangedFiles     []GitFileStatus `json:"changed_files,omitempty"`
 	DiffText         string          `json:"diff_text,omitempty"`
+	SubRepos         []GitContext    `json:"sub_repos,omitempty"`
 }
 
-// InspectGitContext probes dir directly and reports its true worktree folder, active branch,
-// linked-worktree status, dirty file summary, and optional bounded unified diff.
+// InspectGitContext probes dir directly (and any direct child Git repositories when dir is
+// a non-Git outer folder) and reports true worktree folders, active branches, linked-worktree
+// status, dirty file summaries, and optional bounded unified diffs.
 func InspectGitContext(dir string, includeDiff bool) GitContext {
+	return InspectMultiGitContext(dir, nil, includeDiff)
+}
+
+// InspectMultiGitContext inspects dir plus any direct child Git repositories (when dir itself
+// is not a Git repository) and any explicitly attached extraDirs concurrently.
+func InspectMultiGitContext(dir string, extraDirs []string, includeDiff bool) GitContext {
 	trimmed := strings.TrimSpace(dir)
 	if trimmed == "" {
 		if cwd, err := os.Getwd(); err == nil {
@@ -44,6 +54,91 @@ func InspectGitContext(dir string, includeDiff bool) GitContext {
 		normDir = filepath.Clean(trimmed)
 	}
 
+	ctx := inspectSingleGitDir(normDir, includeDiff, 200)
+
+	seen := make(map[string]struct{})
+	if ctx.IsGit && ctx.WorkDir != "" {
+		seen[ctx.WorkDir] = struct{}{}
+	}
+	var candidates []string
+	addCand := func(raw string) {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			return
+		}
+		norm, nerr := NormalizePath(p)
+		if nerr != nil || norm == "" {
+			norm = filepath.Clean(p)
+		}
+		if _, exists := seen[norm]; exists {
+			return
+		}
+		fi, serr := os.Stat(norm)
+		if serr != nil || !fi.IsDir() {
+			return
+		}
+		if !HasGitDir(norm) {
+			return
+		}
+		seen[norm] = struct{}{}
+		candidates = append(candidates, norm)
+	}
+
+	if !ctx.IsGit && normDir != "" {
+		if entries, rerr := os.ReadDir(normDir); rerr == nil {
+			for _, ent := range entries {
+				name := ent.Name()
+				if strings.HasPrefix(name, ".") {
+					continue
+				}
+				addCand(filepath.Join(normDir, name))
+			}
+		}
+	}
+	for _, ed := range extraDirs {
+		addCand(ed)
+	}
+
+	if len(candidates) > 0 {
+		subs := make([]GitContext, len(candidates))
+		var wg sync.WaitGroup
+		for i, cand := range candidates {
+			wg.Add(1)
+			go func(idx int, c string) {
+				defer wg.Done()
+				subs[idx] = inspectSingleGitDir(c, includeDiff, 80)
+			}(i, cand)
+		}
+		wg.Wait()
+
+		valid := make([]GitContext, 0, len(subs))
+		for _, sub := range subs {
+			if sub.IsGit {
+				valid = append(valid, sub)
+			}
+		}
+		sort.Slice(valid, func(i, j int) bool {
+			li := strings.ToLower(valid[i].FolderName)
+			lj := strings.ToLower(valid[j].FolderName)
+			if li != lj {
+				return li < lj
+			}
+			return valid[i].WorkDir < valid[j].WorkDir
+		})
+		ctx.SubRepos = valid
+		if !ctx.IsGit && len(valid) > 0 {
+			for _, sub := range valid {
+				ctx.StagedCount += sub.StagedCount
+				ctx.ModifiedCount += sub.ModifiedCount
+				ctx.UntrackedCount += sub.UntrackedCount
+			}
+		}
+	}
+
+	return ctx
+}
+
+func inspectSingleGitDir(normDir string, includeDiff bool, maxDiffLines int) GitContext {
 	ctx := GitContext{
 		WorkDir:    normDir,
 		FolderName: filepath.Base(normDir),
@@ -121,7 +216,7 @@ func InspectGitContext(dir string, includeDiff bool) GitContext {
 		}
 	}
 
-	if includeDiff {
+	if includeDiff && maxDiffLines > 0 {
 		var diffBuilder strings.Builder
 		if d1, derr := runGit(topDir, "diff", "--no-color"); derr == nil && strings.TrimSpace(d1) != "" {
 			diffBuilder.WriteString(d1)
@@ -135,8 +230,8 @@ func InspectGitContext(dir string, includeDiff bool) GitContext {
 		rawDiff := strings.TrimRight(diffBuilder.String(), "\n")
 		if rawDiff != "" {
 			lines := strings.Split(rawDiff, "\n")
-			if len(lines) > 200 {
-				lines = append(lines[:200], "... (diff 已截断，仅展示前 200 行)")
+			if len(lines) > maxDiffLines {
+				lines = append(lines[:maxDiffLines], "... (diff 已截断)")
 			}
 			ctx.DiffText = strings.Join(lines, "\n")
 		}

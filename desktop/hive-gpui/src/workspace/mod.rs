@@ -29,8 +29,7 @@ use crate::agent_history::{
 };
 use crate::code_editor::{CodeEditorEvent, CodeEditorView};
 use crate::daemon_client::{
-    DaemonClient, inspect_commit_diff, inspect_file_diff, inspect_git_context_local,
-    run_git_remote_command,
+    DaemonClient, inspect_commit_diff, inspect_file_diff, run_git_remote_command,
 };
 use crate::fs_browser::{
     DiffLine, FilePreviewContent, FsTreeEntry, MarkdownViewMode, load_file_preview,
@@ -631,10 +630,11 @@ fn check_git_worktree_dirty(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Detects physical Linked Git Worktrees belonging to `project_root` (either single-repo worktree
-/// or child worktrees physically contained inside a multi-repo outer directory).
+/// Fast < 1ms structural detection of physical Linked Git Worktrees belonging to `project_root`
+/// (pure `.git` file header reads with zero `git` subprocesses so delete confirmation modals open
+/// instantaneously without blocking the UI thread).
 /// Main Git repositories (`.git/` folder) and external referenced repos are strictly excluded.
-pub fn detect_project_linked_worktrees(project_root: &str) -> ProjectWorktreeDeleteInfo {
+pub fn detect_project_linked_worktrees_fast(project_root: &str) -> ProjectWorktreeDeleteInfo {
     let root = std::fs::canonicalize(project_root).unwrap_or_else(|_| PathBuf::from(project_root));
     if !root.is_dir() {
         return ProjectWorktreeDeleteInfo::default();
@@ -651,7 +651,7 @@ pub fn detect_project_linked_worktrees(project_root: &str) -> ProjectWorktreeDel
                 name,
                 wt_dir: root.to_string_lossy().to_string(),
                 main_repo_dir: main_repo.to_string_lossy().to_string(),
-                is_dirty: check_git_worktree_dirty(&root),
+                is_dirty: false,
             }],
             is_outer_container: false,
         };
@@ -679,7 +679,7 @@ pub fn detect_project_linked_worktrees(project_root: &str) -> ProjectWorktreeDel
                     name,
                     wt_dir: child.to_string_lossy().to_string(),
                     main_repo_dir: main_repo.to_string_lossy().to_string(),
-                    is_dirty: check_git_worktree_dirty(&child),
+                    is_dirty: false,
                 });
             }
         }
@@ -689,6 +689,28 @@ pub fn detect_project_linked_worktrees(project_root: &str) -> ProjectWorktreeDel
         is_outer_container: !entries.is_empty(),
         entries,
     }
+}
+
+/// Checks `git status --porcelain` across all detected worktree entries in parallel.
+pub fn populate_worktrees_dirty_parallel(info: &mut ProjectWorktreeDeleteInfo) {
+    if info.entries.is_empty() {
+        return;
+    }
+    std::thread::scope(|s| {
+        for entry in &mut info.entries {
+            s.spawn(move || {
+                entry.is_dirty = check_git_worktree_dirty(Path::new(&entry.wt_dir));
+            });
+        }
+    });
+}
+
+/// Detects physical Linked Git Worktrees belonging to `project_root` and probes dirty state in parallel.
+#[allow(dead_code)]
+pub fn detect_project_linked_worktrees(project_root: &str) -> ProjectWorktreeDeleteInfo {
+    let mut info = detect_project_linked_worktrees_fast(project_root);
+    populate_worktrees_dirty_parallel(&mut info);
+    info
 }
 
 /// Safely removes verified Linked Git Worktree directories via `git worktree remove --force`
@@ -819,6 +841,7 @@ pub enum ModalState {
         repo_root: String,
         clean_worktrees: bool,
         wt_info: ProjectWorktreeDeleteInfo,
+        checking_dirty: bool,
     },
     ConfirmDeleteProjectGroup {
         group_id: String,
@@ -940,8 +963,12 @@ pub struct WorkspaceApp {
     pub board_posts: Vec<BoardPost>,
     pub turn_events: Vec<TurnEvent>,
     pub git_context: GitContext,
+    pub git_refresh_seq: u64,
     pub git_remote_busy: Option<String>,
     pub commits_collapsed: bool,
+    pub sc_repo_collapsed: HashMap<String, bool>,
+    pub sc_repo_commits_open: HashSet<String>,
+    pub repo_commit_inputs: HashMap<String, Entity<TextField>>,
     pub fs_entries: Vec<FsTreeEntry>,
     pub fs_search_entries: Vec<FsTreeEntry>,
     pub fs_root_dir: String,
@@ -1289,8 +1316,12 @@ impl WorkspaceApp {
             board_posts: Vec::new(),
             turn_events: Vec::new(),
             git_context: GitContext::default(),
+            git_refresh_seq: 0,
             git_remote_busy: None,
             commits_collapsed: false,
+            sc_repo_collapsed: HashMap::new(),
+            sc_repo_commits_open: HashSet::new(),
+            repo_commit_inputs: HashMap::new(),
             fs_entries: Vec::new(),
             fs_search_entries: Vec::new(),
             fs_root_dir: String::new(),
@@ -1589,9 +1620,7 @@ impl WorkspaceApp {
     #[allow(dead_code)]
     pub fn select_active_sub_repo(&mut self, dir: Option<String>, cx: &mut Context<Self>) {
         self.active_sub_repo_dir = dir;
-        let work_dir = self.current_work_dir();
-        self.git_context = self.daemon.git_context("", "", &work_dir, true);
-        self.rescan_explorer_entries(cx);
+        self.refresh_git_context_now(cx);
         cx.notify();
     }
 
@@ -1702,9 +1731,7 @@ impl WorkspaceApp {
             self.session_status = None;
             self.board_posts.clear();
             self.turn_events.clear();
-            let dir = self.current_work_dir();
-            self.git_context = inspect_git_context_local(&dir, true);
-            self.rescan_explorer_entries(cx);
+            self.refresh_git_context_now(cx);
             return;
         }
 
@@ -1744,15 +1771,8 @@ impl WorkspaceApp {
             self.turn_events = evs;
         }
 
-        let work_dir = self.current_work_dir();
-        self.git_context = self.daemon.git_context(
-            &self.active_session_id,
-            &self.active_member_name,
-            &work_dir,
-            true,
-        );
         self.reconcile_activity_and_notifications(cx);
-        self.rescan_explorer_entries(cx);
+        self.refresh_git_context_now(cx);
     }
 
     /// Reconciles member state transitions, local interactive PTY completions, and new board posts
@@ -2318,8 +2338,7 @@ impl WorkspaceApp {
             self.session_status = None;
             self.board_posts.clear();
             self.turn_events.clear();
-            self.git_context = self.daemon.git_context("", "", &norm, true);
-            self.rescan_explorer_entries(cx);
+            self.refresh_git_context_now(cx);
         }
         self.refresh_agent_history_async(cx);
         cx.notify();
@@ -4332,7 +4351,7 @@ impl WorkspaceApp {
         if self.git_remote_busy.is_some() {
             return;
         }
-        self.git_remote_busy = Some(op.to_string());
+        self.git_remote_busy = Some(format!("{work_dir}::{op}"));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -4349,6 +4368,51 @@ impl WorkspaceApp {
                     Err(err) => {
                         app.set_toast(format!("git {op} 失败: {err}"), true, cx);
                     }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn run_git_fetch_all_async(&mut self, repo_dirs: Vec<String>, cx: &mut Context<Self>) {
+        if self.git_remote_busy.is_some() || repo_dirs.is_empty() {
+            return;
+        }
+        self.git_remote_busy = Some("fetch-all".to_string());
+        let total = repo_dirs.len();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (ok_cnt, err_cnt) = cx
+                .background_executor()
+                .spawn(async move {
+                    let results: Vec<bool> = std::thread::scope(|s| {
+                        let handles: Vec<_> = repo_dirs
+                            .iter()
+                            .map(|dir| {
+                                s.spawn(move || run_git_remote_command(dir, "fetch").is_ok())
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().unwrap_or(false))
+                            .collect()
+                    });
+                    let ok = results.iter().filter(|&&v| v).count();
+                    (ok, results.len().saturating_sub(ok))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.git_remote_busy = None;
+                app.refresh_git_context_now(cx);
+                if err_cnt == 0 {
+                    app.set_toast(format!("已并行拉取全部 {total} 个仓库远端更新"), false, cx);
+                } else {
+                    app.set_toast(
+                        format!("批量拉取完成：{ok_cnt} 个成功，{err_cnt} 个失败/无远端"),
+                        false,
+                        cx,
+                    );
                 }
                 cx.notify();
             });
@@ -4532,15 +4596,88 @@ impl WorkspaceApp {
         .detach();
     }
 
+    pub fn current_associated_sub_repo_dirs(&self, work_dir: &str) -> Vec<String> {
+        let norm_wd = std::fs::canonicalize(work_dir)
+            .unwrap_or_else(|_| PathBuf::from(work_dir))
+            .to_string_lossy()
+            .to_string();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut push = |raw: &str| {
+            let t = raw.trim();
+            if t.is_empty() {
+                return;
+            }
+            let norm = std::fs::canonicalize(t)
+                .unwrap_or_else(|_| PathBuf::from(t))
+                .to_string_lossy()
+                .to_string();
+            if norm != norm_wd && Path::new(&norm).is_dir() && seen.insert(norm.clone()) {
+                out.push(norm);
+            }
+        };
+
+        if let Some(sess) = self.active_session() {
+            if paths_refer_same_dir(&sess.repo_root, &norm_wd) {
+                for sr in sess.valid_sub_repos() {
+                    let p = if !sr.effective_path.trim().is_empty() {
+                        sr.effective_path.as_str()
+                    } else {
+                        sr.path.as_str()
+                    };
+                    push(p);
+                }
+            }
+        }
+        for (proj_key, dirs) in &self.prefs.project_sub_dirs {
+            if paths_refer_same_dir(proj_key, &norm_wd) {
+                for d in dirs {
+                    push(d);
+                }
+            }
+        }
+        out
+    }
+
     pub fn refresh_git_context_now(&mut self, cx: &mut Context<Self>) {
         let work_dir = self.current_work_dir();
-        self.git_context = self.daemon.git_context(
-            &self.active_session_id,
-            &self.active_member_name,
-            &work_dir,
-            true,
-        );
-        self.rescan_explorer_entries(cx);
+        let extra_dirs = self.current_associated_sub_repo_dirs(&work_dir);
+        let daemon = self.daemon.clone();
+        let sid = self.active_session_id.clone();
+        let member_name = self.active_member_name.clone();
+
+        self.git_refresh_seq = self.git_refresh_seq.wrapping_add(1);
+        let seq = self.git_refresh_seq;
+
+        // Immediately sync explorer root if directory changed so UI stays 0ms responsive.
+        if !paths_refer_same_dir(&self.git_context.work_dir, &work_dir) {
+            let norm_wd = std::fs::canonicalize(&work_dir)
+                .unwrap_or_else(|_| PathBuf::from(&work_dir));
+            self.git_context.work_dir = norm_wd.to_string_lossy().to_string();
+            self.git_context.folder_name = norm_wd
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| self.git_context.work_dir.clone());
+            self.rescan_explorer_entries(cx);
+        }
+
+        cx.spawn(async move |this, cx| {
+            let ctx = cx
+                .background_executor()
+                .spawn(async move {
+                    daemon.git_context_with_extras(&sid, &member_name, &work_dir, &extra_dirs, false)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.git_refresh_seq != seq {
+                    return;
+                }
+                app.git_context = ctx;
+                app.rescan_explorer_entries(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn set_ui_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
@@ -6400,13 +6537,7 @@ impl WorkspaceApp {
                 }
             }
         }
-        let work_dir = self.current_work_dir();
-        self.git_context = self.daemon.git_context(
-            &self.active_session_id,
-            &self.active_member_name,
-            &work_dir,
-            true,
-        );
+        self.refresh_git_context_now(cx);
         self.set_toast(format!("已保存 {rel_path}"), false, cx);
         cx.notify();
     }
@@ -6482,13 +6613,23 @@ impl WorkspaceApp {
             }
         }
 
-        let title = format!(
-            "{} (Diff)",
-            Path::new(&rel_path)
+        let base_file = Path::new(&rel_path)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| rel_path.clone());
+        let title = if self.git_context.is_multi_repo_view() {
+            let repo_lbl = Path::new(&work_dir)
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| rel_path.clone())
-        );
+                .unwrap_or_default();
+            if repo_lbl.is_empty() {
+                format!("{base_file} (Diff)")
+            } else {
+                format!("{base_file} · {repo_lbl} (Diff)")
+            }
+        } else {
+            format!("{base_file} (Diff)")
+        };
         let id = self.alloc_tab_id();
         let target_secondary = self.new_tab_target_secondary;
         self.new_tab_target_secondary = false;
@@ -6754,14 +6895,7 @@ impl WorkspaceApp {
                     .daemon
                     .turn_events(&self.active_session_id, &self.active_member_name, 120)
                     .unwrap_or_default();
-                let work_dir = self.current_work_dir();
-                self.git_context = self.daemon.git_context(
-                    &self.active_session_id,
-                    &self.active_member_name,
-                    &work_dir,
-                    true,
-                );
-                self.rescan_explorer_entries(cx);
+                self.refresh_git_context_now(cx);
             }
         }
         if self.find_bar_open {
@@ -7076,8 +7210,7 @@ impl WorkspaceApp {
                 );
             }
             Err(_) => {
-                self.git_context = self.daemon.git_context("", "", &norm, true);
-                self.rescan_explorer_entries(cx);
+                self.refresh_git_context_now(cx);
                 self.set_toast(format!("已添加项目 {folder_name}"), false, cx);
             }
         }
@@ -8467,15 +8600,49 @@ impl WorkspaceApp {
         repo_root: String,
         cx: &mut Context<Self>,
     ) {
-        let wt_info = detect_project_linked_worktrees(&repo_root);
+        // 0ms fast structural scan (pure `.git` file header reads, zero git subprocesses)
+        // so the confirmation modal appears instantaneously even for large multi-repo worktrees.
+        let wt_info = detect_project_linked_worktrees_fast(&repo_root);
+        let has_wt = wt_info.has_worktrees();
+        let target_root = repo_root.clone();
+        let bg_info = wt_info.clone();
         self.open_modal(
             ModalState::ConfirmDeleteProject {
                 repo_root,
                 clean_worktrees: false,
                 wt_info,
+                checking_dirty: has_wt,
             },
             cx,
         );
+        if has_wt {
+            cx.spawn(async move |this, cx| {
+                let checked = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut info = bg_info;
+                        populate_worktrees_dirty_parallel(&mut info);
+                        info
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(ModalState::ConfirmDeleteProject {
+                        repo_root: open_root,
+                        wt_info,
+                        checking_dirty,
+                        ..
+                    }) = &mut app.modal
+                    {
+                        if paths_refer_same_dir(open_root, &target_root) {
+                            *wt_info = checked;
+                            *checking_dirty = false;
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn open_confirm_delete_session_modal(

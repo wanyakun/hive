@@ -661,6 +661,9 @@ func (m *BoardModel) handleWorkspaceTreeKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 		return true, m.openLaunchpadAction(m.activeProjectRoot())
 
 	case "d", "x":
+		if curNode.kind == nodeProject && curNode.repoRoot != "" {
+			return true, m.openConfirmDeleteProjectModal(curNode.repoRoot)
+		}
 		if curNode.kind == nodeSession && curNode.session != nil {
 			m.confirmDel = &deleteTarget{kind: "session", id: curNode.sessionID, name: curNode.session.Name}
 			return true, nil
@@ -721,13 +724,13 @@ func (m *BoardModel) toggleCenterFileViewerCmd() tea.Cmd {
 		}
 		return m.openFilePreviewCmd(m.previewRoot, m.previewPath, mode, true)
 	}
-	// If git has changed files, preview the first changed file's diff immediately!
-	if len(m.gitCtx.ChangedFiles) > 0 && m.gitCtx.WorkDir != "" {
+	// If git has changed files (including across multi-repo sub-repositories), preview the selected changed file's diff immediately!
+	if flatFiles := flattenGitChangedFiles(m.gitCtx); len(flatFiles) > 0 {
 		idx := m.gitFileIdx
-		if idx < 0 || idx >= len(m.gitCtx.ChangedFiles) {
+		if idx < 0 || idx >= len(flatFiles) {
 			idx = 0
 		}
-		return m.openFilePreviewCmd(m.gitCtx.WorkDir, m.gitCtx.ChangedFiles[idx].Path, "diff", true)
+		return m.openFilePreviewCmd(flatFiles[idx].WorkDir, flatFiles[idx].Path, "diff", true)
 	}
 	// Otherwise switch to [4]文件 tab so user can pick a file.
 	m.activeTab = tabFiles
@@ -899,7 +902,13 @@ func (m *BoardModel) inspectAddProjBranchesCmd(rawSrc string, fetchRemote bool) 
 	}
 }
 
-func (m *BoardModel) createWorktreeProjectCmd(rawSrc, name, rawParent, action, targetBranch, baseRef string) tea.Cmd {
+func (m *BoardModel) createWorktreeProjectCmd(rawSrc, name, rawParent, action, targetBranch, baseRef string, initSubmodules, linkShared bool) tea.Cmd {
+	client := m.client
+	defaultDrv := strings.TrimSpace(m.opts.DefaultDriver)
+	if defaultDrv == "" {
+		defaultDrv = "agy"
+	}
+	defaultModel := strings.TrimSpace(m.opts.DefaultModel)
 	return func() tea.Msg {
 		srcPath := expandUserHomePath(rawSrc)
 		parentPath := expandUserHomePath(rawParent)
@@ -920,7 +929,8 @@ func (m *BoardModel) createWorktreeProjectCmd(rawSrc, name, rawParent, action, t
 			ProjectName:    name,
 			ParentDir:      parentPath,
 			Repos:          plans,
-			InitSubmodules: true,
+			InitSubmodules: initSubmodules,
+			LinkShared:     linkShared,
 		})
 		if err != nil {
 			return projectsUpdatedMsg{err: err}
@@ -929,10 +939,64 @@ func (m *BoardModel) createWorktreeProjectCmd(rawSrc, name, rawParent, action, t
 		if aerr != nil {
 			return projectsUpdatedMsg{err: aerr}
 		}
+		// Automatically initialize a default solo Session with SubRepos attached when hived is reachable.
+		if client != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			var created store.CreateSessionResult
+			_ = client.Call(ctx, "session.create", daemon.CreateSessionParams{
+				Name:        filepath.Base(norm),
+				RepoRoot:    norm,
+				CoordDriver: defaultDrv,
+				CoordModel:  defaultModel,
+				Mode:        "solo",
+				SubRepos:    res.SubRepos,
+			}, &created)
+			cancel()
+		}
 		return projectsUpdatedMsg{
 			projects: list,
 			addedDir: norm,
-			notice:   fmt.Sprintf("已创建 Worktree 项目 %s（分支 %s）", filepath.Base(norm), targetBranch),
+			notice:   fmt.Sprintf("已创建 Worktree 项目 %s（分支 %s · %d 仓）", filepath.Base(norm), targetBranch, len(expanded)),
+		}
+	}
+}
+
+func (m *BoardModel) deleteProjectWithOptionsCmd(repoRoot string, cleanWT bool, wtInfo worktree.ProjectWorktreeDeleteInfo) tea.Cmd {
+	norm := normalizeProjectDir(repoRoot)
+	client := m.client
+	var matchingSIDs []string
+	for _, s := range m.sessions {
+		if normalizeProjectDir(s.RepoRoot) == norm {
+			matchingSIDs = append(matchingSIDs, s.ID)
+		}
+	}
+	return func() tea.Msg {
+		if client != nil {
+			for _, sid := range matchingSIDs {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = client.Call(ctx, "session.delete", daemon.SessionIDParams{
+					SessionID: sid,
+					Force:     true,
+				}, nil)
+				cancel()
+			}
+		}
+		list, err := RemoveProjectDir(norm)
+		if err != nil {
+			return projectsUpdatedMsg{err: err}
+		}
+		notice := fmt.Sprintf("已从项目列表移除 %s（磁盘文件未改动）", filepath.Base(norm))
+		if cleanWT && wtInfo.HasWorktrees() {
+			removed, errs := worktree.CleanupLinkedWorktrees(norm, wtInfo)
+			if len(errs) == 0 {
+				notice = fmt.Sprintf("已移除项目 %s 并清理 %d 个本地 Worktree", filepath.Base(norm), removed)
+			} else {
+				notice = fmt.Sprintf("已移除项目 %s（清理 %d 个，异常: %s）", filepath.Base(norm), removed, strings.Join(errs, "; "))
+			}
+		}
+		return projectsUpdatedMsg{
+			projects: list,
+			notice:   notice,
 		}
 	}
 }

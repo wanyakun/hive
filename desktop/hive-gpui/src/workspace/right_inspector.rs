@@ -83,7 +83,7 @@ impl WorkspaceApp {
         let filter_raw = self.file_filter_input.read(cx).text().to_string();
         let has_filter = !filter_raw.trim().is_empty();
         let filter_active = self.explorer_search_open || has_filter;
-        let (git_file_badges, dirty_dirs) = build_git_status_map(&g.changed_files);
+        let (git_file_badges, dirty_dirs) = build_workspace_git_status_map(&root_dir, &g);
         let visible_entries: &[FsTreeEntry] = if has_filter {
             &self.fs_search_entries
         } else {
@@ -549,10 +549,10 @@ impl WorkspaceApp {
     }
 
     // ========================================================================
-    // 2. Source Control (True Linked-Worktree Stage / Unstage / Discard / Commit)
+    // 2. Source Control (Single-Repo & Multi-Repo Worktree Stage / Commit / Sync)
     // ========================================================================
 
-    fn render_source_control_view(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_source_control_view(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let p = self.palette;
         let g = self.git_context.clone();
         let work_dir = if g.work_dir.is_empty() {
@@ -568,6 +568,10 @@ impl WorkspaceApp {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| work_dir.clone())
         };
+
+        if g.is_multi_repo_view() {
+            return self.render_multi_repo_source_control_view(folder_name, g, cx);
+        }
 
         // Top 32px header faithfully reflecting true worktree folder + branch (never jumping to main repo!)
         let header = div()
@@ -636,7 +640,8 @@ impl WorkspaceApp {
                             "sc-git-fetch",
                             UiIcon::RotateCcw,
                             "拉取远端引用 (git fetch --prune)",
-                            self.git_remote_busy.as_deref() == Some("fetch"),
+                            self.git_remote_busy.as_deref()
+                                == Some(&format!("{work_dir}::fetch")),
                             p,
                             cx.listener(move |app, _, _, cx| {
                                 if !busy {
@@ -945,6 +950,7 @@ impl WorkspaceApp {
                 ));
                 for (i, item) in groups.staged.iter().enumerate() {
                     sec = sec.child(self.render_sc_file_row(
+                        0,
                         "staged",
                         i,
                         &work_dir,
@@ -980,6 +986,7 @@ impl WorkspaceApp {
                 ));
                 for (i, item) in groups.unstaged.iter().enumerate() {
                     sec = sec.child(self.render_sc_file_row(
+                        0,
                         "changes",
                         i,
                         &work_dir,
@@ -1015,6 +1022,7 @@ impl WorkspaceApp {
                 ));
                 for (i, item) in groups.untracked.iter().enumerate() {
                     sec = sec.child(self.render_sc_file_row(
+                        0,
                         "untracked",
                         i,
                         &work_dir,
@@ -1159,8 +1167,818 @@ impl WorkspaceApp {
             .child(list)
     }
 
+    fn ensure_repo_commit_input(
+        &mut self,
+        repo_dir: &str,
+        repo_name: &str,
+        branch: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<crate::text_input::TextField> {
+        if let Some(existing) = self.repo_commit_inputs.get(repo_dir) {
+            return existing.clone();
+        }
+        let p = self.palette;
+        let ph = if branch.is_empty() {
+            format!("提交至 {repo_name}...")
+        } else {
+            format!("提交至 {repo_name} ({branch})...")
+        };
+        let ent = cx.new(|cx| crate::text_input::TextField::new(ph, p, cx));
+        self.repo_commit_inputs
+            .insert(repo_dir.to_string(), ent.clone());
+        ent
+    }
+
+    fn render_multi_repo_source_control_view(
+        &mut self,
+        folder_name: String,
+        g: crate::models::GitContext,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let p = self.palette;
+        let repos = g.effective_repos();
+        let total_repos = repos.len();
+        let dirty_repo_count = repos.iter().filter(|r| r.dirty_total() > 0).count();
+        let all_repo_dirs: Vec<String> = repos.iter().map(|r| r.work_dir.clone()).collect();
+        let all_dirs_for_toggle = all_repo_dirs.clone();
+        let any_expanded = repos.iter().any(|r| {
+            let def_exp = r.dirty_total() > 0 || total_repos == 1;
+            self.sc_repo_collapsed
+                .get(&r.work_dir)
+                .map(|c| !*c)
+                .unwrap_or(def_exp)
+        });
+        let busy = self.git_remote_busy.is_some();
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1()
+            .h(px(32.0))
+            .min_h(px(32.0))
+            .px_2p5()
+            .border_b_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(crate::theme::ui_px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .truncate()
+                            .child(folder_name),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(if dirty_repo_count > 0 {
+                                p.warning_bg
+                            } else {
+                                p.bg_elevated
+                            })
+                            .border_1()
+                            .border_color(if dirty_repo_count > 0 {
+                                p.warning
+                            } else {
+                                p.border
+                            })
+                            .text_size(crate::theme::ui_px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if dirty_repo_count > 0 {
+                                p.warning
+                            } else {
+                                p.text_secondary
+                            })
+                            .child(if dirty_repo_count > 0 {
+                                format!("{dirty_repo_count}/{total_repos} 仓变更")
+                            } else {
+                                format!("{total_repos} 仓")
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .flex_shrink_0()
+                    .child(header_svg_btn(
+                        "sc-multi-fetch-all",
+                        UiIcon::RotateCcw,
+                        "并行拉取全部子仓库远端引用 (git fetch --prune)",
+                        self.git_remote_busy.as_deref() == Some("fetch-all"),
+                        p,
+                        cx.listener(move |app, _, _, cx| {
+                            if !busy {
+                                app.run_git_fetch_all_async(all_repo_dirs.clone(), cx);
+                            }
+                        }),
+                    ))
+                    .child(header_svg_btn(
+                        "sc-multi-toggle-all",
+                        if any_expanded {
+                            UiIcon::CollapseAll
+                        } else {
+                            UiIcon::ChevronsUpDown
+                        },
+                        if any_expanded {
+                            "折叠全部子仓库"
+                        } else {
+                            "展开全部子仓库"
+                        },
+                        false,
+                        p,
+                        cx.listener(move |app, _, _, cx| {
+                            for d in &all_dirs_for_toggle {
+                                app.sc_repo_collapsed.insert(d.clone(), any_expanded);
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(header_svg_btn(
+                        "sc-multi-refresh",
+                        UiIcon::RefreshCw,
+                        "刷新全部子仓库源码控制状态",
+                        false,
+                        p,
+                        cx.listener(|app, _, _, cx| {
+                            app.pending_discard_path = None;
+                            app.refresh_git_context_now(cx);
+                            app.set_toast("已刷新全部子仓库源码控制状态", false, cx);
+                        }),
+                    )),
+            );
+
+        let mut list = div()
+            .id("right-sc-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_1p5()
+            .gap_1p5();
+
+        for (repo_idx, repo) in repos.into_iter().enumerate() {
+            let repo_dir = repo.work_dir.clone();
+            let repo_name = if repo.folder_name.is_empty() {
+                Path::new(&repo_dir)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| repo_dir.clone())
+            } else {
+                repo.folder_name.clone()
+            };
+            let repo_dirty = repo.dirty_total();
+            let default_expanded = repo_dirty > 0 || total_repos == 1;
+            let is_expanded = self
+                .sc_repo_collapsed
+                .get(&repo_dir)
+                .map(|c| !*c)
+                .unwrap_or(default_expanded);
+
+            let key_toggle = repo_dir.clone();
+            let wd_fetch = repo_dir.clone();
+            let wd_pull = repo_dir.clone();
+            let wd_push = repo_dir.clone();
+            let wd_shell = repo_dir.clone();
+            let fetch_busy = self.git_remote_busy.as_deref() == Some(&format!("{repo_dir}::fetch"));
+
+            let mut card = div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .rounded(px(7.0))
+                .bg(p.bg_canvas)
+                .border_1()
+                .border_color(if repo_dirty > 0 {
+                    p.border_strong
+                } else {
+                    p.border
+                })
+                // Repo collapsible header bar
+                .child(
+                    div()
+                        .id(("sc-repo-hdr", repo_idx))
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .h(px(30.0))
+                        .px_2()
+                        .bg(if is_expanded { p.bg_elevated } else { p.bg_canvas })
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(move |s| s.bg(p.bg_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, _, cx| {
+                                let cur = app
+                                    .sc_repo_collapsed
+                                    .get(&key_toggle)
+                                    .map(|c| !*c)
+                                    .unwrap_or(default_expanded);
+                                app.sc_repo_collapsed.insert(key_toggle.clone(), cur);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .flex_1()
+                                .min_w_0()
+                                .child(ui_icon(
+                                    if is_expanded {
+                                        UiIcon::ChevronDown
+                                    } else {
+                                        UiIcon::ChevronRight
+                                    },
+                                    11.0,
+                                    p.text_muted,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::ui_px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if repo_dirty > 0 {
+                                            p.text_primary
+                                        } else {
+                                            p.text_secondary
+                                        })
+                                        .truncate()
+                                        .child(repo_name.clone()),
+                                )
+                                .when(repo.is_linked_worktree, |this| {
+                                    this.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1()
+                                            .rounded(px(3.0))
+                                            .bg(p.accent_bg)
+                                            .text_size(crate::theme::ui_px(8.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.accent)
+                                            .child("WT"),
+                                    )
+                                })
+                                .when(!repo.branch.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .px_1()
+                                            .py(px(0.5))
+                                            .rounded(px(3.0))
+                                            .bg(p.success_bg)
+                                            .text_color(p.success)
+                                            .text_size(crate::theme::ui_px(9.5))
+                                            .max_w(px(92.0))
+                                            .truncate()
+                                            .child(format!("⎇ {}", repo.branch)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .flex_shrink_0()
+                                .child(if repo_dirty > 0 {
+                                    div()
+                                        .px_1()
+                                        .rounded(px(4.0))
+                                        .bg(p.warning_bg)
+                                        .text_size(crate::theme::ui_px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.warning)
+                                        .child(format!("{repo_dirty}"))
+                                } else {
+                                    div()
+                                        .text_size(crate::theme::ui_px(10.0))
+                                        .text_color(p.success)
+                                        .child("✓")
+                                })
+                                .child(
+                                    div()
+                                        .id(("sc-repo-fetch", repo_idx))
+                                        .w(px(18.0))
+                                        .h(px(18.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .tooltip(ui_tooltip("拉取此仓库远端 (git fetch)", "", p))
+                                        .hover(move |s| s.bg(p.bg_active))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |app, _, _, cx| {
+                                                if !busy {
+                                                    app.run_git_remote_async(
+                                                        wd_fetch.clone(),
+                                                        "fetch",
+                                                        cx,
+                                                    );
+                                                }
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(ui_icon(
+                                            UiIcon::RotateCcw,
+                                            11.0,
+                                            if fetch_busy { p.accent } else { p.text_muted },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id(("sc-repo-pull", repo_idx))
+                                        .flex()
+                                        .items_center()
+                                        .h(px(18.0))
+                                        .px(px(2.0))
+                                        .rounded(px(4.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .tooltip(ui_tooltip("拉取并合并 (git pull)", "", p))
+                                        .hover(move |s| s.bg(p.bg_active))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |app, _, _, cx| {
+                                                if !busy {
+                                                    app.run_git_remote_async(
+                                                        wd_pull.clone(),
+                                                        "pull",
+                                                        cx,
+                                                    );
+                                                }
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(ui_icon(
+                                            UiIcon::ArrowDown,
+                                            11.0,
+                                            if repo.behind_count > 0 {
+                                                p.warning
+                                            } else {
+                                                p.text_muted
+                                            },
+                                        ))
+                                        .when(repo.behind_count > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(crate::theme::ui_px(9.0))
+                                                    .text_color(p.warning)
+                                                    .child(format!("{}", repo.behind_count)),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("sc-repo-push", repo_idx))
+                                        .flex()
+                                        .items_center()
+                                        .h(px(18.0))
+                                        .px(px(2.0))
+                                        .rounded(px(4.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .tooltip(ui_tooltip("推送此仓库 (git push)", "", p))
+                                        .hover(move |s| s.bg(p.bg_active))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |app, _, _, cx| {
+                                                if !busy {
+                                                    app.run_git_remote_async(
+                                                        wd_push.clone(),
+                                                        "push",
+                                                        cx,
+                                                    );
+                                                }
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(ui_icon(
+                                            UiIcon::ArrowUp,
+                                            11.0,
+                                            if repo.ahead_count > 0 {
+                                                p.accent
+                                            } else {
+                                                p.text_muted
+                                            },
+                                        ))
+                                        .when(repo.ahead_count > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(crate::theme::ui_px(9.0))
+                                                    .text_color(p.accent)
+                                                    .child(format!("{}", repo.ahead_count)),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("sc-repo-shell", repo_idx))
+                                        .w(px(18.0))
+                                        .h(px(18.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .tooltip(ui_tooltip("在此子仓库打开 Shell 终端", "", p))
+                                        .hover(move |s| s.bg(p.bg_active))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |app, _, window, cx| {
+                                                app.open_shell_tab(
+                                                    Some(wd_shell.clone()),
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(ui_icon(UiIcon::Terminal, 11.0, p.text_muted)),
+                                ),
+                        ),
+                );
+
+            if is_expanded {
+                let groups = group_git_changed_files(&repo.changed_files);
+                let staged_count = groups.staged.len();
+                let unstaged_total = groups.unstaged.len() + groups.untracked.len();
+                let commit_input =
+                    self.ensure_repo_commit_input(&repo_dir, &repo_name, &repo.branch, cx);
+                let input_for_commit = commit_input.clone();
+                let wd_commit = repo_dir.clone();
+                let wd_stage_all = repo_dir.clone();
+
+                let mut body = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(p.border);
+
+                // Per-repo HEAD + Commit composer
+                body = body.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .when(!repo.head_sha.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(crate::theme::ui_px(10.0))
+                                    .text_color(p.text_muted)
+                                    .child(format!("HEAD {} · {}", repo.head_sha, repo.head_subject)),
+                            )
+                        })
+                        .child(commit_input)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id(("sc-repo-commit-btn", repo_idx))
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .py_1()
+                                        .rounded(px(5.0))
+                                        .bg(if staged_count > 0 {
+                                            p.accent
+                                        } else {
+                                            p.bg_active
+                                        })
+                                        .text_color(if staged_count > 0 {
+                                            p.bg_canvas
+                                        } else {
+                                            p.text_muted
+                                        })
+                                        .text_size(crate::theme::ui_px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |app, _, _, cx| {
+                                                app.run_git_commit_with_input_async(
+                                                    wd_commit.clone(),
+                                                    staged_count,
+                                                    input_for_commit.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(if staged_count > 0 {
+                                            format!("提交 Commit ({staged_count})")
+                                        } else {
+                                            "提交 (Commit)".to_string()
+                                        }),
+                                )
+                                .when(unstaged_total > 0, |this| {
+                                    this.child(
+                                        div()
+                                            .id(("sc-repo-stage-all", repo_idx))
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(5.0))
+                                            .bg(p.bg_sidebar)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .cursor(CursorStyle::PointingHand)
+                                            .text_size(crate::theme::ui_px(10.5))
+                                            .text_color(p.text_secondary)
+                                            .hover(move |s| {
+                                                s.bg(p.bg_hover).text_color(p.text_primary)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |app, _, _, cx| {
+                                                    app.run_git_stage_all_async(
+                                                        wd_stage_all.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child("+ 全暂存"),
+                                    )
+                                }),
+                        ),
+                );
+
+                if groups.total_items() == 0 {
+                    body = body.child(
+                        div()
+                            .px_1()
+                            .py_0p5()
+                            .text_size(crate::theme::ui_px(11.0))
+                            .text_color(p.success)
+                            .child("✓ 工作区洁净，无未提交变更"),
+                    );
+                } else {
+                    if !groups.staged.is_empty() {
+                        let wd_unstage = repo_dir.clone();
+                        let mut sec = div().flex().flex_col().gap(px(1.0)).child(sc_group_header(
+                            "已暂存 (Staged)",
+                            groups.staged.len(),
+                            p.success,
+                            ("sc-mr-unstage-all", repo_idx),
+                            "-",
+                            "全部取消暂存",
+                            p,
+                            cx.listener(move |app, _, _, cx| {
+                                app.run_git_unstage_all_async(wd_unstage.clone(), cx);
+                            }),
+                        ));
+                        for (i, item) in groups.staged.iter().enumerate() {
+                            sec = sec.child(self.render_sc_file_row(
+                                repo_idx + 1,
+                                "staged",
+                                i,
+                                &repo_dir,
+                                item,
+                                true,
+                                cx,
+                            ));
+                        }
+                        body = body.child(sec);
+                    }
+                    if !groups.unstaged.is_empty() {
+                        let wd_stg = repo_dir.clone();
+                        let paths: Vec<String> =
+                            groups.unstaged.iter().map(|i| i.path.clone()).collect();
+                        let mut sec = div().flex().flex_col().gap(px(1.0)).child(sc_group_header(
+                            "更改 (Changes)",
+                            groups.unstaged.len(),
+                            p.warning,
+                            ("sc-mr-stage-chg", repo_idx),
+                            "+",
+                            "暂存全部更改文件",
+                            p,
+                            cx.listener(move |app, _, _, cx| {
+                                app.run_git_stage_files_async(
+                                    wd_stg.clone(),
+                                    paths.clone(),
+                                    "已暂存全部更改文件",
+                                    cx,
+                                );
+                            }),
+                        ));
+                        for (i, item) in groups.unstaged.iter().enumerate() {
+                            sec = sec.child(self.render_sc_file_row(
+                                repo_idx + 1,
+                                "changes",
+                                i,
+                                &repo_dir,
+                                item,
+                                false,
+                                cx,
+                            ));
+                        }
+                        body = body.child(sec);
+                    }
+                    if !groups.untracked.is_empty() {
+                        let wd_unt = repo_dir.clone();
+                        let paths: Vec<String> =
+                            groups.untracked.iter().map(|i| i.path.clone()).collect();
+                        let mut sec = div().flex().flex_col().gap(px(1.0)).child(sc_group_header(
+                            "未跟踪 (Untracked)",
+                            groups.untracked.len(),
+                            p.info,
+                            ("sc-mr-stage-unt", repo_idx),
+                            "+",
+                            "暂存全部未跟踪文件",
+                            p,
+                            cx.listener(move |app, _, _, cx| {
+                                app.run_git_stage_files_async(
+                                    wd_unt.clone(),
+                                    paths.clone(),
+                                    "已暂存全部未跟踪文件",
+                                    cx,
+                                );
+                            }),
+                        ));
+                        for (i, item) in groups.untracked.iter().enumerate() {
+                            sec = sec.child(self.render_sc_file_row(
+                                repo_idx + 1,
+                                "untracked",
+                                i,
+                                &repo_dir,
+                                item,
+                                false,
+                                cx,
+                            ));
+                        }
+                        body = body.child(sec);
+                    }
+                }
+
+                // Per-repo collapsible recent commits
+                if !repo.recent_commits.is_empty() {
+                    let commits_open = self.sc_repo_commits_open.contains(&repo_dir);
+                    let key_commits = repo_dir.clone();
+                    let mut csec = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .id(("sc-mr-commits-toggle", repo_idx))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_1()
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(move |s| s.bg(p.bg_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |app, _, _, cx| {
+                                        if !app.sc_repo_commits_open.remove(&key_commits) {
+                                            app.sc_repo_commits_open.insert(key_commits.clone());
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(ui_icon(
+                                            if commits_open {
+                                                UiIcon::ChevronDown
+                                            } else {
+                                                UiIcon::ChevronRight
+                                            },
+                                            10.5,
+                                            p.text_muted,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(crate::theme::ui_px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_secondary)
+                                                .child("最近提交"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::ui_px(9.5))
+                                        .text_color(p.text_muted)
+                                        .child(format!("{}", repo.recent_commits.len())),
+                                ),
+                        );
+                    if commits_open {
+                        for (ci, c) in repo.recent_commits.iter().take(8).enumerate() {
+                            let wd_c = repo_dir.clone();
+                            let sha_c = c.sha.clone();
+                            let subj_c = c.subject.clone();
+                            csec = csec.child(
+                                div()
+                                    .id(("sc-mr-commit-row", repo_idx * 100 + ci))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .px_1p5()
+                                    .py(px(2.5))
+                                    .rounded(px(4.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.open_commit_diff_tab(
+                                                wd_c.clone(),
+                                                sha_c.clone(),
+                                                subj_c.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .font_family(SharedString::from("Menlo"))
+                                                    .text_size(crate::theme::ui_px(9.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.accent)
+                                                    .child(c.sha.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(crate::theme::ui_px(9.0))
+                                                    .text_color(p.text_muted)
+                                                    .truncate()
+                                                    .child(c.rel_time.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(crate::theme::ui_px(10.5))
+                                            .text_color(p.text_primary)
+                                            .truncate()
+                                            .child(c.subject.clone()),
+                                    ),
+                            );
+                        }
+                    }
+                    body = body.child(csec);
+                }
+
+                card = card.child(body);
+            }
+
+            list = list.child(card);
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .child(header)
+            .child(list)
+    }
+
     fn render_sc_file_row(
         &self,
+        repo_idx: usize,
         section: &'static str,
         idx: usize,
         work_dir: &str,
@@ -1169,6 +1987,7 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let p = self.palette;
+        let uid = repo_idx * 10_000 + idx;
         let badge_color = match item.badge.as_str() {
             "A" | "U" => p.success,
             "D" => p.danger,
@@ -1201,7 +2020,7 @@ impl WorkspaceApp {
         let token_for_ask = discard_token.clone();
 
         let main_row = div()
-            .id((section, idx))
+            .id((section, uid))
             .flex()
             .items_center()
             .gap_1()
@@ -1261,7 +2080,7 @@ impl WorkspaceApp {
                             "sc-chg-ask-disc"
                         };
                         this.child(row_micro_btn(
-                            (ask_id, idx),
+                            (ask_id, uid),
                             "↺",
                             if is_untracked {
                                 "删除未跟踪文件"
@@ -1290,7 +2109,7 @@ impl WorkspaceApp {
                             } else {
                                 "sc-chg-stage"
                             },
-                            idx,
+                            uid,
                         ),
                         if is_staged { "-" } else { "+" },
                         if is_staged {
@@ -1362,7 +2181,7 @@ impl WorkspaceApp {
                                         } else {
                                             "sc-confirm-disc"
                                         },
-                                        idx,
+                                        uid,
                                     ))
                                     .px_1p5()
                                     .py(px(1.0))
@@ -1394,7 +2213,7 @@ impl WorkspaceApp {
                                         } else {
                                             "sc-cancel-disc"
                                         },
-                                        idx,
+                                        uid,
                                     ))
                                     .px_1p5()
                                     .py(px(1.0))
@@ -1559,11 +2378,22 @@ impl WorkspaceApp {
         staged_count: usize,
         cx: &mut Context<Self>,
     ) {
+        let input = self.commit_msg_input.clone();
+        self.run_git_commit_with_input_async(work_dir, staged_count, input, cx);
+    }
+
+    fn run_git_commit_with_input_async(
+        &mut self,
+        work_dir: String,
+        staged_count: usize,
+        input: gpui::Entity<crate::text_input::TextField>,
+        cx: &mut Context<Self>,
+    ) {
         if staged_count == 0 {
             self.set_toast("当前无已暂存文件，请先点击 + 暂存变更", true, cx);
             return;
         }
-        let msg = self.commit_msg_input.read(cx).text().trim().to_string();
+        let msg = input.read(cx).text().trim().to_string();
         if msg.is_empty() {
             self.set_toast("请先输入 Commit Message 提交说明", true, cx);
             return;
@@ -1577,7 +2407,7 @@ impl WorkspaceApp {
             let _ = this.update(cx, |app, cx| match res {
                 Ok(summary) => {
                     app.pending_discard_path = None;
-                    app.commit_msg_input.update(cx, |f, cx| f.clear(cx));
+                    input.update(cx, |f, cx| f.clear(cx));
                     app.refresh_git_context_now(cx);
                     app.set_toast(format!("提交成功: {summary}"), false, cx);
                 }
@@ -4994,12 +5824,52 @@ fn row_micro_btn(
         .child(glyph)
 }
 
+fn build_workspace_git_status_map(
+    root_dir: &str,
+    g: &crate::models::GitContext,
+) -> (
+    std::collections::HashMap<String, crate::fs_browser::GitBadgeKind>,
+    HashSet<String>,
+) {
+    if g.sub_repos.is_empty() {
+        return build_git_status_map(&g.changed_files);
+    }
+    let canon_root = std::fs::canonicalize(root_dir).unwrap_or_else(|_| PathBuf::from(root_dir));
+    let mut combined: Vec<crate::models::GitFileStatus> = g.changed_files.clone();
+    for sub in &g.sub_repos {
+        let sub_path = std::fs::canonicalize(&sub.work_dir)
+            .unwrap_or_else(|_| PathBuf::from(&sub.work_dir));
+        let Ok(rel_sub) = sub_path.strip_prefix(&canon_root) else {
+            continue;
+        };
+        let sub_prefix = rel_sub
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if sub_prefix.is_empty() {
+            continue;
+        }
+        for f in &sub.changed_files {
+            let norm_f = crate::fs_browser::normalize_git_status_path(&f.path);
+            if norm_f.is_empty() {
+                continue;
+            }
+            combined.push(crate::models::GitFileStatus {
+                code: f.code.clone(),
+                path: format!("{sub_prefix}/{norm_f}"),
+            });
+        }
+    }
+    build_git_status_map(&combined)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sc_group_header(
     title: &'static str,
     count: usize,
     accent: gpui::Hsla,
-    btn_id: &'static str,
+    btn_id: impl Into<gpui::ElementId>,
     btn_glyph: &'static str,
     btn_tooltip: &'static str,
     p: ThemePalette,

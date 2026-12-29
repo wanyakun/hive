@@ -99,7 +99,29 @@ impl WorkspaceApp {
         let display_path = compact_home_path(&raw_work_dir);
 
         let git_branch = if self.git_context.is_git && !self.git_context.branch.is_empty() {
-            self.git_context.branch.clone()
+            if self.git_context.sub_repos.is_empty() {
+                self.git_context.branch.clone()
+            } else {
+                format!(
+                    "{} (+{}仓)",
+                    self.git_context.branch,
+                    self.git_context.sub_repos.len()
+                )
+            }
+        } else if !self.git_context.sub_repos.is_empty() {
+            let unique_branches: std::collections::HashSet<&str> = self
+                .git_context
+                .sub_repos
+                .iter()
+                .map(|r| r.branch.as_str())
+                .filter(|b| !b.is_empty())
+                .collect();
+            if unique_branches.len() == 1 {
+                let b = unique_branches.into_iter().next().unwrap_or("");
+                format!("{b} ({}仓)", self.git_context.sub_repos.len())
+            } else {
+                format!("多仓 ({})", self.git_context.sub_repos.len())
+            }
         } else {
             "-".to_string()
         };
@@ -115,11 +137,7 @@ impl WorkspaceApp {
         );
 
         // Right segment stats
-        let staged = self.git_context.staged_count;
-        let modified = self.git_context.modified_count;
-        let untracked = self.git_context.untracked_count;
-        let ahead = self.git_context.ahead_count;
-        let behind = self.git_context.behind_count;
+        let (staged, modified, untracked, ahead, behind) = self.git_context.aggregated_counts();
         let port_count = self.listening_ports.len();
         let term_count = self
             .session_tabs
@@ -296,7 +314,7 @@ impl WorkspaceApp {
                     .items_center()
                     .gap_2()
                     .flex_shrink_0()
-                    .when(self.git_context.is_git, |this| {
+                    .when(self.git_context.has_any_git(), |this| {
                         this.child(
                             div()
                                 .id("sb-git-jump")

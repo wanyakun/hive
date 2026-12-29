@@ -39,10 +39,7 @@ func isLinkedWorktreeDir(dir string) bool {
 	if strings.TrimSpace(dir) == "" {
 		return false
 	}
-	if fi, err := os.Lstat(filepath.Join(dir, ".git")); err == nil && !fi.IsDir() {
-		return true
-	}
-	return false
+	return worktree.DetectProjectLinkedWorktreesFast(dir).HasWorktrees()
 }
 
 // LoadSavedProjects reads user-pinned project directories from <HIVE_HOME>/ui-prefs.json (0 forced Worktree).

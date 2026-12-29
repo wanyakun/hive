@@ -212,10 +212,11 @@ func (m *BoardModel) handleMouseMsg(msg tea.MouseMsg) tea.Cmd {
 				}
 			}
 		case tabGit:
-			if len(m.gitCtx.ChangedFiles) > 0 {
+			flatFiles := flattenGitChangedFiles(m.gitCtx)
+			if len(flatFiles) > 0 {
 				if up && m.gitFileIdx > 0 {
 					m.gitFileIdx--
-				} else if !up && m.gitFileIdx < len(m.gitCtx.ChangedFiles)-1 {
+				} else if !up && m.gitFileIdx < len(flatFiles)-1 {
 					m.gitFileIdx++
 				}
 			} else if up {

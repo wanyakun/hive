@@ -134,6 +134,11 @@ type gitCtxLoadedMsg struct {
 	ctx        worktree.GitContext
 }
 
+type delProjDirtyLoadedMsg struct {
+	repoRoot string
+	info     worktree.ProjectWorktreeDeleteInfo
+}
+
 type streamEventMsg struct {
 	ev daemon.StreamEvent
 }
@@ -339,16 +344,27 @@ type BoardModel struct {
 	lastResizeAt          time.Time
 	// AddProject / Create Worktree Project modal state
 	addProjWorktreeMode   bool
-	addProjFocus          int // 0=sourceDir 1=projectName 2=parentDir 3=branchMode 4=targetBranch 5=baseRef
+	addProjFocus          int // 0=sourceDir 1=projectName 2=parentDir 3=branchMode 4=targetBranch 5=baseRef 6=initSubmodules 7=linkShared
 	addProjSrcInput       textinput.Model
 	addProjNameInput      textinput.Model
 	addProjParentInput    textinput.Model
 	addProjBranchModeIdx  int // 0=new_branch 1=checkout
 	addProjTargetInput    textinput.Model
 	addProjBaseInput      textinput.Model
+	addProjInitSubmodules bool
+	addProjLinkShared     bool
+	addProjCandidateIdx   int
 	addProjBranchInfos    []worktree.RepoBranchInfo
 	addProjBranchHint     string
 	addProjBusy           bool
+
+	// Instant delete-project confirmation modal state (0ms fast scan + async dirty check)
+	delProjRoot     string
+	delProjName     string
+	delProjCleanWT  bool
+	delProjWTInfo   worktree.ProjectWorktreeDeleteInfo
+	delProjChecking bool
+	delProjFocus    int // 0=cancel 1=confirm
 
 	treeVisibleRowNode    []int
 	treeCursorInitialized bool
@@ -965,7 +981,15 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.addProjBranchInfos = msg.infos
+		m.addProjCandidateIdx = 0
 		m.addProjBranchHint = summarizeRepoBranchInfos(msg.infos)
+		return m, nil
+
+	case delProjDirtyLoadedMsg:
+		if m.modal == modalConfirmDeleteProject && normalizeProjectDir(m.delProjRoot) == normalizeProjectDir(msg.repoRoot) {
+			m.delProjWTInfo = msg.info
+			m.delProjChecking = false
+		}
 		return m, nil
 
 	case projectsUpdatedMsg:
@@ -1984,7 +2008,8 @@ func (m *BoardModel) handleSessionKey(msg tea.KeyMsg) tea.Cmd {
 			return nil
 		}
 		if m.activeTab == tabGit {
-			if len(m.gitCtx.ChangedFiles) > 0 && m.gitFileIdx > 0 {
+			flatFiles := flattenGitChangedFiles(m.gitCtx)
+			if len(flatFiles) > 0 && m.gitFileIdx > 0 {
 				m.gitFileIdx--
 				return nil
 			}
@@ -2045,7 +2070,8 @@ func (m *BoardModel) handleSessionKey(msg tea.KeyMsg) tea.Cmd {
 			return nil
 		}
 		if m.activeTab == tabGit {
-			if len(m.gitCtx.ChangedFiles) > 0 && m.gitFileIdx < len(m.gitCtx.ChangedFiles)-1 {
+			flatFiles := flattenGitChangedFiles(m.gitCtx)
+			if len(flatFiles) > 0 && m.gitFileIdx < len(flatFiles)-1 {
 				m.gitFileIdx++
 				return nil
 			}
@@ -2088,12 +2114,15 @@ func (m *BoardModel) handleSessionKey(msg tea.KeyMsg) tea.Cmd {
 			return nil
 		}
 		// Right pane Enter: toggle expanded post detail when in Board tab, or open Diff in center when in Git tab.
-		if m.activeTab == tabGit && len(m.gitCtx.ChangedFiles) > 0 {
-			idx := m.gitFileIdx
-			if idx < 0 || idx >= len(m.gitCtx.ChangedFiles) {
-				idx = 0
+		if m.activeTab == tabGit {
+			flatFiles := flattenGitChangedFiles(m.gitCtx)
+			if len(flatFiles) > 0 {
+				idx := m.gitFileIdx
+				if idx < 0 || idx >= len(flatFiles) {
+					idx = 0
+				}
+				return m.openFilePreviewCmd(flatFiles[idx].WorkDir, flatFiles[idx].Path, "diff", true)
 			}
-			return m.openFilePreviewCmd(m.gitCtx.WorkDir, m.gitCtx.ChangedFiles[idx].Path, "diff", true)
 		}
 		if m.activeTab == tabBoard && len(m.posts) > 0 {
 			m.boardExpanded = !m.boardExpanded
@@ -2102,12 +2131,15 @@ func (m *BoardModel) handleSessionKey(msg tea.KeyMsg) tea.Cmd {
 		return nil
 
 	case "v":
-		if (m.focusPane == focusRight || m.isCockpitRight()) && m.activeTab == tabGit && len(m.gitCtx.ChangedFiles) > 0 {
-			idx := m.gitFileIdx
-			if idx < 0 || idx >= len(m.gitCtx.ChangedFiles) {
-				idx = 0
+		if (m.focusPane == focusRight || m.isCockpitRight()) && m.activeTab == tabGit {
+			flatFiles := flattenGitChangedFiles(m.gitCtx)
+			if len(flatFiles) > 0 {
+				idx := m.gitFileIdx
+				if idx < 0 || idx >= len(flatFiles) {
+					idx = 0
+				}
+				return m.openFilePreviewCmd(flatFiles[idx].WorkDir, flatFiles[idx].Path, "file", true)
 			}
-			return m.openFilePreviewCmd(m.gitCtx.WorkDir, m.gitCtx.ChangedFiles[idx].Path, "file", true)
 		}
 		return nil
 
@@ -2408,6 +2440,9 @@ func (m *BoardModel) View() string {
 		h = 10
 	}
 
+	if m.confirmDel != nil {
+		return clampFrame(m.renderConfirmDelModal(w, h), w, h)
+	}
 	if m.modal != modalNone {
 		return clampFrame(m.renderModal(w, h), w, h)
 	}

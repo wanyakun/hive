@@ -609,13 +609,25 @@ impl DaemonClient {
         Ok(res.unwrap_or_default())
     }
 
-    /// Queries hived `git.context`, with automatic faithful local linked-worktree fallback
-    /// for zero-restart compatibility with older running hived processes.
+    /// Queries hived `git.context`, with automatic faithful local linked-worktree & multi-repo
+    /// fallback for zero-restart compatibility with older running hived processes.
+    #[allow(dead_code)]
     pub fn git_context(
         &self,
         session_id: &str,
         member_name: &str,
         fallback_dir: &str,
+        include_diff: bool,
+    ) -> GitContext {
+        self.git_context_with_extras(session_id, member_name, fallback_dir, &[], include_diff)
+    }
+
+    pub fn git_context_with_extras(
+        &self,
+        session_id: &str,
+        member_name: &str,
+        fallback_dir: &str,
+        extra_dirs: &[String],
         include_diff: bool,
     ) -> GitContext {
         if !session_id.is_empty() {
@@ -634,11 +646,50 @@ impl DaemonClient {
                         let wd_buf = PathBuf::from(&ctx.work_dir);
                         populate_git_remote_and_history(&wd_buf, &mut ctx);
                     }
+                    // Backward-compatible enrichment when running against an older hived binary
+                    // or when workspace-level associated extra_dirs exist.
+                    if ctx.sub_repos.is_empty() && (!ctx.is_git || !extra_dirs.is_empty()) {
+                        let enriched = inspect_multi_git_context_local(
+                            &ctx.work_dir,
+                            extra_dirs,
+                            include_diff,
+                        );
+                        if !enriched.sub_repos.is_empty() {
+                            ctx.sub_repos = enriched.sub_repos;
+                            if !ctx.is_git {
+                                ctx.staged_count = enriched.staged_count;
+                                ctx.modified_count = enriched.modified_count;
+                                ctx.untracked_count = enriched.untracked_count;
+                                ctx.ahead_count = enriched.ahead_count;
+                                ctx.behind_count = enriched.behind_count;
+                            }
+                        }
+                    } else if !ctx.sub_repos.is_empty() {
+                        // Ensure ahead/behind + recent commits are populated in parallel for RPC sub_repos.
+                        std::thread::scope(|s| {
+                            for sub in &mut ctx.sub_repos {
+                                if sub.is_git && sub.recent_commits.is_empty() && !sub.work_dir.is_empty() {
+                                    s.spawn(move || {
+                                        let wd = PathBuf::from(&sub.work_dir);
+                                        populate_git_remote_and_history(&wd, sub);
+                                    });
+                                }
+                            }
+                        });
+                        if !ctx.is_git {
+                            let (st, mo, un, ah, be) = ctx.aggregated_counts();
+                            ctx.staged_count = st;
+                            ctx.modified_count = mo;
+                            ctx.untracked_count = un;
+                            ctx.ahead_count = ah;
+                            ctx.behind_count = be;
+                        }
+                    }
                     return ctx;
                 }
             }
         }
-        inspect_git_context_local(fallback_dir, include_diff)
+        inspect_multi_git_context_local(fallback_dir, extra_dirs, include_diff)
     }
 
     pub fn update_plan(
@@ -1000,16 +1051,97 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// Faithfully inspects `dir` for its true Git worktree folder, active branch, linked-worktree
-/// badge, HEAD commit, changed files, and bounded diff (never jumping from a linked worktree
-/// back to the main repo's folder or branch).
+/// Faithfully inspects `dir` (plus any direct child Git repositories when `dir` itself is a
+/// non-Git outer container folder) for true Git worktree folders, active branches, linked-worktree
+/// badges, HEAD commits, changed files, and optional bounded diffs.
+#[allow(dead_code)]
 pub fn inspect_git_context_local(dir: &str, include_diff: bool) -> GitContext {
+    inspect_multi_git_context_local(dir, &[], include_diff)
+}
+
+/// Inspects `dir` plus direct child Git repositories (when `dir` is non-Git) and any explicitly
+/// attached `extra_dirs` concurrently using scoped OS threads so multi-repo workspaces load fast.
+pub fn inspect_multi_git_context_local(
+    dir: &str,
+    extra_dirs: &[String],
+    include_diff: bool,
+) -> GitContext {
     let trimmed = dir.trim();
     if trimmed.is_empty() {
         return GitContext::default();
     }
     let path = PathBuf::from(trimmed);
     let norm = std::fs::canonicalize(&path).unwrap_or(path);
+    let mut ctx = inspect_single_git_context_local(&norm, include_diff);
+
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    if ctx.is_git && !ctx.work_dir.is_empty() {
+        let wd = PathBuf::from(&ctx.work_dir);
+        seen.insert(std::fs::canonicalize(&wd).unwrap_or(wd));
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push_cand = |cand_raw: PathBuf| {
+        let canon = std::fs::canonicalize(&cand_raw).unwrap_or(cand_raw);
+        if !canon.is_dir() || !canon.join(".git").exists() {
+            return;
+        }
+        if seen.insert(canon.clone()) {
+            candidates.push(canon);
+        }
+    };
+
+    if !ctx.is_git && norm.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(&norm) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                push_cand(ent.path());
+            }
+        }
+    }
+    for extra in extra_dirs {
+        let t = extra.trim();
+        if !t.is_empty() {
+            push_cand(PathBuf::from(t));
+        }
+    }
+
+    if !candidates.is_empty() {
+        let mut subs: Vec<GitContext> = std::thread::scope(|s| {
+            let handles: Vec<_> = candidates
+                .iter()
+                .map(|cand| s.spawn(move || inspect_single_git_context_local(cand, include_diff)))
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .filter(|g| g.is_git)
+                .collect()
+        });
+        subs.sort_by(|a, b| {
+            a.folder_name
+                .to_lowercase()
+                .cmp(&b.folder_name.to_lowercase())
+                .then_with(|| a.work_dir.cmp(&b.work_dir))
+        });
+        ctx.sub_repos = subs;
+        if !ctx.is_git && !ctx.sub_repos.is_empty() {
+            let (st, mo, un, ah, be) = ctx.aggregated_counts();
+            ctx.staged_count = st;
+            ctx.modified_count = mo;
+            ctx.untracked_count = un;
+            ctx.ahead_count = ah;
+            ctx.behind_count = be;
+        }
+    }
+
+    ctx
+}
+
+fn inspect_single_git_context_local(norm: &Path, include_diff: bool) -> GitContext {
     let mut ctx = GitContext {
         work_dir: norm.to_string_lossy().to_string(),
         folder_name: norm
@@ -1022,7 +1154,7 @@ pub fn inspect_git_context_local(dir: &str, include_diff: bool) -> GitContext {
         return ctx;
     }
 
-    let Some(top_raw) = run_git(&norm, &["rev-parse", "--show-toplevel"]) else {
+    let Some(top_raw) = run_git(norm, &["rev-parse", "--show-toplevel"]) else {
         return ctx;
     };
     let top_trimmed = top_raw.trim();
@@ -1400,7 +1532,62 @@ mod tests {
         let ctx = inspect_git_context_local(plain.to_str().unwrap(), false);
         assert!(!ctx.is_git);
         assert!(!ctx.is_linked_worktree);
+        assert!(ctx.sub_repos.is_empty());
         assert_eq!(ctx.folder_name, "plain-notes");
+    }
+
+    #[test]
+    fn test_inspect_multi_git_context_local_outer_worktrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_a = tmp.path().join("src-alpha");
+        let main_b = tmp.path().join("src-beta");
+        let outer = tmp.path().join("multi-wt-outer");
+        let wt_a = outer.join("alpha-svc");
+        let wt_b = outer.join("beta-web");
+        std::fs::create_dir_all(&main_a).unwrap();
+        std::fs::create_dir_all(&main_b).unwrap();
+        std::fs::create_dir_all(&outer).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        for repo in [&main_a, &main_b] {
+            git(repo, &["init", "-b", "main"]);
+            git(repo, &["config", "user.email", "test@hive.local"]);
+            git(repo, &["config", "user.name", "HiveTest"]);
+            std::fs::write(repo.join("README.md"), "init\n").unwrap();
+            git(repo, &["add", "README.md"]);
+            git(repo, &["commit", "-m", "initial"]);
+        }
+        git(
+            &main_a,
+            &["worktree", "add", "-b", "feat/multi", wt_a.to_str().unwrap(), "HEAD"],
+        );
+        git(
+            &main_b,
+            &["worktree", "add", "-b", "feat/multi", wt_b.to_str().unwrap(), "HEAD"],
+        );
+
+        std::fs::write(wt_a.join("README.md"), "edited\n").unwrap();
+        std::fs::write(wt_a.join("new.txt"), "hello\n").unwrap();
+
+        let ctx = inspect_multi_git_context_local(outer.to_str().unwrap(), &[], false);
+        assert!(!ctx.is_git);
+        assert!(ctx.has_any_git());
+        assert!(ctx.is_multi_repo_view());
+        assert_eq!(ctx.sub_repos.len(), 2);
+        assert_eq!(ctx.sub_repos[0].folder_name, "alpha-svc");
+        assert_eq!(ctx.sub_repos[1].folder_name, "beta-web");
+        assert!(ctx.sub_repos[0].is_linked_worktree);
+        assert_eq!(ctx.sub_repos[0].branch, "feat/multi");
+        assert_eq!(ctx.dirty_total(), 2);
+        assert_eq!(ctx.effective_repos().len(), 2);
     }
 
     #[cfg(unix)]

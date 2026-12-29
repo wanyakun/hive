@@ -12,6 +12,7 @@ import (
 	"github.com/wanyakun/hive/internal/bootstrap"
 	"github.com/wanyakun/hive/internal/cockpit"
 	"github.com/wanyakun/hive/internal/fsview"
+	"github.com/wanyakun/hive/internal/worktree"
 )
 
 type modalKind int
@@ -34,6 +35,7 @@ const (
 	modalSettings
 	modalHelp
 	modalConfirmQuitAll
+	modalConfirmDeleteProject
 )
 
 type memberMenuItem struct {
@@ -154,6 +156,9 @@ func (m *BoardModel) openAddProjectModal() {
 	m.addProjBusy = false
 	m.addProjFocus = 0
 	m.addProjBranchModeIdx = 0
+	m.addProjInitSubmodules = false
+	m.addProjLinkShared = false
+	m.addProjCandidateIdx = 0
 	m.addProjBranchInfos = nil
 	m.addProjBranchHint = ""
 	m.input = newTextInput("输入路径（Tab 补全下钻 / · ↑↓ 选目录 · → 接受灰字补全）")
@@ -174,6 +179,53 @@ func (m *BoardModel) openAddProjectModal() {
 	m.addProjParentInput.SetValue(parentDefault)
 	m.addProjTargetInput = newTextInput("目标分支名称")
 	m.addProjBaseInput = newTextInput("留空默认使用各来源仓库当前分支")
+}
+
+func (m *BoardModel) collectAddProjCandidateBranches() []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, info := range m.addProjBranchInfos {
+		if !info.IsGit {
+			continue
+		}
+		for _, b := range info.LocalBranches {
+			if b != "" && !seen[b] {
+				seen[b] = true
+				out = append(out, b)
+			}
+		}
+		for _, r := range info.RemoteBranches {
+			short := r
+			if idx := strings.Index(r, "/"); idx > 0 && idx+1 < len(r) {
+				short = r[idx+1:]
+			}
+			if short != "" && !seen[short] {
+				seen[short] = true
+				out = append(out, short)
+			}
+		}
+	}
+	return out
+}
+
+func (m *BoardModel) openConfirmDeleteProjectModal(repoRoot string) tea.Cmd {
+	norm := normalizeProjectDir(repoRoot)
+	wtInfo := worktree.DetectProjectLinkedWorktreesFast(norm)
+	m.delProjRoot = norm
+	m.delProjName = filepath.Base(norm)
+	m.delProjCleanWT = false
+	m.delProjWTInfo = wtInfo
+	m.delProjChecking = wtInfo.HasWorktrees()
+	m.delProjFocus = 0
+	m.modal = modalConfirmDeleteProject
+	if !wtInfo.HasWorktrees() {
+		return nil
+	}
+	infoCopy := wtInfo
+	return func() tea.Msg {
+		worktree.PopulateWorktreeDirtyParallel(&infoCopy)
+		return delProjDirtyLoadedMsg{repoRoot: norm, info: infoCopy}
+	}
 }
 
 func (m *BoardModel) syncAddProjWorktreeFocus() {
@@ -774,21 +826,51 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 				}
 				return nil
 			case "tab", "down":
-				m.addProjFocus = (m.addProjFocus + 1) % 6
+				m.addProjFocus = (m.addProjFocus + 1) % 8
 				m.syncAddProjWorktreeFocus()
 				return nil
 			case "shift+tab", "up":
-				m.addProjFocus = (m.addProjFocus + 5) % 6
+				m.addProjFocus = (m.addProjFocus + 7) % 8
 				m.syncAddProjWorktreeFocus()
 				return nil
+			case "ctrl+n", "ctrl+p":
+				if m.addProjFocus == 4 && m.addProjBranchModeIdx == 1 {
+					cands := m.collectAddProjCandidateBranches()
+					if len(cands) > 0 {
+						if key == "ctrl+n" {
+							m.addProjCandidateIdx = (m.addProjCandidateIdx + 1) % len(cands)
+						} else {
+							m.addProjCandidateIdx = (m.addProjCandidateIdx + len(cands) - 1) % len(cands)
+						}
+						m.addProjTargetInput.SetValue(cands[m.addProjCandidateIdx])
+						m.addProjTargetInput.CursorEnd()
+					}
+					return nil
+				}
 			case "left", "right", " ":
 				if m.addProjFocus == 3 {
 					m.addProjBranchModeIdx = (m.addProjBranchModeIdx + 1) % 2
 					return nil
 				}
+				if m.addProjFocus == 6 {
+					m.addProjInitSubmodules = !m.addProjInitSubmodules
+					return nil
+				}
+				if m.addProjFocus == 7 {
+					m.addProjLinkShared = !m.addProjLinkShared
+					return nil
+				}
 			case "enter":
 				if m.addProjFocus == 3 {
 					m.addProjBranchModeIdx = (m.addProjBranchModeIdx + 1) % 2
+					return nil
+				}
+				if m.addProjFocus == 6 {
+					m.addProjInitSubmodules = !m.addProjInitSubmodules
+					return nil
+				}
+				if m.addProjFocus == 7 {
+					m.addProjLinkShared = !m.addProjLinkShared
 					return nil
 				}
 				src := strings.TrimSpace(m.addProjSrcInput.Value())
@@ -808,7 +890,17 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 				if !m.isPopupMode() {
 					m.modal = modalNone
 				}
-				return m.createWorktreeProjectCmd(src, name, parent, action, target, baseRef)
+				m.setNotice(fmt.Sprintf("正在后台为项目 %s 创建 Git Worktree...", name), false)
+				return m.createWorktreeProjectCmd(
+					src,
+					name,
+					parent,
+					action,
+					target,
+					baseRef,
+					m.addProjInitSubmodules,
+					m.addProjLinkShared,
+				)
 			}
 			var cmd tea.Cmd
 			switch m.addProjFocus {
@@ -1349,6 +1441,40 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 			return nil
 		}
 		return nil
+
+	case modalConfirmDeleteProject:
+		switch key {
+		case " ":
+			if m.delProjWTInfo.HasWorktrees() {
+				m.delProjCleanWT = !m.delProjCleanWT
+			}
+			return nil
+		case "left", "h", "right", "l", "tab", "shift+tab":
+			m.delProjFocus = 1 - m.delProjFocus
+			return nil
+		case "n", "N", "esc", "q":
+			m.modal = modalNone
+			m.setNotice("已取消移除项目", false)
+			return nil
+		case "y", "Y":
+			root := m.delProjRoot
+			clean := m.delProjCleanWT
+			info := m.delProjWTInfo
+			m.modal = modalNone
+			return m.deleteProjectWithOptionsCmd(root, clean, info)
+		case "enter":
+			if m.delProjFocus == 1 {
+				root := m.delProjRoot
+				clean := m.delProjCleanWT
+				info := m.delProjWTInfo
+				m.modal = modalNone
+				return m.deleteProjectWithOptionsCmd(root, clean, info)
+			}
+			m.modal = modalNone
+			m.setNotice("已取消移除项目", false)
+			return nil
+		}
+		return nil
 	}
 
 	return nil
@@ -1459,7 +1585,7 @@ func (m *BoardModel) executeProjectMenuAction(action string) tea.Cmd {
 		m.expandedProjects[repo] = !m.expandedProjects[repo]
 		return nil
 	case "proj_remove":
-		return m.removeProjectDirCmd(repo)
+		return m.openConfirmDeleteProjectModal(repo)
 	}
 	return nil
 }
@@ -1652,6 +1778,14 @@ func (m *BoardModel) renderModal(width, height int) string {
 			if m.addProjBranchModeIdx == 1 {
 				modeLabel = "○ 创建新分支  ● 检出已有分支"
 			}
+			subBox := "[ ] 自动初始化 Git 子模块"
+			if m.addProjInitSubmodules {
+				subBox = "[✓] 自动初始化 Git 子模块"
+			}
+			linkBox := "[ ] 软链复用主仓依赖缓存 (.venv / node_modules)"
+			if m.addProjLinkShared {
+				linkBox = "[✓] 软链复用主仓依赖缓存 (.venv / node_modules)"
+			}
 			lines := []string{
 				tabImport + "  " + tabWT,
 				styleDivider.Render(strings.Repeat("─", innerW)),
@@ -1661,6 +1795,17 @@ func (m *BoardModel) renderModal(width, height int) string {
 				mark(3, "分支方式:   ") + styleHeaderMeta.Render(modeLabel),
 				mark(4, "目标分支名: ") + renderSafeTextInput(m.addProjTargetInput),
 				mark(5, "源分支(可选):") + renderSafeTextInput(m.addProjBaseInput),
+				mark(6, "子模块选项: ") + styleHeaderMeta.Render(subBox),
+				mark(7, "依赖缓存:   ") + styleHeaderMeta.Render(linkBox),
+			}
+			if m.addProjBranchModeIdx == 1 {
+				if cands := m.collectAddProjCandidateBranches(); len(cands) > 0 {
+					preview := cands
+					if len(preview) > 5 {
+						preview = preview[:5]
+					}
+					lines = append(lines, styleMuted.Render("候选分支(Ctrl+N/P 切选): "+truncateANSI(strings.Join(preview, ", "), maxInt(12, innerW-24))))
+				}
 			}
 			if m.addProjBranchHint != "" {
 				lines = append(lines, "", styleMuted.Render("仓库探测: "+truncateANSI(m.addProjBranchHint, maxInt(16, innerW-10))))
@@ -1673,7 +1818,7 @@ func (m *BoardModel) renderModal(width, height int) string {
 			}
 			lines = append(lines,
 				"",
-				styleMuted.Render("Tab/↑↓ 切项 │ ←/→ 切分支方式 │ Ctrl+F 同步远端 │ Enter 创建 │ Ctrl+W 切回导入 │ Esc 取消"),
+				styleMuted.Render("Tab/↑↓ 切项 │ Space/←→ 切开关 │ Ctrl+F 同步远端 │ Enter 创建 │ Ctrl+W 切回导入 │ Esc 取消"),
 			)
 			return m.renderModalFrame("新建项目 · 基于分支创建 Worktree", lines, width, height, boxW)
 		}
@@ -1994,7 +2139,91 @@ func (m *BoardModel) renderModal(width, height int) string {
 			styleMuted.Render("←/→ 切换按钮  │  Enter 确认  │  y 立即停止并退出  │  Esc 取消"),
 		}
 		return m.renderModalFrame("完全退出确认", lines, width, height, boxW)
+
+	case modalConfirmDeleteProject:
+		boxW := minInt(68, maxInt(34, width-4))
+		innerW := maxInt(20, boxW-4)
+		hasWT := m.delProjWTInfo.HasWorktrees()
+		title := "删除项目"
+		if hasWT {
+			title = "删除 Worktree 项目"
+		}
+		desc := fmt.Sprintf("将「%s」从 Hive 中移除，文件仍保留在磁盘上。", m.delProjName)
+		if hasWT && m.delProjCleanWT {
+			desc = fmt.Sprintf("将「%s」从 Hive 中移除，并同时清理下方本地 Git Worktree 目录。", m.delProjName)
+		}
+		var lines []string
+		lines = append(lines, wrapTextANSI(styleHeaderMeta.Render(desc), innerW)...)
+		if hasWT {
+			lines = append(lines, "")
+			chk := "[ ]"
+			chkStyle := styleHeaderMeta
+			if m.delProjCleanWT {
+				chk = "[✓]"
+				chkStyle = styleError
+			}
+			lines = append(lines, wrapTextANSI(chkStyle.Render(fmt.Sprintf(
+				"%s 同时清理本地 Git Worktree 目录（共 %d 个工作树）",
+				chk, len(m.delProjWTInfo.Entries),
+			)), innerW)...)
+			lines = append(lines, wrapTextANSI(styleMuted.Render("仅删除 Linked Worktree 目录并执行 git worktree prune，源主仓库与分支安全保留"), innerW)...)
+			var names []string
+			for _, ent := range m.delProjWTInfo.Entries {
+				if ent.IsDirty {
+					names = append(names, ent.Name+"·未提交")
+				} else {
+					names = append(names, ent.Name)
+				}
+			}
+			lines = append(lines, wrapTextANSI(styleFooterKey.Render(strings.Join(names, "  ")), innerW)...)
+			if m.delProjChecking {
+				lines = append(lines, styleMuted.Render("正在后台检测各工作树未提交状态..."))
+			} else if dirtyCnt := m.delProjWTInfo.DirtyCount(); dirtyCnt > 0 {
+				lines = append(lines, wrapTextANSI(styleWarn.Render(fmt.Sprintf(
+					"⚠ 检测到其中 %d 个工作树存在未提交更改，勾选清理将永久丢弃这些未提交改动", dirtyCnt,
+				)), innerW)...)
+			}
+		}
+		confirmLbl := "移除"
+		if hasWT && m.delProjCleanWT {
+			confirmLbl = "移除并清理 Worktree"
+		} else if hasWT {
+			confirmLbl = "仅从列表移除"
+		}
+		cancelBtn := styleMuted.Render("  [ 取消 ]  ")
+		confirmBtn := styleMuted.Render("  [ " + confirmLbl + " ]  ")
+		if m.delProjFocus == 0 {
+			cancelBtn = styleFooterKey.Render("▸ [ 取消 ] ")
+		} else {
+			confirmBtn = styleError.Render("▸ [ " + confirmLbl + " ] ")
+		}
+		lines = append(lines, "", cancelBtn+"    "+confirmBtn, "")
+		hint := "←/→ 切按钮 │ Enter/y 确认 │ Esc 取消"
+		if hasWT {
+			hint = "Space 勾选清理 Worktree │ ←/→ 切按钮 │ Enter/y 确认 │ Esc 取消"
+		}
+		lines = append(lines, wrapTextANSI(styleMuted.Render(hint), innerW)...)
+		return m.renderModalFrame(title, lines, width, height, boxW)
 	}
 
 	return clampFrame("", width, height)
+}
+
+func (m *BoardModel) renderConfirmDelModal(width, height int) string {
+	if m.confirmDel == nil {
+		return clampFrame("", width, height)
+	}
+	boxW := minInt(62, maxInt(28, width-4))
+	innerW := maxInt(16, boxW-4)
+	title := "确认移除角色"
+	body := fmt.Sprintf("确认从当前会话中移除成员 @%s 及隔离 Worktree 吗？不会删除项目源码主仓。", m.confirmDel.name)
+	if m.confirmDel.kind == "session" {
+		title = "确认删除会话"
+		body = fmt.Sprintf("确认删除 Hive Session「%s」(%s) 及隔离 Worktree 吗？此操作不会删除您的项目目录或外部工作树文件。", m.confirmDel.name, m.confirmDel.id)
+	}
+	var lines []string
+	lines = append(lines, wrapTextANSI(styleWarn.Render("⚠ "+body), innerW)...)
+	lines = append(lines, "")
+	lines = append(lines, wrapTextANSI(styleFooterKey.Render("[y / Enter] 安全删除")+"   "+styleError.Render("[f] 强制删除")+"   "+styleMuted.Render("[n / Esc] 取消"), innerW)...)
+	return m.renderModalFrame(title, lines, width, height, boxW)
 }

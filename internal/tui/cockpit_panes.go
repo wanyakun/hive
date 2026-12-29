@@ -446,10 +446,7 @@ func (m *BoardModel) renderMinimalRightTabBarLine(width int) string {
 		dot = styleTitleFocused.Render("●")
 	}
 
-	gitCount := m.gitCtx.StagedCount + m.gitCtx.ModifiedCount + m.gitCtx.UntrackedCount
-	if gitCount == 0 {
-		gitCount = len(m.gitCtx.ChangedFiles)
-	}
+	gitCount := totalGitDirtyCount(m.gitCtx)
 	gitLabel := "Git"
 	if gitCount > 0 {
 		gitLabel = fmt.Sprintf("Git(%d)", gitCount)

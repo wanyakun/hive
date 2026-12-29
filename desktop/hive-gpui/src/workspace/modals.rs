@@ -2852,10 +2852,12 @@ impl WorkspaceApp {
                 repo_root,
                 clean_worktrees,
                 wt_info,
+                checking_dirty,
             }) => {
                 let root = repo_root.clone();
                 let do_clean = *clean_worktrees;
                 let info = wt_info.clone();
+                let is_checking_dirty = *checking_dirty;
                 let has_wt = info.has_worktrees();
                 let dirty_cnt = info.dirty_count();
                 let proj_name = self.project_display_name(&root);
@@ -3047,6 +3049,17 @@ impl WorkspaceApp {
                                         ),
                                 )
                                 .child(pills)
+                                .when(is_checking_dirty && dirty_cnt == 0, |w| {
+                                    w.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .line_height(px(16.0))
+                                            .text_size(crate::theme::ui_px(10.5))
+                                            .text_color(p.text_muted)
+                                            .child("正在后台检测各工作树未提交状态..."),
+                                    )
+                                })
                                 .when(dirty_cnt > 0, |w| {
                                     w.child(
                                         div()

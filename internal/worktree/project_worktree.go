@@ -820,3 +820,189 @@ func runGitCtx(ctx context.Context, dir string, args ...string) (string, error) 
 	}
 	return stdout.String(), nil
 }
+
+// LinkedWorktreeEntry describes a verified Linked Git Worktree belonging to a project.
+type LinkedWorktreeEntry struct {
+	Name        string `json:"name"`
+	WTDir       string `json:"wt_dir"`
+	MainRepoDir string `json:"main_repo_dir"`
+	IsDirty     bool   `json:"is_dirty"`
+}
+
+// ProjectWorktreeDeleteInfo summarizes Linked Git Worktrees detected for a project root.
+type ProjectWorktreeDeleteInfo struct {
+	Entries          []LinkedWorktreeEntry `json:"entries"`
+	IsOuterContainer bool                  `json:"is_outer_container"`
+}
+
+func (p ProjectWorktreeDeleteInfo) HasWorktrees() bool {
+	return len(p.Entries) > 0
+}
+
+func (p ProjectWorktreeDeleteInfo) DirtyCount() int {
+	n := 0
+	for _, e := range p.Entries {
+		if e.IsDirty {
+			n++
+		}
+	}
+	return n
+}
+
+func parseLinkedWorktreeGitfile(dir string) (string, bool) {
+	gitPath := filepath.Join(dir, ".git")
+	fi, err := os.Lstat(gitPath)
+	if err != nil || fi.IsDir() || !fi.Mode().IsRegular() {
+		return "", false
+	}
+	raw, err := os.ReadFile(gitPath)
+	if err != nil {
+		return "", false
+	}
+	line := strings.TrimSpace(string(raw))
+	if !strings.HasPrefix(line, "gitdir:") {
+		return "", false
+	}
+	rel := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if rel == "" {
+		return "", false
+	}
+	gd := rel
+	if !filepath.IsAbs(gd) {
+		gd = filepath.Join(dir, rel)
+	}
+	if norm, nerr := NormalizePath(gd); nerr == nil && norm != "" {
+		gd = norm
+	} else {
+		gd = filepath.Clean(gd)
+	}
+	parentWorktrees := filepath.Dir(gd)
+	if filepath.Base(parentWorktrees) != "worktrees" {
+		return "", false
+	}
+	commonGitDir := filepath.Dir(parentWorktrees)
+	if filepath.Base(commonGitDir) == ".git" {
+		return filepath.Dir(commonGitDir), true
+	}
+	return commonGitDir, true
+}
+
+// DetectProjectLinkedWorktreesFast inspects `.git` file headers only (zero git subprocesses, < 1ms)
+// to detect single-repo or multi-repo Linked Git Worktrees while strictly protecting main `.git/` repos.
+func DetectProjectLinkedWorktreesFast(projectRoot string) ProjectWorktreeDeleteInfo {
+	root, err := NormalizePath(strings.TrimSpace(projectRoot))
+	if err != nil || root == "" {
+		return ProjectWorktreeDeleteInfo{}
+	}
+	fi, serr := os.Stat(root)
+	if serr != nil || !fi.IsDir() {
+		return ProjectWorktreeDeleteInfo{}
+	}
+
+	// Case 1: Single-repo linked worktree directly at projectRoot.
+	if mainRepo, ok := parseLinkedWorktreeGitfile(root); ok {
+		return ProjectWorktreeDeleteInfo{
+			Entries: []LinkedWorktreeEntry{{
+				Name:        filepath.Base(root),
+				WTDir:       root,
+				MainRepoDir: mainRepo,
+			}},
+			IsOuterContainer: false,
+		}
+	}
+
+	// Main repo (.git directory) must NEVER be classified as linked worktree.
+	if _, gerr := os.Lstat(filepath.Join(root, ".git")); gerr == nil {
+		return ProjectWorktreeDeleteInfo{}
+	}
+
+	// Case 2: Multi-repo outer folder containing direct child linked worktrees.
+	var entries []LinkedWorktreeEntry
+	if rd, rerr := os.ReadDir(root); rerr == nil {
+		for _, ent := range rd {
+			child := filepath.Join(root, ent.Name())
+			cfi, cerr := os.Stat(child)
+			if cerr != nil || !cfi.IsDir() {
+				continue
+			}
+			if mainRepo, ok := parseLinkedWorktreeGitfile(child); ok {
+				normChild, nerr := NormalizePath(child)
+				if nerr != nil || normChild == "" {
+					normChild = child
+				}
+				entries = append(entries, LinkedWorktreeEntry{
+					Name:        ent.Name(),
+					WTDir:       normChild,
+					MainRepoDir: mainRepo,
+				})
+			}
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name < entries[j].Name
+	})
+	return ProjectWorktreeDeleteInfo{
+		Entries:          entries,
+		IsOuterContainer: len(entries) > 0,
+	}
+}
+
+// PopulateWorktreeDirtyParallel checks `git status --porcelain` concurrently across all detected worktrees.
+func PopulateWorktreeDirtyParallel(info *ProjectWorktreeDeleteInfo) {
+	if info == nil || len(info.Entries) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	for i := range info.Entries {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			out, err := runGit(info.Entries[idx].WTDir, "status", "--porcelain")
+			if err == nil && strings.TrimSpace(out) != "" {
+				info.Entries[idx].IsDirty = true
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+// CleanupLinkedWorktrees safely deletes verified Linked Git Worktree directories via
+// `git worktree remove --force` + `git worktree prune`, never touching main `.git/` repos.
+func CleanupLinkedWorktrees(projectRoot string, info ProjectWorktreeDeleteInfo) (int, []string) {
+	removed := 0
+	var errs []string
+	for _, entry := range info.Entries {
+		if _, err := os.Stat(entry.WTDir); os.IsNotExist(err) {
+			continue
+		}
+		if _, ok := parseLinkedWorktreeGitfile(entry.WTDir); !ok {
+			errs = append(errs, fmt.Sprintf("跳过非工作树目录 %s", entry.Name))
+			continue
+		}
+		if _, err := runGit(entry.MainRepoDir, "worktree", "remove", "--force", entry.WTDir); err != nil {
+			if _, serr := os.Stat(entry.WTDir); serr == nil {
+				if rmErr := os.RemoveAll(entry.WTDir); rmErr != nil {
+					errs = append(errs, fmt.Sprintf("%s: %v", entry.Name, rmErr))
+					continue
+				}
+			}
+		}
+		_, _ = runGit(entry.MainRepoDir, "worktree", "prune")
+		removed++
+	}
+	if info.IsOuterContainer && strings.TrimSpace(projectRoot) != "" {
+		if rd, rerr := os.ReadDir(projectRoot); rerr == nil {
+			onlyJunk := true
+			for _, ent := range rd {
+				if ent.Name() != ".DS_Store" {
+					onlyJunk = false
+					break
+				}
+			}
+			if onlyJunk {
+				_ = os.RemoveAll(projectRoot)
+			}
+		}
+	}
+	return removed, errs
+}

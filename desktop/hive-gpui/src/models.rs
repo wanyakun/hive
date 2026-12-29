@@ -872,11 +872,65 @@ pub struct GitContext {
     pub recent_commits: Vec<GitCommitSummary>,
     #[serde(default)]
     pub diff_text: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sub_repos: Vec<GitContext>,
 }
 
 impl GitContext {
+    pub fn has_any_git(&self) -> bool {
+        self.is_git || !self.sub_repos.is_empty()
+    }
+
+    pub fn is_multi_repo_view(&self) -> bool {
+        !self.sub_repos.is_empty()
+    }
+
+    pub fn effective_repos(&self) -> Vec<GitContext> {
+        if self.is_git && self.sub_repos.is_empty() {
+            return vec![self.clone()];
+        }
+        if !self.is_git && !self.sub_repos.is_empty() {
+            return self.sub_repos.clone();
+        }
+        if self.is_git && !self.sub_repos.is_empty() {
+            let mut primary = self.clone();
+            primary.sub_repos.clear();
+            let mut out = Vec::with_capacity(1 + self.sub_repos.len());
+            out.push(primary);
+            out.extend(self.sub_repos.iter().cloned());
+            return out;
+        }
+        Vec::new()
+    }
+
+    pub fn aggregated_counts(&self) -> (i32, i32, i32, i32, i32) {
+        if self.sub_repos.is_empty() {
+            return (
+                self.staged_count,
+                self.modified_count,
+                self.untracked_count,
+                self.ahead_count,
+                self.behind_count,
+            );
+        }
+        let mut s = if self.is_git { self.staged_count } else { 0 };
+        let mut m = if self.is_git { self.modified_count } else { 0 };
+        let mut u = if self.is_git { self.untracked_count } else { 0 };
+        let mut a = if self.is_git { self.ahead_count } else { 0 };
+        let mut b = if self.is_git { self.behind_count } else { 0 };
+        for sub in &self.sub_repos {
+            s += sub.staged_count;
+            m += sub.modified_count;
+            u += sub.untracked_count;
+            a += sub.ahead_count;
+            b += sub.behind_count;
+        }
+        (s, m, u, a, b)
+    }
+
     pub fn dirty_total(&self) -> i32 {
-        self.staged_count + self.modified_count + self.untracked_count
+        let (s, m, u, _, _) = self.aggregated_counts();
+        s + m + u
     }
 }
 

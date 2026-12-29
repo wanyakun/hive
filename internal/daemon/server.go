@@ -855,19 +855,35 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 			return badParams(req.ID, err)
 		}
 		targetDir := strings.TrimSpace(p.Dir)
-		if targetDir == "" && strings.TrimSpace(p.SessionID) != "" {
-			sess, serr := s.store.GetSession(ctx, p.SessionID)
-			if serr != nil {
+		var extraDirs []string
+		if strings.TrimSpace(p.SessionID) != "" {
+			if sess, serr := s.store.GetSession(ctx, p.SessionID); serr == nil {
+				if targetDir == "" {
+					targetDir = sess.RepoRoot
+					if mn := strings.TrimPrefix(strings.TrimSpace(p.MemberName), "@"); mn != "" {
+						if mem, merr := s.store.GetMember(ctx, p.SessionID, mn); merr == nil && strings.TrimSpace(mem.WorktreePath) != "" {
+							targetDir = mem.WorktreePath
+						}
+					}
+				}
+				normTarget, _ := worktree.NormalizePath(targetDir)
+				normRoot, _ := worktree.NormalizePath(sess.RepoRoot)
+				if normTarget == normRoot || !worktree.HasGitDir(targetDir) {
+					for _, sr := range sess.SubRepos {
+						ep := strings.TrimSpace(sr.EffectivePath)
+						if ep == "" {
+							ep = strings.TrimSpace(sr.Path)
+						}
+						if ep != "" {
+							extraDirs = append(extraDirs, ep)
+						}
+					}
+				}
+			} else if targetDir == "" {
 				return errResp(req.ID, serr)
 			}
-			targetDir = sess.RepoRoot
-			if mn := strings.TrimPrefix(strings.TrimSpace(p.MemberName), "@"); mn != "" {
-				if mem, merr := s.store.GetMember(ctx, p.SessionID, mn); merr == nil && strings.TrimSpace(mem.WorktreePath) != "" {
-					targetDir = mem.WorktreePath
-				}
-			}
 		}
-		return okResp(req.ID, worktree.InspectGitContext(targetDir, p.IncludeDiff))
+		return okResp(req.ID, worktree.InspectMultiGitContext(targetDir, extraDirs, p.IncludeDiff))
 
 	case "ui.focus":
 		var p UIFocusParams

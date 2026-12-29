@@ -298,3 +298,85 @@ func TestCreateWorktreeProjectWithProgress_SuccessEventsOrder(t *testing.T) {
 		t.Fatalf("expected prepare -> ... -> complete, got first=%+v last=%+v", events[0], events[len(events)-1])
 	}
 }
+
+func TestInspectMultiGitContext_AndFastLinkedWorktreeCleanup(t *testing.T) {
+	tmp := t.TempDir()
+	repoA := filepath.Join(tmp, "alpha-svc")
+	repoB := filepath.Join(tmp, "beta-web")
+	initTestRepoWithBranch(t, repoA, "main")
+	initTestRepoWithBranch(t, repoB, "main")
+
+	res, err := CreateWorktreeProject(CreateWorktreeProjectInput{
+		ProjectName: "multi-wt-proj",
+		ParentDir:   filepath.Join(tmp, "ws"),
+		Repos: []RepoWorktreePlan{
+			{Name: "alpha-svc", SourcePath: repoA, Action: "new_branch", BaseRef: "main", TargetBranch: "feat/multi-sc"},
+			{Name: "beta-web", SourcePath: repoB, Action: "new_branch", BaseRef: "main", TargetBranch: "feat/multi-sc"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorktreeProject failed: %v", err)
+	}
+
+	// Make alpha-svc dirty (1 modified + 1 untracked), keep beta-web clean.
+	alphaWT := filepath.Join(res.ProjectRoot, "alpha-svc")
+	if err := os.WriteFile(filepath.Join(alphaWT, "README.md"), []byte("modified content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(alphaWT, "new_file.txt"), []byte("untracked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. InspectMultiGitContext on outer non-git project folder populates SubRepos concurrently.
+	ctx := InspectMultiGitContext(res.ProjectRoot, nil, false)
+	if ctx.IsGit {
+		t.Fatalf("expected outer container %s IsGit=false", res.ProjectRoot)
+	}
+	if len(ctx.SubRepos) != 2 {
+		t.Fatalf("expected 2 sub_repos, got %d: %+v", len(ctx.SubRepos), ctx.SubRepos)
+	}
+	if ctx.SubRepos[0].FolderName != "alpha-svc" || ctx.SubRepos[1].FolderName != "beta-web" {
+		t.Fatalf("expected alphabetical sub_repos [alpha-svc, beta-web], got [%s, %s]",
+			ctx.SubRepos[0].FolderName, ctx.SubRepos[1].FolderName)
+	}
+	if ctx.SubRepos[0].Branch != "feat/multi-sc" || !ctx.SubRepos[0].IsLinkedWorktree {
+		t.Fatalf("expected linked worktree on feat/multi-sc, got %+v", ctx.SubRepos[0])
+	}
+	if ctx.ModifiedCount != 1 || ctx.UntrackedCount != 1 {
+		t.Fatalf("expected aggregated counts modified=1 untracked=1, got staged=%d mod=%d unt=%d",
+			ctx.StagedCount, ctx.ModifiedCount, ctx.UntrackedCount)
+	}
+
+	// 2. Main repo must NEVER be classified as linked worktree.
+	if mainInfo := DetectProjectLinkedWorktreesFast(repoA); mainInfo.HasWorktrees() {
+		t.Fatalf("main repository must be strictly protected, got %+v", mainInfo)
+	}
+
+	// 3. Fast detection + parallel dirty probe + safe cleanup.
+	wtInfo := DetectProjectLinkedWorktreesFast(res.ProjectRoot)
+	if !wtInfo.HasWorktrees() || !wtInfo.IsOuterContainer || len(wtInfo.Entries) != 2 {
+		t.Fatalf("expected outer container with 2 linked worktrees, got %+v", wtInfo)
+	}
+	if wtInfo.DirtyCount() != 0 {
+		t.Fatalf("fast scan must not shell out to git status, got dirty=%d", wtInfo.DirtyCount())
+	}
+	PopulateWorktreeDirtyParallel(&wtInfo)
+	if wtInfo.DirtyCount() != 1 {
+		t.Fatalf("expected exactly 1 dirty worktree after parallel probe, got %d: %+v", wtInfo.DirtyCount(), wtInfo.Entries)
+	}
+
+	removed, errs := CleanupLinkedWorktrees(res.ProjectRoot, wtInfo)
+	if removed != 2 || len(errs) != 0 {
+		t.Fatalf("expected 2 removed worktrees with 0 errors, got removed=%d errs=%v", removed, errs)
+	}
+	if _, statErr := os.Stat(res.ProjectRoot); !os.IsNotExist(statErr) {
+		t.Fatalf("expected empty outer container %s removed", res.ProjectRoot)
+	}
+	// Source main repos must remain completely intact!
+	if _, err := os.Stat(filepath.Join(repoA, ".git")); err != nil {
+		t.Fatalf("main repoA must remain intact: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repoB, ".git")); err != nil {
+		t.Fatalf("main repoB must remain intact: %v", err)
+	}
+}
