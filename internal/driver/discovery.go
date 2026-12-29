@@ -73,14 +73,35 @@ var knownAgentCLISpecs = []agentCLISpec{
 		id:        "gemini",
 		name:      "Gemini CLI",
 		binary:    "gemini",
-		supported: false,
-		models:    []string{"gemini-2.5-pro", "gemini-2.5-flash"},
+		envVar:    "HIVE_GEMINI_BIN",
+		supported: true,
+		models: []string{
+			"gemini-2.5-pro",
+			"gemini-2.5-flash",
+			"gemini-2.5-flash-lite",
+		},
 	},
 	{
 		id:        "opencode",
 		name:      "OpenCode",
 		binary:    "opencode",
-		supported: false,
+		envVar:    "HIVE_OPENCODE_BIN",
+		supported: true,
+		models: []string{
+			"anthropic/claude-sonnet-4-5",
+			"openai/gpt-5.4",
+			"google/gemini-2.5-pro",
+		},
+	},
+	{
+		id:        "acp",
+		name:      "ACP Agent",
+		binary:    "acp-agent",
+		envVar:    "HIVE_ACP_BIN",
+		supported: true,
+		models: []string{
+			"default",
+		},
 	},
 	{
 		id:        "aider",
@@ -238,6 +259,12 @@ func ResolveDriverBinary(driverID, envVar string) string {
 	if bin == "" {
 		return ""
 	}
+	for _, spec := range knownAgentCLISpecs {
+		if spec.id == bin && spec.binary != "" {
+			bin = spec.binary
+			break
+		}
+	}
 	if p, err := exec.LookPath(bin); err == nil && p != "" {
 		return p
 	}
@@ -251,8 +278,20 @@ func ResolveDriverBinary(driverID, envVar string) string {
 	return bin
 }
 
-// SupportedAgentCLIs returns all first-class supported drivers (`agy`, `codex`, `claude`) ordered
-// with locally installed CLIs first while preserving canonical order.
+// NewDefaultDrivers returns all built-in first-class headless drivers keyed by canonical driver ID.
+func NewDefaultDrivers() map[string]Driver {
+	return map[string]Driver{
+		"agy":      NewAgyDriver(),
+		"codex":    NewCodexDriver(),
+		"claude":   NewClaudeDriver(),
+		"gemini":   NewGeminiDriver(),
+		"opencode": NewOpenCodeDriver(),
+		"acp":      NewACPDriver(),
+	}
+}
+
+// SupportedAgentCLIs returns all first-class supported drivers (`agy`, `codex`, `claude`, `gemini`, `opencode`, `acp`)
+// ordered with locally installed CLIs first while preserving canonical order.
 func SupportedAgentCLIs() []DetectedAgentCLI {
 	all := ScanInstalledAgentCLIs()
 	var installed, missing []DetectedAgentCLI
