@@ -2725,7 +2725,7 @@ impl WorkspaceApp {
                     .items_center()
                     .gap(px(3.0))
                     .children(
-                        ["HUMAN_STEER", "STATUS", "PROGRESS", "BLOCKER", "APPROVAL"]
+                        ["HUMAN_STEER", "PROGRESS", "QUESTION", "DECISION", "REVIEW"]
                             .into_iter()
                             .enumerate()
                             .map(|(i, kind)| {

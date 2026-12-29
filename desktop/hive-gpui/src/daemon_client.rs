@@ -364,6 +364,7 @@ impl DaemonClient {
         title: &str,
         body: &str,
         lock_to: &str,
+        lock_repo: &str,
     ) -> Result<Value> {
         let target = target_member.trim().trim_start_matches('@');
         let mentions: Vec<String> = if target.is_empty() {
@@ -372,19 +373,23 @@ impl DaemonClient {
             vec![target.to_string()]
         };
         let lock = lock_to.trim().trim_start_matches('@');
-        self.call(
-            "board.post",
-            Some(json!({
-                "session_id": session_id,
-                "author": "human",
-                "mentions": mentions,
-                "type": "REVIEW",
-                "verdict": "CHANGES_REQUESTED",
-                "title": title,
-                "body": body,
-                "lock_to": lock,
-            })),
-        )
+        let repo = lock_repo.trim();
+        let mut params = json!({
+            "session_id": session_id,
+            "author": "human",
+            "mentions": mentions,
+            "type": "REVIEW",
+            "verdict": "CHANGES_REQUESTED",
+            "title": title,
+            "body": body,
+            "lock_to": lock,
+        });
+        if !repo.is_empty() {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("lock_repo".to_string(), json!(repo));
+            }
+        }
+        self.call("board.post", Some(params))
     }
 
     pub fn turn_events(
@@ -1380,6 +1385,7 @@ mod tests {
                 "Diff 审查批注",
                 "- **`api.py:18`** (新行): 增加空值检查",
                 "@py-worker",
+                "api-py",
             )
             .unwrap();
         client
@@ -1395,7 +1401,7 @@ mod tests {
         client
             .post_board_ext(
                 "hs_1",
-                "STATUS",
+                "HUMAN_STEER",
                 vec!["coord".into()],
                 "静默状态",
                 "同步日志",
@@ -1418,7 +1424,7 @@ mod tests {
         assert_eq!(reqs[0]["params"]["comment"], "同意按方案 A 推进");
         assert_eq!(reqs[0]["params"]["actor"], "human");
 
-        // 2. post_board_review contract
+        // 2. post_board_review contract (with multi-repo lock_repo)
         assert_eq!(reqs[1]["method"], "board.post");
         assert_eq!(reqs[1]["params"]["session_id"], "hs_1");
         assert_eq!(reqs[1]["params"]["author"], "human");
@@ -1426,15 +1432,16 @@ mod tests {
         assert_eq!(reqs[1]["params"]["verdict"], "CHANGES_REQUESTED");
         assert_eq!(reqs[1]["params"]["mentions"], json!(["py-worker"]));
         assert_eq!(reqs[1]["params"]["lock_to"], "py-worker");
+        assert_eq!(reqs[1]["params"]["lock_repo"], "api-py");
 
         // 3. post_board PROGRESS defaults silent=true
         assert_eq!(reqs[2]["method"], "board.post");
         assert_eq!(reqs[2]["params"]["type"], "PROGRESS");
         assert_eq!(reqs[2]["params"]["silent"], true);
 
-        // 4. post_board_ext explicit silent=true
+        // 4. post_board_ext explicit silent=true (valid backend type)
         assert_eq!(reqs[3]["method"], "board.post");
-        assert_eq!(reqs[3]["params"]["type"], "STATUS");
+        assert_eq!(reqs[3]["params"]["type"], "HUMAN_STEER");
         assert_eq!(reqs[3]["params"]["mentions"], json!(["coord"]));
         assert_eq!(reqs[3]["params"]["silent"], true);
     }

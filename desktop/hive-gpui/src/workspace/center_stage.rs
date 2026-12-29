@@ -71,11 +71,20 @@ fn extract_diff_meta_file_path(line: &str) -> Option<String> {
     None
 }
 
+fn is_diff_file_boundary_meta(text: &str) -> bool {
+    text.starts_with("diff --git") || text.starts_with("--- ") || text.starts_with("+++ ")
+}
+
+fn is_no_newline_meta(text: &str) -> bool {
+    text.starts_with("\\ ")
+}
+
 /// Annotates unified `DiffLine` items with accurate old/new file line numbers and active file paths.
 pub fn build_unified_diff_rows(lines: &[DiffLine], default_file_path: &str) -> Vec<UnifiedDiffRow> {
     let mut rows = Vec::with_capacity(lines.len());
     let mut old_no: usize = 1;
     let mut new_no: usize = 1;
+    let mut in_hunk = false;
     let mut cur_file = default_file_path.trim().to_string();
 
     for (raw_index, dl) in lines.iter().enumerate() {
@@ -83,6 +92,9 @@ pub fn build_unified_diff_rows(lines: &[DiffLine], default_file_path: &str) -> V
             DiffLineKind::Meta => {
                 if let Some(parsed) = extract_diff_meta_file_path(&dl.text) {
                     cur_file = parsed;
+                }
+                if is_diff_file_boundary_meta(&dl.text) {
+                    in_hunk = false;
                 }
                 rows.push(UnifiedDiffRow {
                     raw_index,
@@ -97,6 +109,7 @@ pub fn build_unified_diff_rows(lines: &[DiffLine], default_file_path: &str) -> V
                 if let Some((o, n)) = parse_hunk_starts(&dl.text) {
                     old_no = o;
                     new_no = n;
+                    in_hunk = true;
                 }
                 rows.push(UnifiedDiffRow {
                     raw_index,
@@ -108,6 +121,17 @@ pub fn build_unified_diff_rows(lines: &[DiffLine], default_file_path: &str) -> V
                 });
             }
             DiffLineKind::Context => {
+                if !in_hunk {
+                    rows.push(UnifiedDiffRow {
+                        raw_index,
+                        file_path: cur_file.clone(),
+                        kind: DiffLineKind::Meta,
+                        text: dl.text.clone(),
+                        old_line_no: None,
+                        new_line_no: None,
+                    });
+                    continue;
+                }
                 rows.push(UnifiedDiffRow {
                     raw_index,
                     file_path: cur_file.clone(),
@@ -120,6 +144,17 @@ pub fn build_unified_diff_rows(lines: &[DiffLine], default_file_path: &str) -> V
                 new_no += 1;
             }
             DiffLineKind::Del => {
+                if !in_hunk {
+                    rows.push(UnifiedDiffRow {
+                        raw_index,
+                        file_path: cur_file.clone(),
+                        kind: DiffLineKind::Meta,
+                        text: dl.text.clone(),
+                        old_line_no: None,
+                        new_line_no: None,
+                    });
+                    continue;
+                }
                 rows.push(UnifiedDiffRow {
                     raw_index,
                     file_path: cur_file.clone(),
@@ -131,6 +166,17 @@ pub fn build_unified_diff_rows(lines: &[DiffLine], default_file_path: &str) -> V
                 old_no += 1;
             }
             DiffLineKind::Add => {
+                if !in_hunk {
+                    rows.push(UnifiedDiffRow {
+                        raw_index,
+                        file_path: cur_file.clone(),
+                        kind: DiffLineKind::Meta,
+                        text: dl.text.clone(),
+                        old_line_no: None,
+                        new_line_no: None,
+                    });
+                    continue;
+                }
                 rows.push(UnifiedDiffRow {
                     raw_index,
                     file_path: cur_file.clone(),
@@ -189,6 +235,7 @@ pub fn build_side_by_side_diff_rows_for_file(
     let mut rows = Vec::with_capacity(lines.len());
     let mut old_no: usize = 1;
     let mut new_no: usize = 1;
+    let mut in_hunk = false;
     let mut cur_file = default_file_path.trim().to_string();
     let mut i = 0usize;
 
@@ -200,10 +247,14 @@ pub fn build_side_by_side_diff_rows_for_file(
                     if let Some(parsed) = extract_diff_meta_file_path(&dl.text) {
                         cur_file = parsed;
                     }
+                    if is_diff_file_boundary_meta(&dl.text) {
+                        in_hunk = false;
+                    }
                 } else if dl.kind == DiffLineKind::Hunk {
                     if let Some((o, n)) = parse_hunk_starts(&dl.text) {
                         old_no = o;
                         new_no = n;
+                        in_hunk = true;
                     }
                 }
                 rows.push(SplitDiffRow {
@@ -221,6 +272,22 @@ pub fn build_side_by_side_diff_rows_for_file(
                 i += 1;
             }
             DiffLineKind::Context => {
+                if !in_hunk {
+                    rows.push(SplitDiffRow {
+                        is_header: true,
+                        header_text: dl.text.clone(),
+                        header_kind: DiffLineKind::Meta,
+                        file_path: cur_file.clone(),
+                        left_line_no: None,
+                        left_text: String::new(),
+                        left_kind: DiffLineKind::Context,
+                        right_line_no: None,
+                        right_text: String::new(),
+                        right_kind: DiffLineKind::Context,
+                    });
+                    i += 1;
+                    continue;
+                }
                 let text = dl
                     .text
                     .strip_prefix(' ')
@@ -243,8 +310,25 @@ pub fn build_side_by_side_diff_rows_for_file(
                 i += 1;
             }
             DiffLineKind::Del | DiffLineKind::Add => {
+                if !in_hunk {
+                    rows.push(SplitDiffRow {
+                        is_header: true,
+                        header_text: dl.text.clone(),
+                        header_kind: DiffLineKind::Meta,
+                        file_path: cur_file.clone(),
+                        left_line_no: None,
+                        left_text: String::new(),
+                        left_kind: DiffLineKind::Context,
+                        right_line_no: None,
+                        right_text: String::new(),
+                        right_kind: DiffLineKind::Context,
+                    });
+                    i += 1;
+                    continue;
+                }
                 let mut dels: Vec<(usize, String)> = Vec::new();
                 let mut adds: Vec<(usize, String)> = Vec::new();
+                let mut trailing_metas: Vec<String> = Vec::new();
                 while i < lines.len() && lines[i].kind == DiffLineKind::Del {
                     let t = lines[i]
                         .text
@@ -255,6 +339,13 @@ pub fn build_side_by_side_diff_rows_for_file(
                     old_no += 1;
                     i += 1;
                 }
+                while i < lines.len()
+                    && lines[i].kind == DiffLineKind::Meta
+                    && is_no_newline_meta(&lines[i].text)
+                {
+                    trailing_metas.push(lines[i].text.clone());
+                    i += 1;
+                }
                 while i < lines.len() && lines[i].kind == DiffLineKind::Add {
                     let t = lines[i]
                         .text
@@ -263,6 +354,13 @@ pub fn build_side_by_side_diff_rows_for_file(
                         .to_string();
                     adds.push((new_no, t));
                     new_no += 1;
+                    i += 1;
+                }
+                while i < lines.len()
+                    && lines[i].kind == DiffLineKind::Meta
+                    && is_no_newline_meta(&lines[i].text)
+                {
+                    trailing_metas.push(lines[i].text.clone());
                     i += 1;
                 }
                 let pair_len = dels.len().max(adds.len());
@@ -288,6 +386,20 @@ pub fn build_side_by_side_diff_rows_for_file(
                         } else {
                             DiffLineKind::Context
                         },
+                    });
+                }
+                for meta in trailing_metas {
+                    rows.push(SplitDiffRow {
+                        is_header: true,
+                        header_text: meta,
+                        header_kind: DiffLineKind::Meta,
+                        file_path: cur_file.clone(),
+                        left_line_no: None,
+                        left_text: String::new(),
+                        left_kind: DiffLineKind::Context,
+                        right_line_no: None,
+                        right_text: String::new(),
+                        right_kind: DiffLineKind::Context,
                     });
                 }
             }
@@ -3269,6 +3381,7 @@ impl WorkspaceApp {
         let comment_count = self.diff_comments.len();
         let review_target = self.effective_diff_review_target();
         let candidate_count = self.diff_review_candidates().len();
+        let target_can_hold_lock = self.diff_review_target_can_hold_lock(&review_target);
 
         let header = div()
             .flex()
@@ -3349,8 +3462,16 @@ impl WorkspaceApp {
                                 .text_color(p.bg_canvas)
                                 .cursor(CursorStyle::PointingHand)
                                 .tooltip(ui_tooltip(
-                                    "发送行级 Diff 审查批注并交锁",
-                                    "汇总所有批注为 REVIEW (CHANGES_REQUESTED) 帖子发往看板",
+                                    if target_can_hold_lock {
+                                        "发送行级 Diff 审查批注并交锁"
+                                    } else {
+                                        "发送行级 Diff 审查批注"
+                                    },
+                                    if target_can_hold_lock {
+                                        "汇总所有批注为 REVIEW (CHANGES_REQUESTED) 帖子发往看板并移交写锁"
+                                    } else {
+                                        "汇总所有批注为 REVIEW (CHANGES_REQUESTED) 帖子发往看板（该角色不持代码写锁）"
+                                    },
                                     p,
                                 ))
                                 .text_size(crate::theme::ui_px(11.0))
@@ -3361,7 +3482,11 @@ impl WorkspaceApp {
                                         app.send_diff_review_comments(cx);
                                     }),
                                 )
-                                .child(format!("发送 {comment_count} 条批注并交锁")),
+                                .child(if target_can_hold_lock {
+                                    format!("发送 {comment_count} 条批注并交锁")
+                                } else {
+                                    format!("发送 {comment_count} 条批注")
+                                }),
                         )
                         .child(
                             div()
@@ -3853,7 +3978,8 @@ impl WorkspaceApp {
                 }
             };
 
-            let is_commentable = !matches!(row.kind, DiffLineKind::Meta | DiffLineKind::Hunk);
+            let is_commentable = !matches!(row.kind, DiffLineKind::Meta | DiffLineKind::Hunk)
+                && (row.old_line_no.is_some() || row.new_line_no.is_some());
             let row_file = if row.file_path.is_empty() {
                 rel_path.to_string()
             } else {
@@ -5682,5 +5808,66 @@ mod tests {
         assert_eq!(split[4].right_line_no, Some(21));
         assert_eq!(split[5].left_line_no, None);
         assert_eq!(split[5].right_line_no, Some(22));
+    }
+
+    #[test]
+    fn test_diff_no_newline_extended_headers_and_non_hunk_lines() {
+        let raw_diff = concat!(
+            "commit 1234567890abcdef\n",
+            "Author: Tester <test@hive.local>\n",
+            "diff --git a/src/new.rs b/src/new.rs\n",
+            "new file mode 100644\n",
+            "index 0000000..1111111\n",
+            "--- /dev/null\n",
+            "+++ b/src/new.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            " fn a() {}\n",
+            "-old_tail\n",
+            "\\ No newline at end of file\n",
+            "+new_tail\n",
+            "\\ No newline at end of file\n",
+        );
+        let parsed = crate::fs_browser::parse_diff_lines(raw_diff);
+        assert_eq!(parsed[3].kind, DiffLineKind::Meta); // new file mode 100644
+        assert_eq!(parsed[10].kind, DiffLineKind::Meta); // \ No newline at end of file
+        assert_eq!(parsed[12].kind, DiffLineKind::Meta); // \ No newline at end of file
+
+        // Unified: commit header lines before hunk must NOT receive line numbers;
+        // \ No newline at end of file must NOT shift old_no/new_no.
+        let unified = build_unified_diff_rows(&parsed, "fallback.rs");
+        assert_eq!(unified[0].old_line_no, None);
+        assert_eq!(unified[0].new_line_no, None);
+        assert_eq!(unified[1].old_line_no, None);
+        assert_eq!(unified[1].new_line_no, None);
+        assert_eq!(unified[8].old_line_no, Some(1));
+        assert_eq!(unified[8].new_line_no, Some(1));
+        assert_eq!(unified[9].old_line_no, Some(2));
+        assert_eq!(unified[9].new_line_no, None);
+        assert_eq!(unified[10].old_line_no, None); // \ No newline
+        assert_eq!(unified[10].new_line_no, None);
+        assert_eq!(unified[11].old_line_no, None);
+        assert_eq!(unified[11].new_line_no, Some(2));
+
+        // Side-by-Side: Del/Add pairing MUST stay intact across `\ No newline at end of file`!
+        let split = build_side_by_side_diff_rows_for_file(&parsed, "fallback.rs");
+        assert!(split[0].is_header && split[0].left_line_no.is_none());
+        let paired = split
+            .iter()
+            .find(|r| !r.is_header && r.left_kind == DiffLineKind::Del && r.right_kind == DiffLineKind::Add)
+            .expect("Del and Add should remain paired across No newline marker");
+        assert_eq!(paired.left_line_no, Some(2));
+        assert_eq!(paired.left_text, "old_tail");
+        assert_eq!(paired.right_line_no, Some(2));
+        assert_eq!(paired.right_text, "new_tail");
+
+        // Empty-state non-hunk notice text must NOT get fake line numbers.
+        let empty_notice = crate::fs_browser::parse_diff_lines("(暂无可展示的文本变更: binary.png)");
+        let u_empty = build_unified_diff_rows(&empty_notice, "binary.png");
+        assert_eq!(u_empty[0].old_line_no, None);
+        assert_eq!(u_empty[0].new_line_no, None);
+        let s_empty = build_side_by_side_diff_rows_for_file(&empty_notice, "binary.png");
+        assert!(s_empty[0].is_header);
+        assert_eq!(s_empty[0].left_line_no, None);
+        assert_eq!(s_empty[0].right_line_no, None);
     }
 }

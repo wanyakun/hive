@@ -1296,6 +1296,19 @@ pub fn parse_diff_lines(diff: &str) -> Vec<DiffLine> {
                 || line.starts_with("---")
                 || line.starts_with("diff --git")
                 || line.starts_with("index ")
+                || line.starts_with("\\ ")
+                || line.starts_with("new file mode ")
+                || line.starts_with("deleted file mode ")
+                || line.starts_with("old mode ")
+                || line.starts_with("new mode ")
+                || line.starts_with("similarity index ")
+                || line.starts_with("dissimilarity index ")
+                || line.starts_with("rename from ")
+                || line.starts_with("rename to ")
+                || line.starts_with("copy from ")
+                || line.starts_with("copy to ")
+                || line.starts_with("Binary files ")
+                || line.starts_with("GIT binary patch")
             {
                 DiffLineKind::Meta
             } else if line.starts_with("@@") {

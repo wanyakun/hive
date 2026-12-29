@@ -41,7 +41,7 @@ use crate::llm_quota::{LlmQuotaSnapshot, fetch_all_llm_quotas};
 use crate::models::{
     BoardPost, DiffLineComment, DiffViewMode, GitContext, ListeningPort, Member, NavRailMode,
     ProjectGroup, QuickCommand, SavedSessionTabs, SavedTabDescriptor, Session, SessionStatus,
-    SettingsCategory, StreamEvent, SubRepoSpec, TurnEvent, add_diff_line_comment,
+    SettingsCategory, StreamEvent, SubRepoSpec, TurnEvent, WriteLease, add_diff_line_comment,
     format_diff_review_markdown, group_diff_comments_by_file, remove_diff_line_comment,
     sort_members_for_display,
 };
@@ -1309,6 +1309,7 @@ impl WorkspaceApp {
             .iter()
             .any(|s| s.id == self.active_session_id);
         if !active_exists {
+            let prev_sid = self.active_session_id.clone();
             if !self.prefs.last_session_id.is_empty()
                 && self
                     .sessions
@@ -1320,6 +1321,9 @@ impl WorkspaceApp {
                 self.active_session_id = first.id.clone();
             } else {
                 self.active_session_id.clear();
+            }
+            if self.active_session_id != prev_sid {
+                self.clear_session_scoped_review_state(cx);
             }
         }
         self.restart_subscription();
@@ -1922,6 +1926,14 @@ impl WorkspaceApp {
         }
     }
 
+    fn clear_session_scoped_review_state(&mut self, cx: &mut Context<Self>) {
+        self.diff_comments.clear();
+        self.active_diff_comment_anchor = None;
+        self.diff_review_target.clear();
+        self.answering_decision_seqs.clear();
+        self.diff_comment_input.update(cx, |f, cx| f.clear(cx));
+    }
+
     pub fn select_session(&mut self, session_id: String, cx: &mut Context<Self>) {
         self.left_focus_is_project = false;
         self.history_scope = HistoryScope::Session;
@@ -1931,11 +1943,7 @@ impl WorkspaceApp {
             self.active_member_name.clear();
             self.active_sub_repo_dir = None;
             self.plan_focused = false;
-            self.diff_comments.clear();
-            self.active_diff_comment_anchor = None;
-            self.diff_review_target.clear();
-            self.answering_decision_seqs.clear();
-            self.diff_comment_input.update(cx, |f, cx| f.clear(cx));
+            self.clear_session_scoped_review_state(cx);
             if let Some(s) = self.sessions.iter().find(|x| x.id == session_id) {
                 self.selected_project_root = s.repo_root.clone();
             }
@@ -1988,6 +1996,7 @@ impl WorkspaceApp {
             self.active_session_id.clear();
             self.active_member_name.clear();
             self.plan_focused = false;
+            self.clear_session_scoped_review_state(cx);
             self.session_status = None;
             self.board_posts.clear();
             self.turn_events.clear();
@@ -2011,6 +2020,7 @@ impl WorkspaceApp {
         let switched_session = self.active_session_id != session_id;
         if switched_session {
             self.active_session_id = session_id.clone();
+            self.clear_session_scoped_review_state(cx);
             if let Some(s) = self.sessions.iter().find(|x| x.id == session_id) {
                 self.selected_project_root = s.repo_root.clone();
             }
@@ -2169,6 +2179,7 @@ impl WorkspaceApp {
         self.history_scope = HistoryScope::Session;
         if self.active_session_id != session_id {
             self.active_session_id = session_id;
+            self.clear_session_scoped_review_state(cx);
             self.restart_subscription();
             self.refresh_active_data(true, cx);
         }
@@ -6775,6 +6786,7 @@ impl WorkspaceApp {
         if matching_sids.iter().any(|id| id == &self.active_session_id) {
             self.active_session_id.clear();
             self.active_member_name.clear();
+            self.clear_session_scoped_review_state(cx);
             self.session_status = None;
         }
         if !self.has_any_web_tabs() {
@@ -6849,7 +6861,8 @@ impl WorkspaceApp {
             .map(|s| s.trim().trim_start_matches('@').to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let title = self.post_title_input.read(cx).text().trim().to_string();
+        let raw_title = self.post_title_input.read(cx).text().trim().to_string();
+        let title = resolve_board_post_title(&raw_title, &body, &self.post_type);
         let lock_to = self
             .post_lock_input
             .read(cx)
@@ -7007,32 +7020,23 @@ impl WorkspaceApp {
     }
 
     pub fn effective_diff_review_target(&self) -> String {
-        let candidates = self.diff_review_candidates();
-        if candidates.is_empty() {
+        let Some(st) = &self.session_status else {
             return String::new();
-        }
-        let chosen = self.diff_review_target.trim();
-        if !chosen.is_empty() && candidates.iter().any(|c| c == chosen) {
-            return chosen.to_string();
-        }
-        let active = self.active_member_name.trim();
-        if !active.is_empty() && candidates.iter().any(|c| c == active) {
-            return active.to_string();
-        }
-        if let Some(st) = &self.session_status {
-            let lock_owner = st.lease.owner_member.trim();
-            if !lock_owner.is_empty() && candidates.iter().any(|c| c == lock_owner) {
-                return lock_owner.to_string();
-            }
-            if let Some(worker) = st
-                .members
-                .iter()
-                .find(|m| !m.is_retired() && m.role.eq_ignore_ascii_case("worker"))
-            {
-                return worker.name.clone();
-            }
-        }
-        candidates[0].clone()
+        };
+        resolve_diff_review_target(
+            &st.members,
+            Some(&st.lease),
+            &self.diff_review_target,
+            &self.active_member_name,
+        )
+    }
+
+    pub fn diff_review_target_can_hold_lock(&self, target: &str) -> bool {
+        let Some(st) = &self.session_status else {
+            return false;
+        };
+        let (lock_to, _) = resolve_diff_review_lock_params(&st.members, target);
+        lock_to != "keep"
     }
 
     pub fn cycle_diff_review_target(&mut self, cx: &mut Context<Self>) {
@@ -7075,13 +7079,20 @@ impl WorkspaceApp {
         } else {
             format!("Diff 审查批注：{} 个文件（{count} 条）", grouped.len())
         };
+        let (lock_to, lock_repo) = self
+            .session_status
+            .as_ref()
+            .map(|st| resolve_diff_review_lock_params(&st.members, &target))
+            .unwrap_or_else(|| ("keep".to_string(), String::new()));
+        let transferred_lock = lock_to != "keep";
 
         match self.daemon.post_board_review(
             &self.active_session_id,
             &target,
             &title,
             &body,
-            &target,
+            &lock_to,
+            &lock_repo,
         ) {
             Ok(_) => {
                 self.diff_comments.clear();
@@ -7089,7 +7100,11 @@ impl WorkspaceApp {
                 self.diff_comment_input.update(cx, |f, cx| f.clear(cx));
                 self.refresh_active_data(false, cx);
                 self.set_toast(
-                    format!("已发送 {count} 条 Diff 审查批注给 @{target} 并移交写锁"),
+                    if transferred_lock {
+                        format!("已发送 {count} 条 Diff 审查批注给 @{target} 并移交写锁")
+                    } else {
+                        format!("已发送 {count} 条 Diff 审查批注给 @{target}")
+                    },
                     false,
                     cx,
                 );
@@ -9302,6 +9317,109 @@ where
     restore_waiting_if_human_takeover(daemon, session_id, member_name)
 }
 
+/// Returns true only for roles allowed by the Hive kernel to hold a repository write lock (`worker` / `verifier`).
+pub fn member_can_hold_write_lock(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "worker" | "verifier"
+    )
+}
+
+/// Resolves the default or explicitly chosen target member for Diff line review dispatch.
+/// Avoids defaulting to non-lockable roles (`coordinator`/`monitor`) when any active `worker`/`verifier` exists.
+pub fn resolve_diff_review_target(
+    members: &[Member],
+    lease: Option<&WriteLease>,
+    chosen: &str,
+    active_member: &str,
+) -> String {
+    let candidates: Vec<&Member> = members
+        .iter()
+        .filter(|m| !m.is_retired() && !m.name.eq_ignore_ascii_case("human"))
+        .collect();
+    if candidates.is_empty() {
+        return String::new();
+    }
+    let find_active = |name: &str| -> Option<&Member> {
+        let needle = name.trim().trim_start_matches('@');
+        if needle.is_empty() {
+            return None;
+        }
+        candidates.iter().copied().find(|m| m.name == needle)
+    };
+    let is_lockable = |name: &str| -> bool {
+        find_active(name).is_some_and(|m| member_can_hold_write_lock(&m.role))
+    };
+
+    // 1. Honor explicit user selection from the target chip if still active.
+    if let Some(m) = find_active(chosen) {
+        return m.name.clone();
+    }
+    // 2. Prefer currently focused member ONLY when it can legally hold a write lock.
+    if is_lockable(active_member) {
+        return find_active(active_member).unwrap().name.clone();
+    }
+    // 3. Prefer current lease holder if it is an active lockable member.
+    if let Some(l) = lease {
+        if is_lockable(&l.owner_member) {
+            return find_active(&l.owner_member).unwrap().name.clone();
+        }
+    }
+    // 4. First active worker, then first active verifier.
+    if let Some(worker) = candidates
+        .iter()
+        .find(|m| m.role.eq_ignore_ascii_case("worker"))
+    {
+        return worker.name.clone();
+    }
+    if let Some(verifier) = candidates
+        .iter()
+        .find(|m| m.role.eq_ignore_ascii_case("verifier"))
+    {
+        return verifier.name.clone();
+    }
+    // 5. Final fallback (e.g. solo session with only @coord).
+    candidates[0].name.clone()
+}
+
+/// Resolves `(lock_to, lock_repo)` for `board.post` when dispatching Diff review comments.
+/// Lockable roles (`worker`/`verifier`) receive the lock (scoped to `primary_repo` when present);
+/// non-lockable roles (`coordinator`/`monitor`) use `"keep"` so the backend never rejects with `LOCK_VIOLATION`.
+pub fn resolve_diff_review_lock_params(members: &[Member], target: &str) -> (String, String) {
+    let needle = target.trim().trim_start_matches('@');
+    if let Some(m) = members
+        .iter()
+        .find(|m| !m.is_retired() && m.name == needle)
+    {
+        if member_can_hold_write_lock(&m.role) {
+            return (m.name.clone(), m.primary_repo.trim().to_string());
+        }
+    }
+    ("keep".to_string(), String::new())
+}
+
+/// Guarantees a non-empty board post title required by the Go backend when the user leaves the optional title blank.
+pub fn resolve_board_post_title(raw_title: &str, body: &str, post_type: &str) -> String {
+    let trimmed = raw_title.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    if let Some(first_line) = body.lines().map(str::trim).find(|l| !l.is_empty()) {
+        let mut chars = first_line.chars();
+        let prefix: String = chars.by_ref().take(48).collect();
+        if chars.next().is_some() {
+            return format!("{prefix}…");
+        }
+        return prefix;
+    }
+    let kind = post_type.trim();
+    if kind.is_empty() {
+        "[HUMAN_STEER]".to_string()
+    } else {
+        format!("[{kind}]")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10114,5 +10232,84 @@ mod tests {
         assert_eq!(two_terms.resolve_cmd_w_target_index(true), Some(1));
         two_terms.focused_pane_is_secondary = true;
         assert_eq!(two_terms.resolve_cmd_w_target_index(false), Some(1));
+    }
+
+    #[test]
+    fn test_diff_review_target_lock_resolution_and_board_title_fallback() {
+        let mk = |name: &str, role: &str, primary_repo: &str| Member {
+            session_id: "hs_1".into(),
+            name: name.into(),
+            role: role.into(),
+            driver: "codex".into(),
+            workspace_mode: "worktree".into(),
+            primary_repo: primary_repo.into(),
+            state: "waiting".into(),
+            ..Default::default()
+        };
+
+        let members = vec![
+            mk("coord", "coordinator", ""),
+            mk("mon", "monitor", ""),
+            mk("py-worker", "worker", "backend-py"),
+            mk("ver", "verifier", "ios-app"),
+        ];
+        let lease = WriteLease {
+            session_id: "hs_1".into(),
+            repo_root: "/repo/backend-py".into(),
+            owner_member: "py-worker".into(),
+            status: "active".into(),
+            ..Default::default()
+        };
+
+        // When active_member is @coord (cannot hold write lock), default MUST skip @coord and select lockable worker.
+        assert_eq!(
+            resolve_diff_review_target(&members, Some(&lease), "", "coord"),
+            "py-worker"
+        );
+        // When active_member is a lockable verifier, prefer active_member.
+        assert_eq!(
+            resolve_diff_review_target(&members, Some(&lease), "", "ver"),
+            "ver"
+        );
+        // When user explicitly selected @coord via target chip, honor it, and lock_to MUST degrade to "keep"!
+        assert_eq!(
+            resolve_diff_review_target(&members, Some(&lease), "coord", "py-worker"),
+            "coord"
+        );
+        assert_eq!(
+            resolve_diff_review_lock_params(&members, "coord"),
+            ("keep".to_string(), String::new())
+        );
+        assert_eq!(
+            resolve_diff_review_lock_params(&members, "mon"),
+            ("keep".to_string(), String::new())
+        );
+        // Lockable multi-repo worker carries both lock_to and lock_repo = primary_repo.
+        assert_eq!(
+            resolve_diff_review_lock_params(&members, "py-worker"),
+            ("py-worker".to_string(), "backend-py".to_string())
+        );
+        // Solo session with only @coord falls back to @coord with lock_to="keep".
+        let solo = vec![mk("coord", "coordinator", "")];
+        assert_eq!(resolve_diff_review_target(&solo, None, "", "coord"), "coord");
+        assert_eq!(
+            resolve_diff_review_lock_params(&solo, "coord"),
+            ("keep".to_string(), String::new())
+        );
+
+        // Optional board title fallback (prevents backend "post title is required").
+        assert_eq!(
+            resolve_board_post_title("显式标题", "正文第一行", "PROGRESS"),
+            "显式标题"
+        );
+        assert_eq!(
+            resolve_board_post_title("   ", "\n  正在跑全量回归测试  \n第二行", "PROGRESS"),
+            "正在跑全量回归测试"
+        );
+        let long_cjk = "一二三四五六七八九十".repeat(6);
+        let truncated = resolve_board_post_title("", &long_cjk, "HUMAN_STEER");
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncated.chars().count(), 49); // 48 chars + ellipsis
+        assert_eq!(resolve_board_post_title("", "   \n  ", "PROGRESS"), "[PROGRESS]");
     }
 }
