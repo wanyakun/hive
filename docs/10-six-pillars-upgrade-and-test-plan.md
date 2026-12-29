@@ -1,6 +1,6 @@
 # Hive 六大架构升级设计与全量测试验收计划
 
-> **文档状态**：波次 1 ~ 波次 3 已在主工作树 `main` 完成总装接线；28 项测试计划矩阵由独立 Verifier 逐项实测验收。
+> **文档状态**：波次 1 ~ 波次 4（开发总装 + 双红队独立验收 + 缺陷闭环复测）已全部完成，28/28 项验收矩阵 100% PASS（基准提交 `51d21fa` / `a701483`，兼容叠加最新 `main`）。
 > **关联文档**：[`03-hive-v1-specification.md`](./03-hive-v1-specification.md) · [`04-hive-v2-architecture.md`](./04-hive-v2-architecture.md) · [`08-multi-repo-workspace-architecture.md`](./08-multi-repo-workspace-architecture.md)
 
 ---
@@ -139,41 +139,55 @@ flowchart TB
 | 波次 2 | `memory-templates` | `internal/memory/*`, `internal/driver/prompt.go`, `internal/daemon/memory_handlers.go`, `cmd/hive/memory_cmds.go` | 有界 CAS `MEMORY.md`、内置 3 预设与 `SOUL.md`、首轮注入与次轮去重、防注入硬围栏 |
 | 波次 2 | `triggers-bridge` | `internal/config/*`, `internal/trigger/*`, `internal/bridge/*`, `internal/daemon/trigger_bridge_handlers.go`, `cmd/hive/trigger_cmds.go`, `decide_review_cmds.go` | 轻量 Cron/Condition 引擎、飞书/Telegram/Webhook 双向拍板桥、`hive trigger`/`decide`/`review-diff` |
 | 波次 2 | `remote-drivers` | `internal/driver/{gemini,opencode,acp,discovery}.go`, `internal/remote/*`, `internal/daemon/peer_handlers.go`, `cmd/hive/peer_serve_cmds.go` | `gemini`/`opencode`/`acp` 三大驱动、远端配对 HTTP 网关、`RemotePeerDriver`、`hive serve`/`peer` |
-| 波次 3 | `integrator` | `internal/daemon/{protocol,server,scheduler}.go`, `internal/mcpserver/server.go`, `cmd/hive/{main,session_cmds,worker_cmds}.go`, `docs/10-*.md` | 全分支本地合流、Daemon/Scheduler/MCP(14 Tools)/CLI 总装接线、T-17 & T-18 集成测试与设计归档 |
+| 波次 3 | `integrator` | `internal/daemon/{protocol,server,scheduler}.go`, `internal/mcpserver/server.go`, `cmd/hive/{main,session_cmds,worker_cmds}.go`, `internal/store/triggers.go`, `internal/trigger/engine.go`, `docs/10-*.md` | 全分支本地合流、Daemon/Scheduler/MCP(14 Tools)/CLI 总装接线、触发器取消竞态修复、T-17 & T-18 集成测试与设计归档（`51d21fa`） |
+| 波次 4 | `verifier-backend` + `verifier-ui` + `integrator` | 独立红队只读审计、`/tmp/` 真实 `bin/hive` 黑盒实测、GPUI 4 项契约/边界缺陷与提交纯净度修复（`a701483`） | 28/28 验收项全绿（后端与黑盒 25/25 PASS，双端 UI 与跨端契约 3/3 PASS，红队 5 项发现全部闭环） |
 
 ---
 
-## 4. 全量 28 项测试计划矩阵
+## 4. 全量 28 项测试验收矩阵（28/28 PASS）
 
-> 说明：以下 28 项测试矩阵按 L1（单元测试与内核模块）、L2（跨包集成、竞态与交叉编译）、L3（TUI / Rust GPUI 桌面端与终审）分级编排，覆盖全部六大架构支柱与回归边界。
+> 说明：以下 28 项矩阵覆盖 L1（内核单元测试）、L2（跨包 MCP/记忆/调度集成）、L3（真实 `bin/hive` 黑盒全链路 + Go TUI + Rust GPUI 桌面端）与 L4（全仓 `-race` 回归与 6 平台零 CGO 交叉编译），全部由独立红队验收官 `verifier-backend`（T-01~T-23, T-27, T-28）与 `verifier-ui`（T-24~T-26 + 跨端契约审计）真实执行通过。
 
-| 编号 | 层级 | 所属支柱 | 测试目标与核心断言 | 对应包 / 命令或用例入口 | 实测结果 |
+| 编号 | 层级 | 所属支柱 | 测试目标与核心断言 | 对应包 / 命令或用例入口 | 实测结果与证据 |
 |---|---|---|---|---|---|
-| `T-01` | L1 | 支柱一 | `write_leases` 旧单列主键自动迁移至 `(session_id, repo_root)` 保留历史记录与 `idx_main_tree_exclusive`，多仓写锁 CRUD 准确 | `internal/store/multi_repo_lease_dag_test.go` | 待 Verifier 实测 |
-| `T-02` | L1 | 支柱一 | 多仓角色按 `PrimaryRepo` 并行提交 `PATCH` 零写锁冲突；多仓 `commits` 逐仓校验 40 位 SHA；归档批量释放全部子仓锁 | `internal/store/multi_repo_lease_dag_test.go`, `internal/gate/writing_and_multirepo_test.go` | 待 Verifier 实测 |
-| `T-03` | L1 | 支柱一 | `writing` / `research` 双态 `PATCH` 门控：校验文档存在、非空、UTF-8、无 `<<<<<<<` 标记、生成 `doc-sha256:<12hex>`，显式缺失/空文件拒绝 | `internal/gate/writing_and_multirepo_test.go` | 待 Verifier 实测 |
-| `T-04` | L1 | 支柱二 | `ValidatePlanDAG` 拦截未知依赖 ID 与 DFS 环依赖（`INVALID_DAG`）；`ComputeReadyThreads` 精准输出就绪集合 | `internal/store/multi_repo_lease_dag_test.go` | 待 Verifier 实测 |
-| `T-05` | L1 | 支柱二 | `board.post(complete_thread_id)` 与 `session.plan_update` 自动解锁下游 `pending -> in_progress`、广播 `plan` 事件并唤醒下游 Owner | `internal/daemon/dag_locks_decisions_test.go` | 待 Verifier 实测 |
-| `T-06` | L1 | 支柱二 | 静默进展贴（`PROGRESS` 默认 `silent=true`）正常落库与广播，跳过 `Scheduler.NotifyPost`、`CoordWaker` 与默认 `board.wait` | `internal/daemon/dag_locks_decisions_test.go` | 待 Verifier 实测 |
-| `T-07` | L1 | 支柱三 | 3 套内置模板 + `~/.hive/templates/*.toml` 合并；`LoadMemberSoul` 优先级与 6 KiB 截断；首轮注入 SOUL/MEMORY 与次轮去重 | `internal/memory/memory_test.go`, `internal/driver/prompt_memory_fence_test.go` | 待 Verifier 实测 |
-| `T-08` | L1 | 支柱三 | `MEMORY.md` 12 并发 CAS 仅 1 胜出其余报 `ErrMemoryVersionConflict`；超 16 KiB 从最旧 `## [` 滚动淘汰且 UTF-8 零乱码、原子落盘 | `internal/memory/memory_test.go` | 待 Verifier 实测 |
-| `T-09` | L1 | 支柱四 | 决策卡 `board.answer` 支持序号/ID/Label 匹配，原子回写 `answered_option`/`answered_by_seq`、防重复拍板并发布 `HUMAN_STEER` 唤醒 | `internal/store/multi_repo_lease_dag_test.go`, `internal/daemon/dag_locks_decisions_test.go` | 待 Verifier 实测 |
-| `T-10` | L1 | 支柱五 | `FenceUntrustedContent` 转义多形态伪造围栏标签与 `>>>`/`<<<`，正文截断及 48 KiB 终极截断下外层围栏依然完整闭合 | `internal/driver/prompt_memory_fence_test.go` | 待 Verifier 实测 |
-| `T-11` | L1 | 支柱五 | 纯 Go Cron 解析器（5 段 + `@every/@hourly/@daily`）精度校验与 `max_runs` 达上限自动 `fired` 停止 | `internal/trigger/trigger_test.go` | 待 Verifier 实测 |
-| `T-12` | L1 | 支柱五 | Condition 探测失败低频轮询 -> 条件满足退出码 0 置 `fired` 唤醒；持续失败超时置 `expired` 并发 `SYSTEM_ALERT` 告警 | `internal/trigger/trigger_test.go`, `internal/daemon/trigger_bridge_handlers_test.go` | 待 Verifier 实测 |
-| `T-13` | L1 | 支柱五 | 飞书（HMAC 签名卡片）/ Telegram / Generic Webhook 出站推送 + 入站无/错 Token 返回 `401`、正确 Token 远程 `/decide` 拍板与 `UntrustedSource` 入库 | `internal/bridge/bridge_test.go`, `internal/config/config_test.go`, `internal/daemon/trigger_bridge_handlers_test.go` | 待 Verifier 实测 |
-| `T-14` | L1 | 支柱六 | `GeminiDriver` & `OpenCodeDriver` 参数生成、> 64 KiB 大 Prompt `stdin` 传参防 `ARG_MAX`、流式 JSON 解析与 429 配额识别 | `internal/driver/extra_drivers_test.go` | 待 Verifier 实测 |
-| `T-15` | L1 | 支柱六 | `ACPDriver` 完整 `initialize -> session/new -> session/prompt` 状态机、`session/update` 实时事件、次轮 `session/load` 续接与 ctx 取消整树终止 | `internal/driver/extra_drivers_test.go` | 待 Verifier 实测 |
-| `T-16` | L1 | 支柱六 | 远端网关 `peers.json` `0600` CRUD、常量时间 `401` 鉴权、`/api/v1/ping`、`/api/v1/rpc`、`/api/v1/turn/run` NDJSON 实时流式透传与 ctx 取消中断 | `internal/remote/remote_test.go`, `internal/daemon/peer_handlers_test.go` | 待 Verifier 实测 |
-| `T-17` | L2 | 全栈 MCP | MCP 14 个工具全量注册与调用（含 `hive_memory_*` / `hive_wait_external` / `hive_trigger_*`），验证 `LockedSessionID` 跨会话越权全拦截 `PERMISSION_DENIED` | `internal/mcpserver/server_test.go` (`TestMCPMemoryAndTriggerToolsWithCrossSessionGuardrail`) | 待 Verifier 实测 |
-| `T-18` | L2 | 支柱三/六 | 跨 Session 长期记忆闭环（Session A 模板建会话 + 归档 `MemoryNote` -> Session B Fake Driver 首轮 stdin 自动注入 MEMORY & SOUL、次轮不重复） | `internal/daemon/memory_archive_loop_test.go` (`TestSessionArchiveMemoryCarryoverAndSoulFirstTurnOnly`) | 待 Verifier 实测 |
-| `T-19` | L2 | 支柱五/六 | Daemon 总装 RPC 全链路（`memory.*`/`template.list`/`trigger.*`/`peer.*`）、`Server.Start/Stop` 引擎托管与 `Scheduler -> RemotePeerDriver` 远端派单联调 | `internal/daemon/memory_archive_loop_test.go` (`TestSchedulerDispatchesRemotePeerMemberEndToEnd`) | 待 Verifier 实测 |
-| `T-20` | L2 | CLI 总装 | CLI 子命令与标志零冲突：`new --template/--mode`、`archive --remember`、`memory`/`templates`/`trigger`/`decide`/`review-diff`/`serve`/`peer` | `cmd/hive/main_test.go`, `memory_cmds_test.go`, `trigger_decide_review_test.go`, `peer_serve_cmds_test.go` | 待 Verifier 实测 |
-| `T-21` | L2 | 全局质量 | 全仓库 Go 竞态检测与静态检查：`go vet ./...` 与 `go test -race -count=1 ./...` 全部 100% 绿灯 | `go vet ./... && go test -race -count=1 ./...` | 待 Verifier 实测 |
-| `T-22` | L2 | 兼容回归 | 既有单仓红蓝循环、工作树隔离、L0 熔断看门狗、Co-Pilot 共驾唤醒与旧版 JSON/SQLite 缺省字段反序列化 0 回归 | `internal/daemon/{daemon,runtime,resource_guard,spawn_argmax}_test.go` | 待 Verifier 实测 |
-| `T-23` | L2 | 交付构建 | 6 架构零 CGO 交叉编译（`darwin/linux/windows` × `amd64/arm64`）与本地 `CGO_ENABLED=0 go build -o bin/hive ./cmd/hive` 全部通过 | 6 平台 `GOOS/GOARCH CGO_ENABLED=0 go build ./cmd/hive` | 待 Verifier 实测 |
-| `T-24` | L3 | 支柱四 TUI | Go TUI 决策卡（待拍板/已拍板/静默/外部来源）渲染、`1..9` 快捷键直接触发 `board.answer`、非决策卡态切页兼容、DAG 与多仓锁 CJK 零越界 | `go test -race -count=1 ./internal/tui/...` (`internal/tui/decision_card_test.go`) | 待 Verifier 实测 |
-| `T-25` | L3 | 支柱四 GPUI | Rust GPUI 模型双向兼容（`BoardPost`/`PlanThread`/`SessionStatus.leases`）、多仓锁条、DAG 依赖视图与决策卡交互状态机 | `desktop/hive-gpui/src/{models,daemon_client,workspace/*}.rs` | 待 Verifier 实测 |
-| `T-26` | L3 | 支柱四 GPUI | Rust GPUI Unified & Side-by-Side Diff 行级批注（行号与路径追踪、`DiffLineComment` CRUD、`format_diff_review_markdown`、一键发 `REVIEW` 并交锁） | `desktop/hive-gpui/src/{models,workspace/center_stage}.rs` | 待 Verifier 实测 |
-| `T-27` | L3 | 桌面端构建 | Rust GPUI Release 全量单元测试与编译：`cargo test --release` 与 `cargo build --release`（0 错误 0 警告） | `SDKROOT=... cargo test --release && cargo build --release --manifest-path desktop/hive-gpui/Cargo.toml` | 待 Verifier 实测 |
-| `T-28` | L3 | 终审验收 | Verifier 逐项复核 28 项矩阵并回填实测结果；确认主工作树洁净、无遗留临时产物、严守未执行 `git push` | 全仓库 `git status` + 终审报告 | 待 Verifier 实测 |
+| `T-01` | L1 | 支柱一 | `write_leases` 旧单列主键幂等迁移至 `(session_id, repo_root)` 保留历史记录与 `idx_main_tree_exclusive`，多仓写锁 CRUD 准确 | `internal/store/multi_repo_lease_dag_test.go` | **PASS** — `TestLegacySchemaMigrationIdempotent` (0.28s)、`TestMultiRepoWriteLeasesParallelAndIsolation` (0.12s) |
+| `T-02` | L1 | 支柱一 | 多仓角色按 `PrimaryRepo` 并行提交 `PATCH` 零写锁冲突；多仓 `commits` 逐仓校验 40 位 SHA；归档批量释放全部子仓锁 | `internal/store/multi_repo_lease_dag_test.go`, `internal/gate/writing_and_multirepo_test.go` | **PASS** — `TestMultiRepoWriteLeasesParallelAndIsolation` (0.12s)、`TestMultiRepoGitPatchSubmissionGates` (1.19s) |
+| `T-03` | L1 | 支柱一 | `writing` / `research` 双态 `PATCH` 门控：校验文档存在、非空、UTF-8、无 `<<<<<<<` 标记、生成 `doc-sha256:<12hex>`，显式缺失/空文件拒绝 | `internal/gate/writing_and_multirepo_test.go` | **PASS** — `TestWritingAndResearchDeliverableGates` (0.00s) |
+| `T-04` | L1 | 支柱二 | `ValidatePlanDAG` 拦截未知依赖 ID 与 DFS 环依赖（`INVALID_DAG`）；`ComputeReadyThreads` 精准输出就绪集合 | `internal/store/multi_repo_lease_dag_test.go` | **PASS** — `TestPlanDAGValidationAndComputeReady` (0.00s) |
+| `T-05` | L1 | 支柱二 | `board.post(complete_thread_id)` 与 `session.plan_update` 自动解锁下游 `pending -> in_progress`、广播 `plan` 事件并唤醒下游 Owner | `internal/daemon/dag_locks_decisions_test.go` | **PASS** — `TestPlanDAGCycleRejectAndAutoUnlockWake` (0.50s) |
+| `T-06` | L1 | 支柱二 | 静默进展贴（`PROGRESS` 默认 `silent=true`）正常落库与广播，跳过 `Scheduler.NotifyPost`、`CoordWaker` 与默认 `board.wait` | `internal/daemon/dag_locks_decisions_test.go` | **PASS** — `TestSilentProgressPostDoesNotWakeAnyConsumer` (1.26s) |
+| `T-07` | L1 | 支柱三 | 3 套内置模板 + `~/.hive/templates/*.toml` 合并；`LoadMemberSoul` 优先级与 6 KiB 截断；首轮注入 SOUL/MEMORY 与次轮去重 | `internal/memory/memory_test.go`, `internal/driver/prompt_memory_fence_test.go` | **PASS** — `TestBuiltinAndCustomTemplatesAndRoleSoulLoading` (0.02s)、`TestBuildTurnPromptSoulAndMemoryFirstTurnOnlyAndBounded` (0.00s) |
+| `T-08` | L1 | 支柱三 | `MEMORY.md` 12 并发 CAS 仅 1 胜出其余报 `ErrMemoryVersionConflict`；超 16 KiB 从最旧 `## [` 滚动淘汰且 UTF-8 零乱码、原子落盘 | `internal/memory/memory_test.go` | **PASS** — `TestMemoryReadMissingAndStrictOptimisticLocking` (0.03s)、`TestMemoryConcurrentOptimisticLockConflict` (0.02s)、`TestMemoryAppendRollingEvictionKeepsNewestAndValidUTF8` (0.23s) |
+| `T-09` | L1 | 支柱四 | 决策卡 `board.answer` 支持序号/ID/Label 匹配，原子回写 `answered_option`/`answered_by_seq`、防重复拍板并发布 `HUMAN_STEER` 唤醒 | `internal/store/multi_repo_lease_dag_test.go`, `internal/daemon/dag_locks_decisions_test.go` | **PASS** — `TestDecisionCardAnswerAtomic` (0.09s)、`TestDecisionCardAnswerRPCAndMultiRepoWritingEndToEnd` (0.65s) |
+| `T-10` | L1 | 支柱五 | `FenceUntrustedContent` 转义多形态伪造围栏标签与 `>>>`/`<<<`，正文截断及 48 KiB 终极截断下外层围栏依然完整闭合 | `internal/driver/prompt_memory_fence_test.go` | **PASS** — `TestFenceUntrustedContentEscapesSpoofedDelimiters` (0.00s)、`TestBuildTurnPromptFencesUntrustedPostEvenUnderTruncation` (0.03s) |
+| `T-11` | L1 | 支柱五 | 纯 Go Cron 解析器（5 段 + `@every/@hourly/@daily`）精度校验与 `max_runs` 达上限自动 `fired` 停止 | `internal/trigger/trigger_test.go` | **PASS** — `TestNextCronTimeExpressionsAndPrecision` (13 subtests, 0.00s)、`TestCronTriggerMaxRunsAutoStop` (0.11s) |
+| `T-12` | L1 | 支柱五 | Condition 探测失败低频轮询 -> 条件满足退出码 0 置 `fired` 唤醒；持续失败超时置 `expired` 并发 `SYSTEM_ALERT` 告警 | `internal/trigger/trigger_test.go`, `internal/daemon/trigger_bridge_handlers_test.go` | **PASS** — `TestConditionTriggerWaitFireAndTimeoutExpire` (0.45s)、`TestEngineBackgroundStartStopWithFastTick` (0.18s)、`TestDaemonTriggerHandlersAndEngineWakeAndExpire` (0.35s) |
+| `T-13` | L1 | 支柱五 | 飞书（HMAC 签名卡片）/ Telegram / Generic Webhook 出站推送 + 入站无/错 Token 返回 `401`、正确 Token 远程 `/decide` 拍板与 `UntrustedSource` 入库 | `internal/bridge/bridge_test.go`, `internal/config/config_test.go`, `internal/daemon/trigger_bridge_handlers_test.go` | **PASS** — `TestNotifierFeishuTelegramAndGenericWebhook` (0.01s)、`TestNotifierRespectsEventFilter` (0.00s)、`TestInboundWebhookAuthDecideAndUntrustedEvent` (0.01s)、`TestNotifyConfigDefaultsLayeredMergeAndValidation` (0.01s)、`TestDaemonBridgeInboundDecisionAndUntrustedEventAndOutboundNotify` (0.31s) |
+| `T-14` | L1 | 支柱六 | `GeminiDriver` & `OpenCodeDriver` 参数生成、> 64 KiB 大 Prompt `stdin` 传参防 `ARG_MAX`、流式 JSON 解析与 429 配额识别 | `internal/driver/extra_drivers_test.go` | **PASS** — `TestDiscoverySupportsGeminiOpenCodeACPAndEnvOverrides` (0.00s)、`TestT14_GeminiAndOpenCodeDrivers` (4 subtests, 0.79s) |
+| `T-15` | L1 | 支柱六 | `ACPDriver` 完整 `initialize -> session/new -> session/prompt` 状态机、`session/update` 实时事件、次轮 `session/load` 续接与 ctx 取消整树终止 | `internal/driver/extra_drivers_test.go` | **PASS** — `TestT15_ACPDriverProtocolStateMachineAndCancellation` (4 subtests, 0.80s) |
+| `T-16` | L1 | 支柱六 | 远端网关 `peers.json` `0600` CRUD、常量时间 `401` 鉴权、`/api/v1/ping`、`/api/v1/rpc`、`/api/v1/turn/run` NDJSON 实时流式透传与 ctx 取消中断 | `internal/remote/remote_test.go`, `internal/daemon/peer_handlers_test.go` | **PASS** — `TestPeersStoreCRUDNormalizationAndPermissions` (0.01s)、`TestT16_GatewayAuthPingRPCStreamingAndCancel` (6 subtests, 0.72s)、`TestDaemonPeerHandlersAndRemoteGatewayBridge` (0.03s) |
+| `T-17` | L2 | 全栈 MCP | MCP 14 个工具全量注册与调用（含 `hive_memory_*` / `hive_wait_external` / `hive_trigger_*`），验证 `LockedSessionID` 跨会话越权全拦截 `PERMISSION_DENIED` | `internal/mcpserver/server_test.go` | **PASS** — `TestMCPToolsAndFourLayerAntiCrossTalk` (0.42s)、`TestMCPExtendedToolsDAGSilentDecisionAndMultiRepo` (0.77s)、`TestMCPMemoryAndTriggerToolsWithCrossSessionGuardrail` (0.97s) |
+| `T-18` | L2 | 支柱三/六 | 跨 Session 长期记忆闭环（Session A 模板建会话 + 归档 `MemoryNote` -> Session B Fake Driver 首轮 stdin 自动注入 MEMORY & SOUL、次轮去重）及远端调度联调 | `internal/daemon/memory_archive_loop_test.go`, `memory_handlers_test.go` | **PASS** — `TestSessionArchiveMemoryCarryoverAndSoulFirstTurnOnly` (0.55s)、`TestSchedulerDispatchesRemotePeerMemberEndToEnd` (0.32s)、`TestSessionCreateInvalidTemplateReturnsError` (0.06s)、`TestMemoryAndTemplateDaemonHandlers` (0.36s) |
+| `T-19` | L3 | 支柱一黑盒 | 真实 `bin/hive` 多仓双子仓（`backend-repo` + `ios-repo`）并存：`@py`/`@ios` 双进程并发发 `PATCH` 零冲突、双锁独立流转；越权改锁/忘交锁报 `LOCK_VIOLATION`、脏树报 `PATCH_GATE_FAILED` | `/tmp/hive-e2e-*` 隔离黑盒实测 | **PASS** — 并发双子仓 `PATCH` (`8fc6331d` / `ac67b750`) 写锁独立流转至 `py-rev`/`ios-rev`，3 类负向门控全部准确拦截 |
+| `T-20` | L3 | 支柱一/三黑盒 | 非 Git 目录执行 `bin/hive new --template writing-editorial` 自动落盘 `.hive/roles/*.md` 与 `mode=writing`；`draft.md` 免 Git 生成 `doc-sha256:...`；缺/空/冲突标记拒发 | `/tmp/hive-e2e-*` 隔离黑盒实测 | **PASS** — 生成 `doc-sha256:87e2319009a5` 并流转写锁至 `@fact-checker`；缺失/空文件/`<<<<<<< HEAD` 全部报 `PATCH_GATE_FAILED` |
+| `T-21` | L3 | 支柱二/三/四黑盒 | 真实 `bin/hive` 验证：有环 DAG 拒收（`INVALID_DAG`）、`PROGRESS`/`--silent` 静默不唤醒、`--complete-thread` 解锁下游、`hive decide` 拍板回写及防重、`hive archive --remember` 落盘 `MEMORY.md` 递增版本 | `/tmp/hive-e2e-*` 隔离黑盒实测 | **PASS** — 全链路实测通过：`t1=done -> t2=in_progress`、决策卡 #5 -> `HUMAN_STEER` #6、`.hive/MEMORY.md` `v1 -> v2` |
+| `T-22` | L3 | 支柱五黑盒 | `bin/hive trigger wait` 探测 `ready.flag`（未建前保持 `active`，`touch` 后自动 `fired` 发帖唤醒）；真实 `curl` 实测入站桥无/错 Token `401`、Bearer `/decide` `200` 拍板、`X-Hive-Token` 恶意注入 `event` `200` 且标注 `untrusted_source` | `/tmp/hive-e2e-*` 隔离黑盒 + `curl` 实测 | **PASS** — 触发器自动置 `fired` 发帖 `#1`；入站桥 `401/401/200/200` 与 `untrusted_source="feishu:external_bot"` 全绿 |
+| `T-23` | L3 | 支柱六黑盒 | 主控 `hived` + 远端 `bin/hive serve` + 可执行 Mock ACP Agent 脚本：`hive peer add/ping` 0ms 连通 6 驱动，`--driver acp --peer remote-node` 跨进程流式 Turn 1 (`session/new`) + Turn 2 (`session/load`) | `/tmp/hive-e2e-*` 双节点跨进程实测 | **PASS** — `peers.json` `0600`；Turn 1 收到 6 条实时 `turn.events` (`in=321 out=123`) 并绑定 `NativeSessionID="acp-remote-sess-999"`；Turn 2 `session/load` 续接成功 |
+| `T-24` | L3 | 支柱四 TUI | Go TUI 决策卡（待拍板/已拍板/静默/外部来源）渲染、`1..9` 快捷键直接触发 `board.answer`、非决策卡态切页兼容、DAG 与多仓锁 CJK 宽字符零越界 | `go test -race -count=1 -v ./internal/tui/...` | **PASS** — 32/32 PASS（3.476s，0 竞态），含 `decision_card_test.go` 全部 4 项用例 |
+| `T-25` | L3 | 支柱四 GPUI | Rust GPUI 模型双向兼容、多仓锁条、DAG 依赖视图、决策卡交互状态机、Unified & Side-by-Side Diff 行级批注、跨端 JSON 契约对账与红队修复复测 | `SDKROOT=... cargo test --release --manifest-path desktop/hive-gpui/Cargo.toml` | **PASS** — 88/88 PASS（0.95s，0 警告），含 `lock_repo` 契约、目标角色写锁降级、空标题兜底、`in_hunk` 与 `\ No newline` 配对全部单测 |
+| `T-26` | L3 | 桌面端构建 | Rust GPUI 原生桌面端完整 Release 编译与二进制产物核验（0 编译错误、0 警告） | `SDKROOT=... cargo build --release --manifest-path desktop/hive-gpui/Cargo.toml` | **PASS** — 0 错误 0 警告，成功产出 `desktop/hive-gpui/target/release/hive-desktop` (17M) |
+| `T-27` | L4 | 全局质量 | 全仓库 Go 静态检查与竞态回归：`go vet ./...` 与 `go test -race -count=1 -v ./...`（18 个包含历史单仓红蓝循环、工作树、L0 熔断看门狗与共驾唤醒） | `go vet ./... && go test -race -count=1 -v ./...` | **PASS** — `go vet` 0 警告；18/18 Go 包全绿（23s，0 数据竞态，0 历史回归） |
+| `T-28` | L4 | 交付构建 | 6 平台零 CGO 交叉编译（`darwin/linux/windows` × `arm64/amd64`）与本地 `bin/hive` 二进制构建 | `CGO_ENABLED=0 go build -o bin/hive ./cmd/hive && make build-all` | **PASS** — `bin/hive` (19M) + 6 平台产物全部生成非空（13M~14M） |
+
+---
+
+## 5. 独立红队审计与缺陷闭环记录
+
+在波次 4 独立红队验收中，共捕获并 100% 闭环以下缺陷（全部经复测确认归零）：
+
+1. **触发器并发取消 TOCTOU 竞态（总装 L2 `-race` 捕获，`51d21fa` 修复）**：`store.UpdateTriggerState` 增加 `WHERE id = ? AND status = 'active'` 原子守卫，`trigger.Engine` 在并发取消竞态下跳过 `OnFired`/`OnExpired` 回调，防止在途探测将已 `cancelled` 触发器覆盖回 `active`。
+2. **GPUI Diff 行级批注默认目标与多仓 `lock_repo` 缺陷（#30 P0，`a701483` 修复）**：`resolve_diff_review_target` 默认避开不可持锁角色（`coordinator`/`monitor`）；`resolve_diff_review_lock_params` 对 `worker`/`verifier` 透传 `lock_to=target` + `lock_repo=primary_repo`，对不可持锁角色自动降级 `lock_to="keep"` 并同步调整按钮与 Toast 文案。
+3. **GPUI 看板发帖器非法类型与空标题拒收（#30 P0，`a701483` 修复）**：发帖类型按钮修正为后端合法集合 `["HUMAN_STEER", "PROGRESS", "QUESTION", "DECISION", "REVIEW"]`；`resolve_board_post_title` 为留空的可选标题自动生成正文首行截断（48 字符）或 `[post_type]` 兜底。
+4. **GPUI 全路径切会话残留 `diff_comments`（#30 P1，`a701483` 修复）**：抽取 `clear_session_scoped_review_state` 统一接入全部 6 处会话切换/清空入口，杜绝跨会话串帖。
+5. **GPUI Diff 解析 `\ No newline at end of file` / 扩展头与非 hunk 假行号（#30 P1，`a701483` 修复）**：`parse_diff_lines` 将 `\ ` 及全部 Git 扩展头归为 `Meta`；Unified 与 Side-by-Side 均引入 `in_hunk` 边界守卫，Side-by-Side 跨 `\ No newline` 保持 Del/Add 配对不断裂。
+6. **并发主工作树提交纯净度修正（#35 阻断，`a701483` 修正）**：剔除误暂存的外部未完成 `daemon_client.rs` hunk，保留外部工作树原样，在独立 `git archive a701483` 快照下复测 `cargo build --release` 0 警告且 `cargo test --release` 88/88 PASS。
