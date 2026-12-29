@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -24,7 +25,55 @@ type Config struct {
 	Gates          GatesConfig       `toml:"gates" json:"gates"`
 	Worktree       WorktreeConfig    `toml:"worktree" json:"worktree"`
 	Charter        CharterConfig     `toml:"charter" json:"charter"`
+	Notify         NotifyConfig      `toml:"notify" json:"notify"`
 	RosterTemplate []MemberTemplate  `toml:"roster_template" json:"roster_template"`
+}
+
+// NotifyConfig configures outbound notifications (Feishu / Telegram / generic webhook)
+// and optional inbound authenticated HTTP webhook bridge for remote human decisions.
+type NotifyConfig struct {
+	FeishuWebhookURL  string   `toml:"feishu_webhook_url" json:"feishu_webhook_url"`
+	FeishuSecret      string   `toml:"feishu_secret" json:"feishu_secret"`
+	TelegramBotToken  string   `toml:"telegram_bot_token" json:"telegram_bot_token"`
+	TelegramChatID    string   `toml:"telegram_chat_id" json:"telegram_chat_id"`
+	GenericWebhookURL string   `toml:"generic_webhook_url" json:"generic_webhook_url"`
+	InboundListenAddr string   `toml:"inbound_listen_addr" json:"inbound_listen_addr"`
+	InboundToken      string   `toml:"inbound_token" json:"inbound_token"`
+	Events            []string `toml:"events" json:"events"`
+}
+
+// DefaultNotifyEvents returns a fresh copy of the default outbound notification event filter.
+func DefaultNotifyEvents() []string {
+	return []string{"human_gate", "circuit_breaker", "milestone", "decision_card"}
+}
+
+// HasOutbound reports whether at least one outbound notification channel is configured.
+func (n NotifyConfig) HasOutbound() bool {
+	if strings.TrimSpace(n.FeishuWebhookURL) != "" {
+		return true
+	}
+	if strings.TrimSpace(n.TelegramBotToken) != "" && strings.TrimSpace(n.TelegramChatID) != "" {
+		return true
+	}
+	if strings.TrimSpace(n.GenericWebhookURL) != "" {
+		return true
+	}
+	return false
+}
+
+// AllowsEvent reports whether the given event kind is enabled in NotifyConfig.Events.
+func (n NotifyConfig) AllowsEvent(event string) bool {
+	target := strings.ToLower(strings.TrimSpace(event))
+	if target == "" {
+		return false
+	}
+	for _, ev := range n.Events {
+		norm := strings.ToLower(strings.TrimSpace(ev))
+		if norm == "*" || norm == "all" || norm == target {
+			return true
+		}
+	}
+	return false
 }
 
 type WorktreeConfig struct {
@@ -177,6 +226,9 @@ func DefaultConfig() *Config {
 				"未经 @human 明确批准，严禁执行生产发布或远端实盘操作。",
 			},
 		},
+		Notify: NotifyConfig{
+			Events: DefaultNotifyEvents(),
+		},
 		// 默认新建 Hive Session 仅创建 @coord 一个角色；其他角色在需要时由 @coord 自动创建或由用户手动添加。
 		RosterTemplate: nil,
 	}
@@ -314,6 +366,30 @@ func applyTOMLFile(cfg *Config, cfgPath string) error {
 	}
 	if meta.IsDefined("charter", "rules") {
 		cfg.Charter.Rules = parsed.Charter.Rules
+	}
+	if meta.IsDefined("notify", "feishu_webhook_url") {
+		cfg.Notify.FeishuWebhookURL = strings.TrimSpace(parsed.Notify.FeishuWebhookURL)
+	}
+	if meta.IsDefined("notify", "feishu_secret") {
+		cfg.Notify.FeishuSecret = strings.TrimSpace(parsed.Notify.FeishuSecret)
+	}
+	if meta.IsDefined("notify", "telegram_bot_token") {
+		cfg.Notify.TelegramBotToken = strings.TrimSpace(parsed.Notify.TelegramBotToken)
+	}
+	if meta.IsDefined("notify", "telegram_chat_id") {
+		cfg.Notify.TelegramChatID = strings.TrimSpace(parsed.Notify.TelegramChatID)
+	}
+	if meta.IsDefined("notify", "generic_webhook_url") {
+		cfg.Notify.GenericWebhookURL = strings.TrimSpace(parsed.Notify.GenericWebhookURL)
+	}
+	if meta.IsDefined("notify", "inbound_listen_addr") {
+		cfg.Notify.InboundListenAddr = strings.TrimSpace(parsed.Notify.InboundListenAddr)
+	}
+	if meta.IsDefined("notify", "inbound_token") {
+		cfg.Notify.InboundToken = strings.TrimSpace(parsed.Notify.InboundToken)
+	}
+	if meta.IsDefined("notify", "events") {
+		cfg.Notify.Events = parsed.Notify.Events
 	}
 	if meta.IsDefined("roster_template") {
 		cfg.RosterTemplate = parsed.RosterTemplate
@@ -481,6 +557,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("limits.default_dynamic_ttl: %w", err)
 		}
 	}
+	if err := validateNotifyConfig(c.Notify); err != nil {
+		return err
+	}
 	seen := map[string]bool{"coord": true}
 	for i, m := range c.RosterTemplate {
 		if strings.TrimSpace(m.Name) == "" {
@@ -501,6 +580,30 @@ func (c *Config) Validate() error {
 		}
 		if err := ValidateWorkspace(m.Workspace); err != nil {
 			return fmt.Errorf("roster_template[%d].workspace: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func validateNotifyConfig(n NotifyConfig) error {
+	if u := strings.TrimSpace(n.FeishuWebhookURL); u != "" {
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			return fmt.Errorf("notify.feishu_webhook_url must start with http:// or https://")
+		}
+	}
+	if u := strings.TrimSpace(n.GenericWebhookURL); u != "" {
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			return fmt.Errorf("notify.generic_webhook_url must start with http:// or https://")
+		}
+	}
+	if addr := strings.TrimSpace(n.InboundListenAddr); addr != "" {
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			return fmt.Errorf("notify.inbound_listen_addr: %w", err)
+		}
+	}
+	for i, ev := range n.Events {
+		if strings.TrimSpace(ev) == "" {
+			return fmt.Errorf("notify.events[%d] must not be empty", i)
 		}
 	}
 	return nil
@@ -577,6 +680,17 @@ rules = [
   "严禁向留言板、日志或 Git 提交写入任何密钥或 .env 内容。",
   "未经 @human 明确批准，严禁执行生产发布或远端实盘操作。"
 ]
+
+# 可选：双向人类拍板桥配置（飞书 / Telegram / Generic Webhook）
+# [notify]
+# feishu_webhook_url = ""
+# feishu_secret = ""
+# telegram_bot_token = ""
+# telegram_chat_id = ""
+# generic_webhook_url = ""
+# inbound_listen_addr = "127.0.0.1:9478"
+# inbound_token = ""
+# events = ["human_gate", "circuit_breaker", "milestone", "decision_card"]
 
 # 默认新建 Hive Session 仅创建 @coord 一个角色；
 # 其他角色（worker / verifier / monitor）在需要时由 @coord 调用 hive_worker_spawn 动态创建，或在界面按 n 手动添加。

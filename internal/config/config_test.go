@@ -96,3 +96,94 @@ func TestValidateDriverAllowsExtendedDrivers(t *testing.T) {
 		t.Fatalf("expected unsupported driver to fail validation")
 	}
 }
+
+func TestNotifyConfigDefaultsLayeredMergeAndValidation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HIVE_HOME", home)
+
+	def := DefaultConfig()
+	wantEvents := []string{"human_gate", "circuit_breaker", "milestone", "decision_card"}
+	if len(def.Notify.Events) != len(wantEvents) {
+		t.Fatalf("unexpected default notify events: %+v", def.Notify.Events)
+	}
+	for i, w := range wantEvents {
+		if def.Notify.Events[i] != w {
+			t.Fatalf("default notify events[%d] = %q, want %q", i, def.Notify.Events[i], w)
+		}
+	}
+	if def.Notify.HasOutbound() {
+		t.Fatalf("default config should not have outbound enabled")
+	}
+	if !def.Notify.AllowsEvent("decision_card") || def.Notify.AllowsEvent("unknown_event") {
+		t.Fatalf("unexpected AllowsEvent behavior on default config")
+	}
+
+	// RenderDefaultTOML must remain cleanly parseable and backwards compatible.
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, RepoConfigFileName), []byte(RenderDefaultTOML()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadRepoConfig(repo); err != nil {
+		t.Fatalf("LoadRepoConfig(RenderDefaultTOML): %v", err)
+	}
+
+	// Layered merge: global ~/.hive/config.toml sets Feishu + inbound, repo .hive.toml adds Telegram and narrows events.
+	globalTOML := `
+version = 1
+[notify]
+feishu_webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/abc"
+feishu_secret = "sec-123"
+inbound_listen_addr = "127.0.0.1:9478"
+inbound_token = "tok-xyz"
+`
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(globalTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repoTOML := `
+version = 1
+[notify]
+telegram_bot_token = "12345:AA-test"
+telegram_chat_id = "-100999"
+generic_webhook_url = "http://127.0.0.1:8888/hook"
+events = ["decision_card", "circuit_breaker"]
+`
+	if err := os.WriteFile(filepath.Join(repo, RepoConfigFileName), []byte(repoTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	merged, err := LoadRepoConfig(repo)
+	if err != nil {
+		t.Fatalf("LoadRepoConfig(merged): %v", err)
+	}
+	if merged.Notify.FeishuWebhookURL != "https://open.feishu.cn/open-apis/bot/v2/hook/abc" ||
+		merged.Notify.FeishuSecret != "sec-123" ||
+		merged.Notify.TelegramBotToken != "12345:AA-test" ||
+		merged.Notify.TelegramChatID != "-100999" ||
+		merged.Notify.GenericWebhookURL != "http://127.0.0.1:8888/hook" ||
+		merged.Notify.InboundListenAddr != "127.0.0.1:9478" ||
+		merged.Notify.InboundToken != "tok-xyz" {
+		t.Fatalf("unexpected merged notify config: %+v", merged.Notify)
+	}
+	if !merged.Notify.HasOutbound() {
+		t.Fatalf("expected merged config HasOutbound() == true")
+	}
+	if !merged.Notify.AllowsEvent("decision_card") || merged.Notify.AllowsEvent("milestone") {
+		t.Fatalf("expected repo events override to apply, got %+v", merged.Notify.Events)
+	}
+
+	// Validation errors on invalid URL or listen address.
+	badURL := "version = 1\n[notify]\nfeishu_webhook_url = \"ftp://bad.example.com\"\n"
+	if err := os.WriteFile(filepath.Join(repo, RepoConfigFileName), []byte(badURL), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadRepoConfig(repo); err == nil {
+		t.Fatalf("expected validation error for non-http feishu_webhook_url")
+	}
+
+	badAddr := "version = 1\n[notify]\ninbound_listen_addr = \"not-a-host-port\"\n"
+	if err := os.WriteFile(filepath.Join(repo, RepoConfigFileName), []byte(badAddr), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadRepoConfig(repo); err == nil {
+		t.Fatalf("expected validation error for invalid inbound_listen_addr")
+	}
+}
