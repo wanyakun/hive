@@ -2555,10 +2555,14 @@ impl WorkspaceApp {
                 cx.notify();
             }
             other => {
-                self.settings_open = false;
-                self.quick_commands_open = false;
-                self.nav_rail = other;
-                self.left_collapsed = false;
+                if !self.settings_open && !self.left_collapsed && self.nav_rail == other {
+                    self.left_collapsed = true;
+                } else {
+                    self.settings_open = false;
+                    self.quick_commands_open = false;
+                    self.nav_rail = other;
+                    self.left_collapsed = false;
+                }
                 cx.notify();
             }
         }
@@ -9014,7 +9018,7 @@ impl WorkspaceApp {
             }
             DragSplitter::CenterSplit => {
                 let left_offset = if self.left_collapsed {
-                    0.0
+                    APP_RAIL_WIDTH
                 } else {
                     APP_RAIL_WIDTH + self.left_width
                 };
@@ -9368,36 +9372,74 @@ impl Render for WorkspaceApp {
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
-                // Left Column (starts at y = 0, full-height 1px border on right with zero gap)
-                .when(!self.left_collapsed, |this| {
-                    this.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .w(px(left_col_total_w))
-                            .min_w(px(APP_RAIL_WIDTH + 220.0))
-                            .h_full()
-                            .min_h_0()
-                            .bg(p.bg_sidebar)
-                            .border_r_1()
-                            .border_color(if self.dragging_splitter == Some(DragSplitter::Left) {
-                                p.accent
-                            } else {
-                                p.border
-                            })
-                            .overflow_hidden()
-                            .child(self.render_left_column_header(window, cx))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .w_full()
-                                    .overflow_hidden()
-                                    .child(self.render_app_rail(window, cx))
-                                    .child(self.render_left_sidebar(window, cx)),
-                            ),
-                    )
+                // Left Column: expanded shows full header + app_rail + left_sidebar;
+                // collapsed keeps the leftmost 38px app_rail permanently visible below the 36px traffic-light cap.
+                .child(if self.left_collapsed {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w(px(APP_RAIL_WIDTH))
+                        .min_w(px(APP_RAIL_WIDTH))
+                        .h_full()
+                        .min_h_0()
+                        .bg(p.bg_sidebar)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("tb-left-rail-cap")
+                                .w(px(APP_RAIL_WIDTH))
+                                .h(px(TITLEBAR_HEIGHT))
+                                .min_h(px(TITLEBAR_HEIGHT))
+                                .bg(p.bg_sidebar)
+                                .border_b_1()
+                                .border_color(p.border)
+                                .window_control_area(gpui::WindowControlArea::Drag)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, ev: &gpui::MouseDownEvent, window, _| {
+                                        if ev.click_count == 2 {
+                                            window.zoom_window();
+                                        }
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_hidden()
+                                .child(self.render_app_rail(window, cx)),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w(px(left_col_total_w))
+                        .min_w(px(APP_RAIL_WIDTH + 220.0))
+                        .h_full()
+                        .min_h_0()
+                        .bg(p.bg_sidebar)
+                        .border_r_1()
+                        .border_color(if self.dragging_splitter == Some(DragSplitter::Left) {
+                            p.accent
+                        } else {
+                            p.border
+                        })
+                        .overflow_hidden()
+                        .child(self.render_left_column_header(window, cx))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_hidden()
+                                .child(self.render_app_rail(window, cx))
+                                .child(self.render_left_sidebar(window, cx)),
+                        )
+                        .into_any_element()
                 })
                 // Center Column (starts at y = 0: single pane OR two full-height split pane columns
                 // with independent 36px tab headers reaching y = 0!)

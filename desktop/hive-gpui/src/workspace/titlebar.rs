@@ -453,7 +453,11 @@ impl WorkspaceApp {
             .w_full()
             .h(px(TITLEBAR_HEIGHT))
             .min_h(px(TITLEBAR_HEIGHT))
-            .pl(if show_left_restore { px(76.0) } else { px(8.0) })
+            .pl(if show_left_restore {
+                px((78.0 - crate::workspace::APP_RAIL_WIDTH).max(8.0))
+            } else {
+                px(8.0)
+            })
             .pr(px(8.0))
             .bg(p.bg_sidebar)
             .border_b_1()
@@ -477,19 +481,6 @@ impl WorkspaceApp {
                             cx.listener(|app, _, _, cx| {
                                 app.left_collapsed = false;
                                 cx.notify();
-                                cx.stop_propagation();
-                            }),
-                        ))
-                        .child(titlebar_icon_btn(
-                            "tb-collapsed-settings",
-                            UiIcon::Settings,
-                            "打开设置中心",
-                            "⌘,",
-                            false,
-                            false,
-                            p,
-                            cx.listener(|app, _, _, cx| {
-                                app.open_settings(None, cx);
                                 cx.stop_propagation();
                             }),
                         )),

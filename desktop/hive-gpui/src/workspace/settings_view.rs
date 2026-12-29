@@ -488,7 +488,13 @@ impl WorkspaceApp {
                             .overflow_y_scroll()
                             .px_8()
                             .py_6()
-                            .child(div().w_full().max_w(px(680.0)).child(content_panel)),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .max_w(px(680.0))
+                                    .child(content_panel),
+                            ),
                     ),
             )
     }
@@ -553,7 +559,7 @@ impl WorkspaceApp {
         let cur_lh = self.prefs.terminal_line_height;
         let font_input = cx.default_global::<SettingsLocalState>().font_input.clone();
 
-        let mut theme_cards = div().flex().flex_wrap().gap_2p5();
+        let mut theme_cards = div().w_full().min_w_0().flex().flex_wrap().gap_2p5();
         for (idx, &tid) in ThemeId::ALL.iter().enumerate() {
             let preview = tid.resolve(gpui::WindowAppearance::Dark);
             let light_preview = tid.resolve(gpui::WindowAppearance::Light);
@@ -564,6 +570,7 @@ impl WorkspaceApp {
                     .w(px(210.0))
                     .p_2p5()
                     .rounded(px(8.0))
+                    .overflow_hidden()
                     .cursor(CursorStyle::PointingHand)
                     .bg(if active { p.accent_bg } else { p.bg_sidebar })
                     .border_1()
@@ -840,14 +847,17 @@ impl WorkspaceApp {
                     let inp_apply = inp.clone();
                     this.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_2()
                             .pt_1()
-                            .child(div().flex_1().child(inp))
+                            .child(div().flex_1().min_w_0().child(inp))
                             .child(
                                 div()
                                     .id("set-app-font-apply")
+                                    .flex_shrink_0()
                                     .px_3()
                                     .py_1()
                                     .rounded(px(6.0))
@@ -1036,6 +1046,10 @@ impl WorkspaceApp {
                 .child(
                     div()
                         .mt_1()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .truncate()
                         .p_2p5()
                         .rounded(px(6.0))
                         .bg(p.term_bg)
@@ -1174,6 +1188,9 @@ impl WorkspaceApp {
             // Quick link card pointing to unified Appearance typography settings
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1187,10 +1204,13 @@ impl WorkspaceApp {
                         div()
                             .flex()
                             .flex_col()
-                            .gap_0p5()
+                            .flex_1()
                             .min_w_0()
+                            .gap_0p5()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_size(crate::theme::ui_px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
@@ -1198,6 +1218,8 @@ impl WorkspaceApp {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_size(crate::theme::ui_px(11.0))
                                     .text_color(p.text_muted)
                                     .child(format!(
@@ -1245,7 +1267,7 @@ impl WorkspaceApp {
                         .flex_wrap()
                         .gap_2()
                         .child(
-                            div().flex().items_center().gap_1p5().children(
+                            div().flex().flex_wrap().items_center().gap_1p5().children(
                                 sleep_presets.iter().enumerate().map(|(i, &(mins, label))| {
                                     let active = cur_sleep == mins;
                                     div()
@@ -1361,6 +1383,8 @@ impl WorkspaceApp {
             let aid_toggle_expand = aid.clone();
 
             let mut card = div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .rounded(px(7.0))
@@ -1415,10 +1439,13 @@ impl WorkspaceApp {
                                         .child(
                                             div()
                                                 .flex()
+                                                .flex_wrap()
                                                 .items_center()
+                                                .min_w_0()
                                                 .gap_1p5()
                                                 .child(
                                                     div()
+                                                        .flex_shrink_0()
                                                         .text_size(crate::theme::ui_px(12.5))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(if is_enabled {
@@ -1430,6 +1457,7 @@ impl WorkspaceApp {
                                                 )
                                                 .child(
                                                     div()
+                                                        .flex_shrink_0()
                                                         .px_1()
                                                         .py(px(1.0))
                                                         .rounded(px(4.0))
@@ -1442,6 +1470,8 @@ impl WorkspaceApp {
                                                 .when_some(ag.account.clone(), |this, acc| {
                                                     this.child(
                                                         div()
+                                                            .min_w_0()
+                                                            .max_w(px(220.0))
                                                             .px_1p5()
                                                             .py(px(1.0))
                                                             .rounded(px(4.0))
@@ -1770,9 +1800,13 @@ impl WorkspaceApp {
             .child(
                 div()
                     .id("set-toggle-uninstalled-agents")
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .px_2p5()
                     .py_1p5()
                     .rounded(px(6.0))
@@ -1792,6 +1826,8 @@ impl WorkspaceApp {
                         div()
                             .flex()
                             .items_center()
+                            .flex_1()
+                            .min_w_0()
                             .gap_1p5()
                             .child(ui_icon(
                                 if show_uninstalled {
@@ -1804,6 +1840,8 @@ impl WorkspaceApp {
                             ))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(crate::theme::ui_px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.text_secondary)
@@ -1815,6 +1853,7 @@ impl WorkspaceApp {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(crate::theme::ui_px(10.5))
                             .text_color(p.text_muted)
                             .child(if show_uninstalled { "收起" } else { "展开查看" }),
@@ -1866,6 +1905,9 @@ impl WorkspaceApp {
             // 1. Auto-discovery environment summary + Rescan PATH
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1880,9 +1922,13 @@ impl WorkspaceApp {
                         div()
                             .flex()
                             .flex_col()
+                            .flex_1()
+                            .min_w_0()
                             .gap(px(2.0))
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_size(crate::theme::ui_px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
@@ -1894,6 +1940,9 @@ impl WorkspaceApp {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(SharedString::from("Menlo"))
                                     .text_size(crate::theme::ui_px(10.5))
                                     .text_color(p.text_muted)
@@ -1903,6 +1952,7 @@ impl WorkspaceApp {
                     .child(
                         div()
                             .id("set-ag-rescan")
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_1()
@@ -2085,6 +2135,8 @@ impl WorkspaceApp {
                 // System OS desktop notification controls
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -2096,6 +2148,7 @@ impl WorkspaceApp {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap_2()
                                 .child(
@@ -2299,7 +2352,10 @@ impl WorkspaceApp {
                 ))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_end()
                         .gap_2()
@@ -2395,6 +2451,9 @@ impl WorkspaceApp {
             let total = cmds.len();
             list = list.child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2431,6 +2490,7 @@ impl WorkspaceApp {
                         div()
                             .flex()
                             .items_center()
+                            .flex_shrink_0()
                             .gap_1()
                             .child(
                                 div()
@@ -2691,6 +2751,7 @@ impl WorkspaceApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(
@@ -2858,21 +2919,27 @@ impl WorkspaceApp {
             for (desc, keys) in filtered {
                 card = card.child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_3()
                         .px_3()
                         .py_2()
                         .border_b_1()
                         .border_color(p.border)
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(crate::theme::ui_px(12.0))
                                 .text_color(p.text_primary)
                                 .child(desc),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .px_2()
                                 .py(px(2.0))
                                 .rounded(px(4.0))
@@ -2894,11 +2961,15 @@ impl WorkspaceApp {
 
 fn section_header(title: &'static str, subtitle: &'static str, p: ThemePalette) -> gpui::Div {
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap_1()
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .text_size(crate::theme::ui_px(15.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text_primary)
@@ -2906,6 +2977,9 @@ fn section_header(title: &'static str, subtitle: &'static str, p: ThemePalette) 
         )
         .child(
             div()
+                .w_full()
+                .min_w_0()
+                .line_height(px(18.0))
                 .text_size(crate::theme::ui_px(12.0))
                 .text_color(p.text_muted)
                 .child(subtitle),
@@ -2914,6 +2988,9 @@ fn section_header(title: &'static str, subtitle: &'static str, p: ThemePalette) 
 
 fn settings_card(title: &'static str, desc: &'static str, p: ThemePalette) -> gpui::Div {
     div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap_2p5()
@@ -2924,11 +3001,15 @@ fn settings_card(title: &'static str, desc: &'static str, p: ThemePalette) -> gp
         .border_color(p.border)
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_0p5()
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(crate::theme::ui_px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_primary)
@@ -2936,6 +3017,9 @@ fn settings_card(title: &'static str, desc: &'static str, p: ThemePalette) -> gp
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .line_height(px(18.0))
                         .text_size(crate::theme::ui_px(12.0))
                         .text_color(p.text_muted)
                         .child(desc),
@@ -2953,6 +3037,9 @@ fn setting_toggle_row(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
         .items_center()
         .justify_between()
@@ -2969,9 +3056,13 @@ fn setting_toggle_row(
             div()
                 .flex()
                 .flex_col()
+                .flex_1()
+                .min_w_0()
                 .gap_0p5()
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(crate::theme::ui_px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_primary)
@@ -2979,6 +3070,9 @@ fn setting_toggle_row(
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .line_height(px(18.0))
                         .text_size(crate::theme::ui_px(12.0))
                         .text_color(p.text_muted)
                         .child(desc),
@@ -2986,6 +3080,7 @@ fn setting_toggle_row(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .px_2()
                 .py(px(3.0))
                 .rounded(px(999.0))
@@ -3044,6 +3139,8 @@ fn threshold_row(
     on_inc: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .items_center()
         .justify_between()
@@ -3053,6 +3150,8 @@ fn threshold_row(
         .border_color(p.border)
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .text_size(crate::theme::ui_px(11.5))
                 .text_color(p.text_primary)
                 .child(label),
@@ -3061,6 +3160,7 @@ fn threshold_row(
             div()
                 .flex()
                 .items_center()
+                .flex_shrink_0()
                 .gap_1p5()
                 .child(
                     div()
@@ -3112,6 +3212,9 @@ fn mcp_status_row(
     p: ThemePalette,
 ) -> impl IntoElement {
     div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
         .items_center()
         .justify_between()
@@ -3125,6 +3228,7 @@ fn mcp_status_row(
             div()
                 .flex()
                 .flex_col()
+                .flex_1()
                 .min_w_0()
                 .gap_0p5()
                 .child(
@@ -3145,6 +3249,7 @@ fn mcp_status_row(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .px_2()
                 .py(px(2.0))
                 .rounded(px(999.0))

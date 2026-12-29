@@ -15,9 +15,11 @@ impl WorkspaceApp {
     ) -> impl IntoElement {
         let p = self.palette;
         let active_mode = if self.settings_open {
-            NavRailMode::Settings
+            Some(NavRailMode::Settings)
+        } else if self.left_collapsed {
+            None
         } else {
-            self.nav_rail
+            Some(self.nav_rail)
         };
 
         let inbox_badge_count = self.compute_inbox_badge_count();
@@ -47,7 +49,7 @@ impl WorkspaceApp {
                         UiIcon::FolderTree,
                         "工作区",
                         "⌘1",
-                        active_mode == NavRailMode::Workspace,
+                        active_mode == Some(NavRailMode::Workspace),
                         0,
                         p,
                         cx.listener(|app, _, _, cx| {
@@ -59,7 +61,7 @@ impl WorkspaceApp {
                         UiIcon::Bell,
                         "活动与通知",
                         "⌘2",
-                        active_mode == NavRailMode::Inbox,
+                        active_mode == Some(NavRailMode::Inbox),
                         inbox_badge_count,
                         p,
                         cx.listener(|app, _, _, cx| {
@@ -79,7 +81,7 @@ impl WorkspaceApp {
                         UiIcon::Settings,
                         "设置",
                         "⌘,",
-                        active_mode == NavRailMode::Settings,
+                        active_mode == Some(NavRailMode::Settings),
                         0,
                         p,
                         cx.listener(|app, _, _, cx| {

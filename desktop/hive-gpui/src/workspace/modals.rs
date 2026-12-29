@@ -588,12 +588,14 @@ impl WorkspaceApp {
                                         .flex()
                                         .items_center()
                                         .gap_2()
+                                        .flex_1()
                                         .min_w_0()
                                         .child(
                                             div()
                                                 .px_1p5()
                                                 .py(px(1.0))
                                                 .rounded(px(4.0))
+                                                .flex_shrink_0()
                                                 .bg(p.bg_sidebar)
                                                 .text_size(crate::theme::ui_px(9.5))
                                                 .text_color(p.accent)
@@ -601,6 +603,7 @@ impl WorkspaceApp {
                                         )
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .text_size(crate::theme::ui_px(12.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(p.text_primary)
@@ -610,6 +613,8 @@ impl WorkspaceApp {
                                 )
                                 .child(
                                     div()
+                                        .max_w(px(200.0))
+                                        .flex_shrink_0()
                                         .text_size(crate::theme::ui_px(10.5))
                                         .text_color(p.text_muted)
                                         .truncate()
@@ -821,6 +826,8 @@ impl WorkspaceApp {
                             div()
                                 .id("cp-tab-standard")
                                 .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .px_2p5()
                                 .py_1p5()
                                 .rounded(px(7.0))
@@ -870,6 +877,8 @@ impl WorkspaceApp {
                             div()
                                 .id("cp-tab-worktree")
                                 .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .px_2p5()
                                 .py_1p5()
                                 .rounded(px(7.0))
@@ -972,6 +981,9 @@ impl WorkspaceApp {
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(crate::theme::ui_px(11.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(p.text_primary)
@@ -986,6 +998,7 @@ impl WorkspaceApp {
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
+                                        .flex_shrink_0()
                                         .child(
                                             div()
                                                 .id("wt-browse-src")
@@ -1170,12 +1183,14 @@ impl WorkspaceApp {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .child(
                                     div()
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
                                         .gap_1p5()
                                         .child(
@@ -1691,6 +1706,8 @@ impl WorkspaceApp {
                                                             div()
                                                                 .px_1()
                                                                 .rounded(px(3.0))
+                                                                .max_w(px(130.0))
+                                                                .truncate()
                                                                 .bg(p.bg_elevated)
                                                                 .text_size(crate::theme::ui_px(9.0))
                                                                 .text_color(p.text_muted)
@@ -1728,6 +1745,8 @@ impl WorkspaceApp {
                                                             .px_1p5()
                                                             .py(px(2.0))
                                                             .rounded(px(4.0))
+                                                            .max_w(px(165.0))
+                                                            .truncate()
                                                             .cursor(CursorStyle::PointingHand)
                                                             .bg(if picking {
                                                                 p.accent_bg
@@ -2044,6 +2063,8 @@ impl WorkspaceApp {
                         .when(!wt_status_note.is_empty(), |this| {
                             this.child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_size(crate::theme::ui_px(10.5))
                                     .text_color(p.text_muted)
                                     .child(wt_status_note.clone()),
@@ -2052,6 +2073,8 @@ impl WorkspaceApp {
                         .when(!wt_error_note.is_empty(), |this| {
                             this.child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .px_2p5()
                                     .py_1p5()
                                     .rounded(px(6.0))
@@ -2585,13 +2608,20 @@ impl WorkspaceApp {
                                 .pt_2()
                                 .flex()
                                 .items_center()
+                                .min_w_0()
                                 .gap_1p5()
                                 .text_size(crate::theme::ui_px(11.0))
                                 .text_color(p.text_muted)
                                 .child(ui_icon(UiIcon::Folders, 12.0, p.accent))
-                                .child("创建后将自动归入项目组:")
                                 .child(
                                     div()
+                                        .flex_shrink_0()
+                                        .child("创建后将自动归入项目组:"),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
                                         .px_1p5()
                                         .py(px(1.0))
                                         .rounded(px(4.0))
@@ -2839,6 +2869,7 @@ impl WorkspaceApp {
                     .border_1()
                     .border_color(p.border_strong)
                     .shadow_lg()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -2846,6 +2877,8 @@ impl WorkspaceApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(crate::theme::ui_px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text_primary)
@@ -2857,28 +2890,26 @@ impl WorkspaceApp {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .items_baseline()
+                            .w_full()
+                            .min_w_0()
                             .text_size(crate::theme::ui_px(13.0))
                             .line_height(px(20.0))
                             .text_color(p.text_secondary)
-                            .child("将 ")
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(proj_name),
-                            )
                             .child(if has_wt && do_clean {
-                                " 从 Hive 中移除，并同时清理下方本地 Git Worktree 目录"
+                                format!(
+                                    "将「{proj_name}」从 Hive 中移除，并同时清理下方本地 Git Worktree 目录。"
+                                )
                             } else {
-                                " 从 Hive 中移除，文件仍保留在你的磁盘上"
+                                format!(
+                                    "将「{proj_name}」从 Hive 中移除，文件仍保留在你的磁盘上。"
+                                )
                             }),
                     )
                     .when(open_terms > 0, |this| {
                         this.child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_size(crate::theme::ui_px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_primary)
@@ -2886,10 +2917,12 @@ impl WorkspaceApp {
                         )
                     })
                     .when(has_wt, |this| {
-                        let mut pills = div().flex().flex_wrap().gap_1();
+                        let mut pills = div().w_full().min_w_0().flex().flex_wrap().gap_1();
                         for ent in info.entries.iter().take(12) {
                             pills = pills.child(
                                 div()
+                                    .max_w_full()
+                                    .truncate()
                                     .px_1p5()
                                     .py(px(1.5))
                                     .rounded(px(4.0))
@@ -2916,6 +2949,9 @@ impl WorkspaceApp {
                         }
                         this.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .p_2p5()
                                 .rounded(px(8.0))
                                 .bg(p.bg_sidebar)
@@ -2927,6 +2963,8 @@ impl WorkspaceApp {
                                 .child(
                                     div()
                                         .id("del-proj-toggle-wt")
+                                        .w_full()
+                                        .min_w_0()
                                         .flex()
                                         .items_start()
                                         .gap_2()
@@ -2977,9 +3015,14 @@ impl WorkspaceApp {
                                             div()
                                                 .flex()
                                                 .flex_col()
+                                                .flex_1()
+                                                .min_w_0()
                                                 .gap_0p5()
                                                 .child(
                                                     div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .line_height(px(16.0))
                                                         .text_size(crate::theme::ui_px(12.0))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(if do_clean {
@@ -2994,6 +3037,9 @@ impl WorkspaceApp {
                                                 )
                                                 .child(
                                                     div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .line_height(px(16.0))
                                                         .text_size(crate::theme::ui_px(10.5))
                                                         .text_color(p.text_muted)
                                                         .child("仅删除 Linked Worktree 目录并执行 git worktree prune，源主仓库与分支安全保留"),
@@ -3004,6 +3050,9 @@ impl WorkspaceApp {
                                 .when(dirty_cnt > 0, |w| {
                                     w.child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .line_height(px(16.0))
                                             .text_size(crate::theme::ui_px(11.0))
                                             .text_color(p.warning)
                                             .child(format!(
@@ -3083,12 +3132,16 @@ impl WorkspaceApp {
                     .border_1()
                     .border_color(p.border_strong)
                     .shadow_lg()
+                    .overflow_hidden()
+                    .occlude()
                     .flex()
                     .flex_col()
                     .gap_3()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(crate::theme::ui_px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text_primary)
@@ -3096,20 +3149,14 @@ impl WorkspaceApp {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .items_baseline()
+                            .w_full()
+                            .min_w_0()
                             .text_size(crate::theme::ui_px(13.0))
                             .line_height(px(20.0))
                             .text_color(p.text_secondary)
-                            .child("此操作仅移除项目组 ")
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(gname),
-                            )
-                            .child("，组内项目仍会保留在主目录列表中"),
+                            .child(format!(
+                                "此操作仅移除项目组「{gname}」，组内项目仍会保留在主目录列表中。"
+                            )),
                     )
                     .child(
                         div()
@@ -3210,6 +3257,8 @@ impl WorkspaceApp {
                                 div()
                                     .id("ns-mode-solo")
                                     .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .p_2()
                                     .rounded(px(7.0))
                                     .cursor(CursorStyle::PointingHand)
@@ -3250,6 +3299,8 @@ impl WorkspaceApp {
                                 div()
                                     .id("ns-mode-team")
                                     .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .p_2()
                                     .rounded(px(7.0))
                                     .cursor(CursorStyle::PointingHand)
@@ -3290,6 +3341,9 @@ impl WorkspaceApp {
                     .child(field_label("项目目录", p))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap_1p5()
@@ -3304,6 +3358,8 @@ impl WorkspaceApp {
                             .child(ui_icon(UiIcon::Folder, 13.0, p.text_muted))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .font_family(SharedString::from("Menlo"))
                                     .text_size(crate::theme::ui_px(11.5))
                                     .text_color(p.text_secondary)
@@ -3607,6 +3663,8 @@ impl WorkspaceApp {
                                             div()
                                                 .px_1()
                                                 .rounded(px(3.0))
+                                                .max_w(px(140.0))
+                                                .truncate()
                                                 .bg(p.bg_elevated)
                                                 .text_size(crate::theme::ui_px(9.5))
                                                 .text_color(if is_git {
@@ -3695,6 +3753,7 @@ impl WorkspaceApp {
                                     div()
                                         .w(px(14.0))
                                         .h(px(14.0))
+                                        .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -3716,6 +3775,8 @@ impl WorkspaceApp {
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_size(crate::theme::ui_px(11.0))
                                         .text_color(p.text_primary)
                                         .child("大版本隔离开发：对勾选子仓库批量切分支或建联动 Worktree"),
@@ -3949,7 +4010,7 @@ impl WorkspaceApp {
                     .child(name_in.clone())
                     .child(field_label("角色职责 (Role)", p))
                     .child(
-                        div().flex().gap_1p5().children(
+                        div().flex().flex_wrap().gap_1p5().children(
                             ["worker", "verifier", "monitor"]
                                 .into_iter()
                                 .enumerate()
@@ -4037,7 +4098,7 @@ impl WorkspaceApp {
                     )
                     .child(field_label("工作区模式 (按需可选 Worktree)", p))
                     .child(
-                        div().flex().gap_1p5().children(
+                        div().flex().flex_wrap().gap_1p5().children(
                             ["inherit", "readonly", "external", "worktree"]
                                 .into_iter()
                                 .enumerate()
@@ -4453,6 +4514,7 @@ impl WorkspaceApp {
                     .border_1()
                     .border_color(p.border_strong)
                     .shadow_lg()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -4460,6 +4522,8 @@ impl WorkspaceApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(crate::theme::ui_px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text_primary)
@@ -4471,20 +4535,14 @@ impl WorkspaceApp {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .items_baseline()
+                            .w_full()
+                            .min_w_0()
                             .text_size(crate::theme::ui_px(13.0))
                             .line_height(px(20.0))
                             .text_color(p.text_secondary)
-                            .child("确认从当前会话中移除角色 ")
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(format!("@{mname}")),
-                            )
-                            .child(" 吗？不会删除项目源码目录。"),
+                            .child(format!(
+                                "确认从当前会话中移除角色 @{mname} 吗？不会删除项目源码目录。"
+                            )),
                     )
                     .child(
                         div()
@@ -4554,6 +4612,7 @@ impl WorkspaceApp {
                     .border_1()
                     .border_color(p.border_strong)
                     .shadow_lg()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -4561,6 +4620,8 @@ impl WorkspaceApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(crate::theme::ui_px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text_primary)
@@ -4568,20 +4629,14 @@ impl WorkspaceApp {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .items_baseline()
+                            .w_full()
+                            .min_w_0()
                             .text_size(crate::theme::ui_px(13.0))
                             .line_height(px(20.0))
                             .text_color(p.text_secondary)
-                            .child("确认关闭并移除智能体会话 ")
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(tname),
-                            )
-                            .child(" 吗？其正在运行的终端进程将被终止（历史对话记录仍可从智能体会话历史中恢复）。"),
+                            .child(format!(
+                                "确认关闭并移除智能体会话「{tname}」吗？其正在运行的终端进程将被终止（历史对话记录仍可从智能体会话历史中恢复）。"
+                            )),
                     )
                     .child(
                         div()
@@ -4653,6 +4708,7 @@ impl WorkspaceApp {
                     .border_1()
                     .border_color(p.border_strong)
                     .shadow_lg()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -4660,6 +4716,8 @@ impl WorkspaceApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(crate::theme::ui_px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text_primary)
@@ -4671,23 +4729,15 @@ impl WorkspaceApp {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .items_baseline()
+                            .w_full()
+                            .min_w_0()
                             .text_size(crate::theme::ui_px(13.0))
                             .line_height(px(20.0))
                             .text_color(p.text_secondary)
-                            .child("确认将 ")
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(target_name),
-                            )
                             .child(if dir_flag {
-                                " 及其内部全部文件移至系统废纸篓吗？"
+                                format!("确认将「{target_name}」及其内部全部文件移至系统废纸篓吗？")
                             } else {
-                                " 移至系统废纸篓吗？"
+                                format!("确认将「{target_name}」移至系统废纸篓吗？")
                             }),
                     )
                     .child(
@@ -4751,6 +4801,7 @@ impl WorkspaceApp {
                     .border_1()
                     .border_color(p.border_strong)
                     .shadow_lg()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -4758,6 +4809,8 @@ impl WorkspaceApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(crate::theme::ui_px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text_primary)
@@ -4765,20 +4818,12 @@ impl WorkspaceApp {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .items_baseline()
+                            .w_full()
+                            .min_w_0()
                             .text_size(crate::theme::ui_px(13.0))
                             .line_height(px(20.0))
                             .text_color(p.text_secondary)
-                            .child("确认删除快捷命令 ")
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(lbl),
-                            )
-                            .child(" 吗？"),
+                            .child(format!("确认删除快捷命令「{lbl}」吗？")),
                     )
                     .child(
                         div()
@@ -4850,6 +4895,7 @@ impl WorkspaceApp {
                     .border_1()
                     .border_color(p.border_strong)
                     .shadow_lg()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -4857,6 +4903,8 @@ impl WorkspaceApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(crate::theme::ui_px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text_primary)
@@ -4864,24 +4912,20 @@ impl WorkspaceApp {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .items_baseline()
+                            .w_full()
+                            .min_w_0()
                             .text_size(crate::theme::ui_px(13.0))
                             .line_height(px(20.0))
                             .text_color(p.text_secondary)
-                            .child("确认删除 Hive 会话 ")
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(sname.clone()),
-                            )
-                            .child(" 吗？此操作不会删除您的项目目录或外部工作树文件。"),
+                            .child(format!(
+                                "确认删除 Hive 会话「{sname}」吗？此操作不会删除您的项目目录或外部工作树文件。"
+                            )),
                     )
                     .when(open_terms > 0, |this| {
                         this.child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_size(crate::theme::ui_px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_primary)
@@ -4978,13 +5022,14 @@ impl WorkspaceApp {
             }
 
             Some(ModalState::ConfirmQuitCompletely) => div()
-                .w(px(330.0))
+                .w(px(350.0))
                 .p_5()
                 .rounded(px(16.0))
                 .bg(p.bg_elevated)
                 .border_1()
                 .border_color(p.border_strong)
                 .shadow_lg()
+                .overflow_hidden()
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .flex()
@@ -5003,6 +5048,8 @@ impl WorkspaceApp {
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(crate::theme::ui_px(14.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(p.text_primary)
@@ -5010,6 +5057,9 @@ impl WorkspaceApp {
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .line_height(px(18.0))
                         .text_size(crate::theme::ui_px(12.0))
                         .text_color(p.text_secondary)
                         .child("Hive 会关闭所有终端标签页并停止其会话（包括在终端中运行的智能体），然后退出。普通退出会保留这些会话，以便 Hive 下次启动时重新连接。远程主机上的终端会话可能会在远程继续运行。未保存的终端工作将丢失，关闭的标签页在下次启动时不会恢复。\n此操作不可撤销"),
@@ -5106,6 +5156,9 @@ impl WorkspaceApp {
                         .child(field_label("目标目录", p))
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
                                 .px_2()
                                 .py_1()
                                 .rounded(px(5.0))
@@ -5209,6 +5262,9 @@ impl WorkspaceApp {
                         .child(field_label("当前相对路径", p))
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
                                 .px_2()
                                 .py_1()
                                 .rounded(px(5.0))
@@ -5379,12 +5435,16 @@ fn modal_shell(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .px_3()
                 .py_2()
                 .border_b_1()
                 .border_color(p.border)
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_size(crate::theme::ui_px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_primary)
@@ -5393,6 +5453,7 @@ fn modal_shell(
                 .child(
                     div()
                         .id("modal-close-x")
+                        .flex_shrink_0()
                         .px_1p5()
                         .rounded(px(4.0))
                         .cursor(CursorStyle::PointingHand)
