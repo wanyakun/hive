@@ -434,10 +434,14 @@ impl WorkspaceApp {
 
     pub fn render_modal_overlay(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.palette;
+        let win_h = f32::from(window.viewport_size().height).max(480.0);
+        let backdrop_pt = (win_h * 0.06).clamp(24.0, 64.0);
+        let modal_body_max_h = (win_h - backdrop_pt - 136.0).clamp(260.0, 740.0);
+        let cp_with_tabs_body_max_h = (modal_body_max_h - 62.0).max(220.0);
 
         // Live-sync sub-folder / child Git repo candidates in unified CreateProject modal
         // whenever the user changes the directory or toggles `init_git`.
@@ -772,10 +776,11 @@ impl WorkspaceApp {
                     .flex_col()
                     .gap_2()
                     .p_3()
-                    .max_h(px(580.0))
+                    .max_h(px(cp_with_tabs_body_max_h))
                     .overflow_y_scroll();
 
-                // Top mode switcher: Standard project creation/import vs Branch-based Git Worktree
+                // Top mode switcher pinned above the single scroll container:
+                // Standard project creation/import vs Branch-based Git Worktree
                 let default_src_for_switch = import_dir_owned
                     .clone()
                     .or_else(|| {
@@ -787,11 +792,15 @@ impl WorkspaceApp {
                     });
                 let parent_for_wt_switch = parent_in.clone();
                 let name_for_wt_switch = name_in.clone();
-                body = body.child(
-                    div()
-                        .flex()
-                        .flex_shrink_0()
-                        .gap_2()
+                let mode_tabs = div()
+                    .px_3()
+                    .pt_2p5()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_shrink_0()
+                    .gap_2()
                         .child(
                             div()
                                 .id("cp-tab-standard")
@@ -916,8 +925,7 @@ impl WorkspaceApp {
                                         .text_color(p.text_muted)
                                         .child("单仓/多仓按本地或远端分支建独立工作树"),
                                 ),
-                        ),
-                );
+                        );
 
                 if is_wt_mode {
                     let field_h = crate::theme::ui_input_h();
@@ -931,6 +939,7 @@ impl WorkspaceApp {
 
                     // 1. Source repositories picker (reuse existing project / browse dir / append repo)
                     let mut src_box = div()
+                        .flex_shrink_0()
                         .p_2p5()
                         .rounded(px(8.0))
                         .bg(p.bg_sidebar)
@@ -1133,6 +1142,7 @@ impl WorkspaceApp {
 
                     // 2. Branch action mode & Target Branch input (+ optional remote Fetch)
                     let mut branch_box = div()
+                        .flex_shrink_0()
                         .p_2p5()
                         .rounded(px(8.0))
                         .bg(p.bg_sidebar)
@@ -1466,6 +1476,7 @@ impl WorkspaceApp {
                     // 4. Per-repo list with customizable base ref (defaults to source repo's branch)
                     if !wt_rows.is_empty() {
                         let mut repo_box = div()
+                            .flex_shrink_0()
                             .p_2p5()
                             .rounded(px(8.0))
                             .bg(p.bg_sidebar)
@@ -1543,12 +1554,10 @@ impl WorkspaceApp {
                             );
 
                         let mut list_col = div()
-                            .id("wt-repo-list-scroll")
+                            .id("wt-repo-list")
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .max_h(px(210.0))
-                            .overflow_y_scroll();
+                            .gap_1();
 
                         for (ri, row) in wt_rows.iter().enumerate() {
                             let is_sel = row.selected;
@@ -2146,11 +2155,10 @@ impl WorkspaceApp {
 
                         if !dir_candidates.is_empty() {
                             let mut cand_list = div()
-                                .id("cp-parent-cand-scroll")
+                                .id("cp-parent-cand")
                                 .flex()
                                 .flex_col()
-                                .max_h(px(96.0))
-                                .overflow_y_scroll()
+                                .flex_shrink_0()
                                 .rounded(px(6.0))
                                 .bg(p.bg_sidebar)
                                 .border_1()
@@ -2252,6 +2260,7 @@ impl WorkspaceApp {
 
                         let mut sub_box = div()
                             .mt_1()
+                            .flex_shrink_0()
                             .p_2p5()
                             .rounded(px(8.0))
                             .bg(p.bg_sidebar)
@@ -2410,12 +2419,10 @@ impl WorkspaceApp {
                         }
 
                         let mut rows_col = div()
-                            .id("cp-sub-list-scroll")
+                            .id("cp-sub-list")
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .max_h(px(176.0))
-                            .overflow_y_scroll();
+                            .gap_1();
 
                         for (si, item) in all_entries.iter().enumerate() {
                             if !filter_q.is_empty()
@@ -2552,12 +2559,14 @@ impl WorkspaceApp {
                 };
                 let modal_w = if is_wt_mode { 620.0 } else { 520.0 };
 
+                let cp_content = div().flex().flex_col().child(mode_tabs).child(body);
+
                 modal_shell(
                     modal_title,
                     modal_w,
                     p,
                     cx,
-                    body,
+                    cp_content,
                     div()
                         .id("cp-submit")
                         .px_3()
@@ -2974,7 +2983,7 @@ impl WorkspaceApp {
                     .flex_col()
                     .gap_2p5()
                     .p_3()
-                    .max_h(px(540.0))
+                    .max_h(px(modal_body_max_h))
                     .overflow_y_scroll()
                     // 1. Session Mode Switcher: Solo (Default) vs Team Collaboration
                     .child(field_label("会话模式", p))
@@ -3293,12 +3302,10 @@ impl WorkspaceApp {
                         );
 
                     let mut rows_col = div()
-                        .id("ns-sub-list-scroll")
+                        .id("ns-sub-list")
                         .flex()
                         .flex_col()
-                        .gap_1()
-                        .max_h(px(160.0))
-                        .overflow_y_scroll();
+                        .gap_1();
 
                     for (si, item) in sub_list.iter().enumerate() {
                         let is_sel = item.selected;
@@ -3717,10 +3724,13 @@ impl WorkspaceApp {
                 let ext_in_for_tab = ext_in.clone();
 
                 let body = div()
+                    .id("aw-body-scroll")
                     .flex()
                     .flex_col()
                     .gap_2()
                     .p_3()
+                    .max_h(px(modal_body_max_h))
+                    .overflow_y_scroll()
                     .child(field_label("角色名称", p))
                     .child(name_in.clone())
                     .child(field_label("角色职责 (Role)", p))
@@ -3873,11 +3883,10 @@ impl WorkspaceApp {
 
                         if !dir_candidates.is_empty() {
                             let mut cand_list = div()
-                                .id("aw-ext-cand-scroll")
+                                .id("aw-ext-cand")
                                 .flex()
                                 .flex_col()
-                                .max_h(px(138.0))
-                                .overflow_y_scroll()
+                                .flex_shrink_0()
                                 .rounded(px(6.0))
                                 .bg(p.bg_sidebar)
                                 .border_1()
@@ -4607,7 +4616,8 @@ impl WorkspaceApp {
             .flex()
             .items_start()
             .justify_center()
-            .pt(px(72.0))
+            .pt(px(backdrop_pt))
+            .pb(px(24.0))
             .bg(rgba(0x00000077))
             .occlude()
             .on_mouse_down(
