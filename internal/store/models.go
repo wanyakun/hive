@@ -17,14 +17,27 @@ var (
 	ErrInvalidCheckin   = errors.New("invalid checkin token or native session binding")
 	ErrPermissionDenied = errors.New("permission denied")
 	ErrPatchGateFailed  = errors.New("patch gate check failed")
+	ErrInvalidPlanDAG   = errors.New("invalid plan DAG")
+	ErrTriggerNotFound  = errors.New("session trigger not found")
 )
 
+type DecisionOption struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+	Recommended bool   `json:"recommended,omitempty"`
+}
+
 type PlanThread struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Owner   string `json:"owner,omitempty"`
-	Status  string `json:"status"` // pending | in_progress | done | blocked
-	Summary string `json:"summary,omitempty"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Owner       string   `json:"owner,omitempty"`
+	Status      string   `json:"status"` // pending | in_progress | done | blocked
+	Summary     string   `json:"summary,omitempty"`
+	Deps        []string `json:"deps,omitempty"`
+	Deliverable string   `json:"deliverable,omitempty"`
+	CommitSHA   string   `json:"commit_sha,omitempty"`
+	PostSeq     int      `json:"post_seq,omitempty"`
 }
 
 type PlanSpec struct {
@@ -87,6 +100,12 @@ func (s Session) IsSolo() bool {
 	return strings.EqualFold(strings.TrimSpace(s.Mode), "solo")
 }
 
+// IsWritingOrResearch reports whether this session runs in document-centric writing or research mode.
+func (s Session) IsWritingOrResearch() bool {
+	m := strings.ToLower(strings.TrimSpace(s.Mode))
+	return m == "writing" || m == "research"
+}
+
 // EffectiveExtraDirs returns deduplicated extra sub-repository directories attached to this session.
 func (s Session) EffectiveExtraDirs(excludeDir string) []string {
 	excl := strings.TrimRight(strings.TrimSpace(excludeDir), "/")
@@ -131,21 +150,31 @@ type Member struct {
 	LastHeartbeatAt int64  `json:"last_heartbeat_at"`
 	CreatedAt       int64  `json:"created_at"`
 	LiveTerminals   int    `json:"live_terminals,omitempty"`
+	PrimaryRepo     string `json:"primary_repo,omitempty"`
+	RemotePeer      string `json:"remote_peer,omitempty"`
 }
 
 type BoardPost struct {
-	SessionID   string   `json:"session_id"`
-	Seq         int      `json:"seq"`
-	Author      string   `json:"author"`
-	Mentions    []string `json:"mentions"`
-	Type        string   `json:"type"`
-	Title       string   `json:"title"`
-	Body        string   `json:"body"`
-	Verdict     string   `json:"verdict"`
-	CommitSHA   string   `json:"commit_sha"`
-	LockAfter   string   `json:"lock_after"`
-	ReviewRound int      `json:"review_round"`
-	CreatedAt   int64    `json:"created_at"`
+	SessionID       string            `json:"session_id"`
+	Seq             int               `json:"seq"`
+	Author          string            `json:"author"`
+	Mentions        []string          `json:"mentions"`
+	Type            string            `json:"type"`
+	Title           string            `json:"title"`
+	Body            string            `json:"body"`
+	Verdict         string            `json:"verdict"`
+	CommitSHA       string            `json:"commit_sha"`
+	LockAfter       string            `json:"lock_after"`
+	ReviewRound     int               `json:"review_round"`
+	CreatedAt       int64             `json:"created_at"`
+	LockRepo        string            `json:"lock_repo,omitempty"`
+	Commits         map[string]string `json:"commits,omitempty"`
+	Silent          bool              `json:"silent,omitempty"`
+	Ask             string            `json:"ask,omitempty"`
+	Options         []DecisionOption  `json:"options,omitempty"`
+	AnsweredOption  string            `json:"answered_option,omitempty"`
+	AnsweredBySeq   int               `json:"answered_by_seq,omitempty"`
+	UntrustedSource string            `json:"untrusted_source,omitempty"`
 }
 
 type WriteLease struct {
@@ -185,9 +214,30 @@ type TurnEvent struct {
 	CreatedAt  int64  `json:"created_at"`
 }
 
+type Trigger struct {
+	ID            string `json:"id"`
+	SessionID     string `json:"session_id"`
+	Kind          string `json:"kind"` // condition | cron
+	Name          string `json:"name,omitempty"`
+	Expr          string `json:"expr"`
+	IntervalSecs  int    `json:"interval_secs"`
+	TimeoutSecs   int    `json:"timeout_secs,omitempty"`
+	WakeMember    string `json:"wake_member"`
+	WakePrompt    string `json:"wake_prompt,omitempty"`
+	MaxRuns       int    `json:"max_runs"`
+	RunCount      int    `json:"run_count"`
+	Status        string `json:"status"` // active | fired | expired | cancelled
+	LastCheckedAt int64  `json:"last_checked_at,omitempty"`
+	NextCheckAt   int64  `json:"next_check_at,omitempty"`
+	ExpiresAt     int64  `json:"expires_at,omitempty"`
+	LastResult    string `json:"last_result,omitempty"`
+	CreatedAt     int64  `json:"created_at"`
+}
+
 type SessionStatus struct {
-	Session     Session     `json:"session"`
-	Lease       WriteLease  `json:"lease"`
-	Members     []Member    `json:"members"`
-	RecentPosts []BoardPost `json:"recent_posts"`
+	Session     Session      `json:"session"`
+	Lease       WriteLease   `json:"lease"`
+	Leases      []WriteLease `json:"leases,omitempty"`
+	Members     []Member     `json:"members"`
+	RecentPosts []BoardPost  `json:"recent_posts"`
 }

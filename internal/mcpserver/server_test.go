@@ -203,3 +203,142 @@ func TestMCPToolsAndFourLayerAntiCrossTalk(t *testing.T) {
 	_ = wInW.Close()
 	<-wDone
 }
+
+func TestMCPExtendedToolsDAGSilentDecisionAndMultiRepo(t *testing.T) {
+	cli, repo, sA, _ := setupDaemonForMCP(t)
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	coordSrv := New(cli, Options{DefaultWorkDir: repo})
+	done := make(chan error, 1)
+	go func() { done <- coordSrv.Serve(ctx, inR, outW) }()
+	br := bufio.NewReader(outR)
+
+	// 1. Spawn a worker using new primary_repo, peer, and acp driver params.
+	spawnResp := sendRPC(t, inW, br, map[string]any{
+		"jsonrpc": "2.0", "id": 20, "method": "tools/call",
+		"params": map[string]any{
+			"name": "hive_worker_spawn",
+			"arguments": map[string]any{
+				"session_id":   sA.Session.ID,
+				"agent":        "coord",
+				"name":         "acp-worker",
+				"role":         "worker",
+				"driver":       "acp",
+				"workspace":    "readonly",
+				"primary_repo": repo,
+				"peer":         "remote-node-1",
+				"brief":        "execute t2 after t1",
+			},
+		},
+	})
+	if spawnResp["result"].(map[string]any)["isError"].(bool) {
+		t.Fatalf("hive_worker_spawn with acp/peer failed: %+v", spawnResp)
+	}
+
+	// 2. Reject cyclic plan via hive_plan_update.
+	badPlan := sendRPC(t, inW, br, map[string]any{
+		"jsonrpc": "2.0", "id": 21, "method": "tools/call",
+		"params": map[string]any{
+			"name": "hive_plan_update",
+			"arguments": map[string]any{
+				"session_id": sA.Session.ID,
+				"agent":      "coord",
+				"goal_title": "bad cycle",
+				"threads": []map[string]any{
+					{"id": "a", "name": "A", "status": "pending", "deps": []string{"b"}},
+					{"id": "b", "name": "B", "status": "pending", "deps": []string{"a"}},
+				},
+			},
+		},
+	})
+	if !badPlan["result"].(map[string]any)["isError"].(bool) {
+		t.Fatalf("expected cyclic hive_plan_update to return isError=true, got %+v", badPlan)
+	}
+
+	// 3. Valid plan with deps & deliverable.
+	goodPlan := sendRPC(t, inW, br, map[string]any{
+		"jsonrpc": "2.0", "id": 22, "method": "tools/call",
+		"params": map[string]any{
+			"name": "hive_plan_update",
+			"arguments": map[string]any{
+				"session_id": sA.Session.ID,
+				"agent":      "coord",
+				"goal_title": "DAG Plan",
+				"threads": []map[string]any{
+					{"id": "t1", "name": "Step 1", "owner": "gpt", "status": "in_progress", "deliverable": "README.md"},
+					{"id": "t2", "name": "Step 2", "owner": "acp-worker", "status": "pending", "deps": []string{"t1"}},
+				},
+			},
+		},
+	})
+	if goodPlan["result"].(map[string]any)["isError"].(bool) {
+		t.Fatalf("valid hive_plan_update failed: %+v", goodPlan)
+	}
+
+	// 4. Silent PROGRESS post + Decision Card post + complete_thread_id via hive_post.
+	progResp := sendRPC(t, inW, br, map[string]any{
+		"jsonrpc": "2.0", "id": 23, "method": "tools/call",
+		"params": map[string]any{
+			"name": "hive_post",
+			"arguments": map[string]any{
+				"session_id": sA.Session.ID,
+				"agent":      "coord",
+				"type":       "PROGRESS",
+				"title":      "进度 50%",
+				"body":       "静默记录",
+			},
+		},
+	})
+	progRes := progResp["result"].(map[string]any)
+	if progRes["isError"].(bool) || !strings.Contains(progRes["content"].([]any)[0].(map[string]any)["text"].(string), `"silent": true`) {
+		t.Fatalf("expected silent PROGRESS post, got %+v", progResp)
+	}
+
+	cardResp := sendRPC(t, inW, br, map[string]any{
+		"jsonrpc": "2.0", "id": 24, "method": "tools/call",
+		"params": map[string]any{
+			"name": "hive_post",
+			"arguments": map[string]any{
+				"session_id":         sA.Session.ID,
+				"agent":              "coord",
+				"type":               "QUESTION",
+				"title":              "需要决策",
+				"body":               "请选择",
+				"ask":                "是否开启灰度？",
+				"complete_thread_id": "t1",
+				"options": []map[string]any{
+					{"id": "yes", "label": "开启灰度", "recommended": true},
+					{"id": "no", "label": "暂不开启"},
+				},
+			},
+		},
+	})
+	if cardResp["result"].(map[string]any)["isError"].(bool) {
+		t.Fatalf("hive_post with decision card & complete_thread_id failed: %+v", cardResp)
+	}
+
+	// 5. hive_lock_transfer with repo_root.
+	lockResp := sendRPC(t, inW, br, map[string]any{
+		"jsonrpc": "2.0", "id": 25, "method": "tools/call",
+		"params": map[string]any{
+			"name": "hive_lock_transfer",
+			"arguments": map[string]any{
+				"session_id": sA.Session.ID,
+				"agent":      "coord",
+				"to_member":  "acp-worker",
+				"repo_root":  repo,
+				"reason":     "handoff via mcp",
+			},
+		},
+	})
+	if lockResp["result"].(map[string]any)["isError"].(bool) {
+		t.Fatalf("hive_lock_transfer with repo_root failed: %+v", lockResp)
+	}
+
+	_ = inW.Close()
+	<-done
+}

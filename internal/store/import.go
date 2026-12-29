@@ -162,16 +162,16 @@ func (s *Store) ImportSessionSnapshot(ctx context.Context, in ImportSnapshotInpu
 	if lockOwner != "" {
 		if _, err := tx.ExecContext(
 			ctx,
-			`UPDATE write_leases SET owner_member = ?, uses_main_tree = ?, holder_pid = 0, status = 'active', updated_at = ? WHERE session_id = ?`,
-			lockOwner, usesMain, nowUnix, in.SessionID,
+			`UPDATE write_leases SET owner_member = ?, uses_main_tree = ?, holder_pid = 0, status = 'active', updated_at = ? WHERE session_id = ? AND repo_root = ?`,
+			lockOwner, usesMain, nowUnix, in.SessionID, repoRoot,
 		); err != nil {
 			return nil, err
 		}
 	} else {
 		if _, err := tx.ExecContext(
 			ctx,
-			`UPDATE write_leases SET uses_main_tree = ?, updated_at = ? WHERE session_id = ?`,
-			usesMain, nowUnix, in.SessionID,
+			`UPDATE write_leases SET uses_main_tree = ?, updated_at = ? WHERE session_id = ? AND repo_root = ?`,
+			usesMain, nowUnix, in.SessionID, repoRoot,
 		); err != nil {
 			return nil, err
 		}

@@ -733,6 +733,8 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 			CreatedBy:       p.CreatedBy,
 			MaxTotalMembers: cfg.Limits.MaxTotalMembers,
 			TTLExpiresAt:    ttl,
+			PrimaryRepo:     p.PrimaryRepo,
+			RemotePeer:      p.RemotePeer,
 		})
 		if err != nil {
 			return errResp(req.ID, err)
@@ -748,17 +750,25 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 			}
 			m.WorktreePath = extPath
 			m.BranchName = br
-		} else if m.WorkspaceMode == "worktree" && worktree.IsGitRepo(sess.RepoRoot) {
-			wtPath, br, wtErr := s.createWorktreeWithSharedDirs(sess.RepoRoot, sess.ID, sess.Name, m.Name, cfg.Worktree.SharedDirs)
-			if wtErr != nil {
-				_ = s.store.RemoveMember(ctx, p.SessionID, m.Name)
-				return errResp(req.ID, wtErr)
+		} else if m.WorkspaceMode == "worktree" {
+			wtRepo := sess.RepoRoot
+			if strings.TrimSpace(m.PrimaryRepo) != "" {
+				if cand := gate.ResolveMemberRepoWorkDir(sess, m, ""); cand != "" && worktree.IsGitRepo(cand) {
+					wtRepo = cand
+				}
 			}
-			if err := s.store.SetMemberWorktree(ctx, p.SessionID, m.Name, wtPath, br); err != nil {
-				return errResp(req.ID, err)
+			if worktree.IsGitRepo(wtRepo) {
+				wtPath, br, wtErr := s.createWorktreeWithSharedDirs(wtRepo, sess.ID, sess.Name, m.Name, cfg.Worktree.SharedDirs)
+				if wtErr != nil {
+					_ = s.store.RemoveMember(ctx, p.SessionID, m.Name)
+					return errResp(req.ID, wtErr)
+				}
+				if err := s.store.SetMemberWorktree(ctx, p.SessionID, m.Name, wtPath, br); err != nil {
+					return errResp(req.ID, err)
+				}
+				m.WorktreePath = wtPath
+				m.BranchName = br
 			}
-			m.WorktreePath = wtPath
-			m.BranchName = br
 		}
 		s.hub.Publish(StreamEvent{
 			SessionID: p.SessionID,
@@ -949,28 +959,79 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 		if err != nil {
 			return errResp(req.ID, err)
 		}
+
+		postType := strings.ToUpper(strings.TrimSpace(p.Type))
+		silent := p.Silent
+		if postType == "PROGRESS" {
+			silent = true
+		}
+
+		completeThreadID := strings.TrimSpace(p.CompleteThreadID)
+		var threadDeliverable string
+		if completeThreadID != "" {
+			var curPlan store.PlanSpec
+			if strings.TrimSpace(sess.PlanJSON) != "" {
+				_ = json.Unmarshal([]byte(sess.PlanJSON), &curPlan)
+			}
+			foundThread := false
+			for _, t := range curPlan.Threads {
+				if strings.TrimSpace(t.ID) == completeThreadID {
+					foundThread = true
+					threadDeliverable = strings.TrimSpace(t.Deliverable)
+					break
+				}
+			}
+			if !foundThread {
+				return errResp(req.ID, fmt.Errorf("%w: thread %q not found in session plan", store.ErrInvalidPlanDAG, completeThreadID))
+			}
+		}
+
 		commitSHA := p.CommitSHA
-		if strings.EqualFold(strings.TrimSpace(p.Type), "PATCH") {
+		commitsMap := p.Commits
+		if postType == "PATCH" {
 			authorName := strings.TrimSpace(strings.TrimPrefix(p.Author, "@"))
 			authorMember, _ := s.store.GetMember(ctx, p.SessionID, authorName)
-			workDir := gate.ResolveMemberWorkDir(sess.RepoRoot, authorMember)
-			validatedSHA, gateErr := gate.ValidatePatchSubmission(ctx, workDir, cfg.Gates, commitSHA)
+			memberForGate := authorMember
+			if !sess.IsWritingOrResearch() && strings.TrimSpace(p.LockRepo) != "" && len(p.Commits) == 0 {
+				var copied store.Member
+				if authorMember != nil {
+					copied = *authorMember
+				}
+				copied.PrimaryRepo = strings.TrimSpace(p.LockRepo)
+				memberForGate = &copied
+			}
+			bodyOrFiles := p.Body
+			if sess.IsWritingOrResearch() && threadDeliverable != "" && strings.TrimSpace(commitSHA) == "" && len(commitsMap) == 0 {
+				bodyOrFiles = threadDeliverable
+			}
+			validatedSHA, validatedCommits, gateErr := gate.ValidateMultiRepoPatchSubmission(
+				ctx, sess, memberForGate, cfg.Gates, commitSHA, commitsMap, bodyOrFiles,
+			)
 			if gateErr != nil {
 				return errResp(req.ID, gateErr)
 			}
 			commitSHA = validatedSHA
+			if len(validatedCommits) > 0 {
+				commitsMap = validatedCommits
+			}
 		}
 		post, lease, err := s.store.CreatePost(ctx, store.CreatePostInput{
 			SessionID:          p.SessionID,
 			Author:             p.Author,
 			Mentions:           p.Mentions,
-			Type:               p.Type,
+			Type:               postType,
 			Title:              p.Title,
 			Body:               p.Body,
 			LockTo:             p.LockTo,
+			LockRepo:           p.LockRepo,
 			Phase:              p.Phase,
 			Verdict:            p.Verdict,
 			CommitSHA:          commitSHA,
+			Commits:            commitsMap,
+			Silent:             silent,
+			Ask:                p.Ask,
+			Options:            p.Options,
+			UntrustedSource:    p.UntrustedSource,
 			EnforceLockHandoff: cfg.Gates.EnforceLockHandoff,
 		})
 		if err != nil {
@@ -989,22 +1050,69 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 				_ = ExportBoardMarkdown(context.Background(), s.paths.ArchivesDir, s.store, sid)
 			}(p.SessionID)
 		}
-		if coordMember, cerr := s.store.GetMember(ctx, p.SessionID, "coord"); cerr == nil {
-			s.waker.WakeIfNeeded(ctx, sess, coordMember, post)
+		if !post.Silent {
+			if coordMember, cerr := s.store.GetMember(ctx, p.SessionID, "coord"); cerr == nil {
+				s.waker.WakeIfNeeded(ctx, sess, coordMember, post)
+			}
+			if gate.ShouldEscalateToHuman(cfg.Gates, post) {
+				s.postSystemAlert(
+					ctx,
+					p.SessionID,
+					fmt.Sprintf("连续打回已达第 %d 轮，触发 5 轮熔断（HUMAN_GATE）", post.ReviewRound),
+					fmt.Sprintf("帖子 `#%d` 触发 `escalate_after_rounds=%d` 熔断护栏，内核已暂停自动乒乓派单，请 `@coord` 与 `@human` 裁决方向。",
+						post.Seq, cfg.Gates.EscalateAfterRounds),
+					"ESCALATE_TO_HUMAN",
+				)
+			} else {
+				s.scheduler.NotifyPost(p.SessionID, post, lease)
+			}
 		}
-		if gate.ShouldEscalateToHuman(cfg.Gates, post) {
-			s.postSystemAlert(
-				ctx,
-				p.SessionID,
-				fmt.Sprintf("连续打回已达第 %d 轮，触发 5 轮熔断（HUMAN_GATE）", post.ReviewRound),
-				fmt.Sprintf("帖子 `#%d` 触发 `escalate_after_rounds=%d` 熔断护栏，内核已暂停自动乒乓派单，请 `@coord` 与 `@human` 裁决方向。",
-					post.Seq, cfg.Gates.EscalateAfterRounds),
-				"ESCALATE_TO_HUMAN",
-			)
-		} else {
-			s.scheduler.NotifyPost(p.SessionID, post, lease)
+		if completeThreadID != "" {
+			if _, dagErr := s.completeAndAdvancePlanDAG(ctx, p.SessionID, completeThreadID, post.CommitSHA, post.Seq); dagErr != nil {
+				return errResp(req.ID, dagErr)
+			}
 		}
 		return okResp(req.ID, PostResult{Post: *post, Lease: *lease})
+
+	case "board.answer":
+		var p AnswerDecisionParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return badParams(req.ID, err)
+		}
+		sess, err := s.store.GetSession(ctx, p.SessionID)
+		if err != nil {
+			return errResp(req.ID, err)
+		}
+		cfg, err := config.LoadRepoConfig(sess.RepoRoot)
+		if err != nil {
+			cfg = config.DefaultConfig()
+		}
+		qPost, ansPost, lease, err := s.store.AnswerDecisionPost(ctx, p.SessionID, p.PostSeq, p.Actor, p.Choice, p.Comment)
+		if err != nil {
+			return errResp(req.ID, err)
+		}
+		s.hub.Publish(StreamEvent{
+			SessionID: p.SessionID,
+			Kind:      "post",
+			TS:        ansPost.CreatedAt,
+			Summary:   fmt.Sprintf("#%d [HUMAN_STEER] @%s: %s", ansPost.Seq, ansPost.Author, ansPost.Title),
+			Post:      ansPost,
+			Lease:     lease,
+		})
+		if cfg.Swarm.ExportMarkdown {
+			go func(sid string) {
+				_ = ExportBoardMarkdown(context.Background(), s.paths.ArchivesDir, s.store, sid)
+			}(p.SessionID)
+		}
+		if coordMember, cerr := s.store.GetMember(ctx, p.SessionID, "coord"); cerr == nil {
+			s.waker.WakeIfNeeded(ctx, sess, coordMember, ansPost)
+		}
+		s.scheduler.NotifyPost(p.SessionID, ansPost, lease)
+		return okResp(req.ID, AnswerDecisionResult{
+			QuestionPost: *qPost,
+			AnswerPost:   *ansPost,
+			Lease:        *lease,
+		})
 
 	case "board.read":
 		var p ReadParams
@@ -1038,12 +1146,23 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 		}
 		return okResp(req.ID, posts)
 
+	case "lock.list":
+		var p SessionIDParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return badParams(req.ID, err)
+		}
+		leases, err := s.store.ListLeases(ctx, p.SessionID)
+		if err != nil {
+			return errResp(req.ID, err)
+		}
+		return okResp(req.ID, leases)
+
 	case "lock.transfer":
 		var p TransferLockParams
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return badParams(req.ID, err)
 		}
-		lease, err := s.store.TransferLock(ctx, p.SessionID, p.Actor, p.ToMember, p.Reason)
+		lease, err := s.store.TransferRepoLock(ctx, p.SessionID, p.RepoRoot, p.Actor, p.ToMember, p.Reason)
 		if err != nil {
 			return errResp(req.ID, err)
 		}
@@ -1051,7 +1170,7 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 			SessionID: p.SessionID,
 			Kind:      "lock",
 			TS:        lease.UpdatedAt,
-			Summary:   fmt.Sprintf("lock -> @%s (by @%s: %s)", lease.OwnerMember, p.Actor, p.Reason),
+			Summary:   fmt.Sprintf("lock (%s) -> @%s (by @%s: %s)", lease.RepoRoot, lease.OwnerMember, p.Actor, p.Reason),
 			Lease:     lease,
 		})
 		if lease.OwnerMember != "" && lease.OwnerMember != p.Actor {
@@ -1078,27 +1197,19 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 		if err := s.requireCoordinatorOrHuman(ctx, p.SessionID, p.Actor); err != nil {
 			return errResp(req.ID, err)
 		}
+		if err := store.ValidatePlanDAG(p.Threads); err != nil {
+			return errResp(req.ID, err)
+		}
 		spec := store.PlanSpec{
 			GoalTitle: strings.TrimSpace(p.GoalTitle),
 			GoalLine:  strings.TrimSpace(p.GoalLine),
 			Tasks:     p.Tasks,
 			Threads:   p.Threads,
 		}
-		planBytes, err := json.Marshal(spec)
+		sess, err := s.persistPlanAndUnlockDownstream(ctx, p.SessionID, spec)
 		if err != nil {
 			return errResp(req.ID, err)
 		}
-		sess, err := s.store.UpdateSessionPlan(ctx, p.SessionID, string(planBytes))
-		if err != nil {
-			return errResp(req.ID, err)
-		}
-		s.hub.Publish(StreamEvent{
-			SessionID: p.SessionID,
-			Kind:      "plan",
-			TS:        sess.UpdatedAt,
-			Summary:   fmt.Sprintf("plan updated: %s", spec.GoalTitle),
-			PlanJSON:  sess.PlanJSON,
-		})
 		return okResp(req.ID, sess)
 
 	case "worker.spawn":
@@ -1461,6 +1572,9 @@ func matchSinglePostForWake(m *store.Member, p store.BoardPost, wakeAll bool) st
 	if p.Author == m.Name {
 		return ""
 	}
+	if p.Silent && !wakeAll {
+		return ""
+	}
 	if m.Role == "coordinator" {
 		if hasMention(p.Mentions, "human") {
 			return "human_gate"
@@ -1554,6 +1668,10 @@ func errResp(id string, err error) RPCResponse {
 		code = "PERMISSION_DENIED"
 	case errors.Is(err, store.ErrPatchGateFailed):
 		code = "PATCH_GATE_FAILED"
+	case errors.Is(err, store.ErrInvalidPlanDAG):
+		code = "INVALID_DAG"
+	case errors.Is(err, store.ErrTriggerNotFound):
+		code = "TRIGGER_NOT_FOUND"
 	case errors.Is(err, store.ErrInvalidCheckin):
 		code = "INVALID_CHECKIN"
 	case errors.Is(err, worktree.ErrDirtyWorktree), errors.Is(err, worktree.ErrUnmergedCommits):
@@ -1640,6 +1758,8 @@ func (s *Server) handleSpawnWorker(ctx context.Context, p SpawnWorkerParams) (*S
 		CreatedBy:       createdBy,
 		MaxTotalMembers: cfg.Limits.MaxTotalMembers,
 		TTLExpiresAt:    &ttlExp,
+		PrimaryRepo:     p.PrimaryRepo,
+		RemotePeer:      p.RemotePeer,
 	}
 	m, err := s.store.AddMember(ctx, addIn)
 	if err != nil && ws == "inherit" && errors.Is(err, store.ErrMainTreeOccupied) {
@@ -1650,17 +1770,25 @@ func (s *Server) handleSpawnWorker(ctx context.Context, p SpawnWorkerParams) (*S
 	if err != nil {
 		return nil, err
 	}
-	if m.WorkspaceMode == "worktree" && worktree.IsGitRepo(sess.RepoRoot) {
-		wtPath, br, wtErr := s.createWorktreeWithSharedDirs(sess.RepoRoot, sess.ID, sess.Name, m.Name, cfg.Worktree.SharedDirs)
-		if wtErr != nil {
-			_ = s.store.RemoveMember(ctx, p.SessionID, m.Name)
-			return nil, wtErr
+	if m.WorkspaceMode == "worktree" {
+		wtRepo := sess.RepoRoot
+		if strings.TrimSpace(m.PrimaryRepo) != "" {
+			if cand := gate.ResolveMemberRepoWorkDir(sess, m, ""); cand != "" && worktree.IsGitRepo(cand) {
+				wtRepo = cand
+			}
 		}
-		if err := s.store.SetMemberWorktree(ctx, p.SessionID, m.Name, wtPath, br); err != nil {
-			return nil, err
+		if worktree.IsGitRepo(wtRepo) {
+			wtPath, br, wtErr := s.createWorktreeWithSharedDirs(wtRepo, sess.ID, sess.Name, m.Name, cfg.Worktree.SharedDirs)
+			if wtErr != nil {
+				_ = s.store.RemoveMember(ctx, p.SessionID, m.Name)
+				return nil, wtErr
+			}
+			if err := s.store.SetMemberWorktree(ctx, p.SessionID, m.Name, wtPath, br); err != nil {
+				return nil, err
+			}
+			m.WorktreePath = wtPath
+			m.BranchName = br
 		}
-		m.WorktreePath = wtPath
-		m.BranchName = br
 	}
 
 	s.hub.Publish(StreamEvent{
@@ -1684,6 +1812,7 @@ func (s *Server) handleSpawnWorker(ctx context.Context, p SpawnWorkerParams) (*S
 		Title:              fmt.Sprintf("动态派单：@%s (%s)", m.Name, m.Role),
 		Body:               briefBody,
 		LockTo:             "keep",
+		LockRepo:           m.PrimaryRepo,
 		EnforceLockHandoff: cfg.Gates.EnforceLockHandoff,
 	})
 	if err != nil {
@@ -1777,6 +1906,138 @@ func (s *Server) postSystemAlert(ctx context.Context, sessionID, title, body, ve
 	if coordMember, cerr := s.store.GetMember(ctx, sessionID, "coord"); cerr == nil {
 		s.waker.WakeIfNeeded(ctx, sess, coordMember, post)
 	}
+}
+
+func (s *Server) completeAndAdvancePlanDAG(ctx context.Context, sessionID, completeThreadID, commitSHA string, postSeq int) (*store.Session, error) {
+	sess, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	var spec store.PlanSpec
+	if strings.TrimSpace(sess.PlanJSON) != "" {
+		if err := json.Unmarshal([]byte(sess.PlanJSON), &spec); err != nil {
+			return nil, fmt.Errorf("parse session plan_json: %w", err)
+		}
+	}
+	found := false
+	for i := range spec.Threads {
+		if strings.TrimSpace(spec.Threads[i].ID) == completeThreadID {
+			spec.Threads[i].Status = "done"
+			if strings.TrimSpace(commitSHA) != "" {
+				spec.Threads[i].CommitSHA = strings.TrimSpace(commitSHA)
+			}
+			if postSeq > 0 {
+				spec.Threads[i].PostSeq = postSeq
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("%w: thread %q not found in session plan", store.ErrInvalidPlanDAG, completeThreadID)
+	}
+	if err := store.ValidatePlanDAG(spec.Threads); err != nil {
+		return nil, err
+	}
+	return s.persistPlanAndUnlockDownstream(ctx, sessionID, spec)
+}
+
+func (s *Server) persistPlanAndUnlockDownstream(ctx context.Context, sessionID string, spec store.PlanSpec) (*store.Session, error) {
+	ready := store.ComputeReadyThreads(spec.Threads)
+	readyIDs := make(map[string]bool, len(ready))
+	for _, rt := range ready {
+		// Only auto-promote downstream threads that declare explicit DAG dependencies.
+		if len(rt.Deps) > 0 && strings.TrimSpace(rt.ID) != "" {
+			readyIDs[strings.TrimSpace(rt.ID)] = true
+		}
+	}
+
+	var unlocked []store.PlanThread
+	var unlockedOwners []string
+	seenOwners := map[string]bool{}
+	for i := range spec.Threads {
+		id := strings.TrimSpace(spec.Threads[i].ID)
+		if !readyIDs[id] {
+			continue
+		}
+		spec.Threads[i].Status = "in_progress"
+		unlocked = append(unlocked, spec.Threads[i])
+		owner := strings.TrimPrefix(strings.TrimSpace(spec.Threads[i].Owner), "@")
+		if owner != "" && owner != "coord" && owner != "human" && owner != "system" && !seenOwners[owner] {
+			seenOwners[owner] = true
+			unlockedOwners = append(unlockedOwners, owner)
+		}
+	}
+
+	planBytes, err := json.Marshal(spec)
+	if err != nil {
+		return nil, err
+	}
+	sess, err := s.store.UpdateSessionPlan(ctx, sessionID, string(planBytes))
+	if err != nil {
+		return nil, err
+	}
+	s.hub.Publish(StreamEvent{
+		SessionID: sessionID,
+		Kind:      "plan",
+		TS:        sess.UpdatedAt,
+		Summary:   fmt.Sprintf("plan updated: %s", spec.GoalTitle),
+		PlanJSON:  sess.PlanJSON,
+	})
+
+	if len(unlocked) > 0 {
+		// Validate that unlocked owners actually exist in session before mentioning them.
+		memberSet := map[string]bool{}
+		if members, merr := s.store.ListMembers(ctx, sessionID); merr == nil {
+			for _, m := range members {
+				memberSet[m.Name] = true
+			}
+		}
+		var validMentions []string
+		for _, o := range unlockedOwners {
+			if memberSet[o] {
+				validMentions = append(validMentions, o)
+			}
+		}
+
+		var descParts []string
+		var idList []string
+		for _, t := range unlocked {
+			idList = append(idList, t.ID)
+			ownerStr := t.Owner
+			if ownerStr == "" {
+				ownerStr = "未指派"
+			} else {
+				ownerStr = "@" + strings.TrimPrefix(ownerStr, "@")
+			}
+			descParts = append(descParts, fmt.Sprintf("- `%s` %s（Owner: %s，前置 `%s` 已全部完成）",
+				t.ID, t.Name, ownerStr, strings.Join(t.Deps, ",")))
+		}
+		post, lease, perr := s.store.CreatePost(ctx, store.CreatePostInput{
+			SessionID:          sessionID,
+			Author:             "system",
+			Mentions:           validMentions,
+			Type:               "BRIEF",
+			Title:              fmt.Sprintf("DAG 解锁：下游线程 %s 已自动推进为 in_progress", strings.Join(idList, ", ")),
+			Body:               strings.Join(descParts, "\n"),
+			LockTo:             "keep",
+			EnforceLockHandoff: false,
+		})
+		if perr == nil && post != nil {
+			s.hub.Publish(StreamEvent{
+				SessionID: sessionID,
+				Kind:      "post",
+				TS:        post.CreatedAt,
+				Summary:   fmt.Sprintf("#%d [BRIEF] DAG unlocked %s", post.Seq, strings.Join(idList, ",")),
+				Post:      post,
+				Lease:     lease,
+			})
+		}
+		if len(validMentions) > 0 {
+			s.scheduler.EnqueueMembers(sessionID, validMentions...)
+		}
+	}
+	return sess, nil
 }
 
 func (s *Server) createWorktreeWithSharedDirs(repoRoot, sessionID, sessionName, memberName string, sharedDirs []string) (string, string, error) {

@@ -407,18 +407,41 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		if agent == "" {
 			agent = "coord"
 		}
+		var commits map[string]string
+		if rawCommits, ok := args["commits"].(map[string]any); ok && len(rawCommits) > 0 {
+			commits = make(map[string]string, len(rawCommits))
+			for k, v := range rawCommits {
+				if ks := strings.TrimSpace(k); ks != "" {
+					commits[ks] = strings.TrimSpace(fmt.Sprint(v))
+				}
+			}
+		}
+		var options []store.DecisionOption
+		if rawOpts, ok := args["options"]; ok && rawOpts != nil {
+			b, _ := json.Marshal(rawOpts)
+			_ = json.Unmarshal(b, &options)
+		}
+		postType := strings.ToUpper(strings.TrimSpace(argString(args, "type")))
+		silent := argBool(args, "silent", postType == "PROGRESS")
 		var res daemon.PostResult
 		err = s.client.Call(ctx, "board.post", daemon.PostParams{
-			SessionID: sid,
-			Author:    agent,
-			Mentions:  argStringSlice(args, "mentions"),
-			Type:      strings.ToUpper(strings.TrimSpace(argString(args, "type"))),
-			Title:     argString(args, "title"),
-			Body:      argString(args, "body"),
-			LockTo:    strings.TrimPrefix(strings.TrimSpace(argString(args, "lock_to")), "@"),
-			Phase:     argString(args, "phase"),
-			Verdict:   argString(args, "verdict"),
-			CommitSHA: argString(args, "commit_sha"),
+			SessionID:        sid,
+			Author:           agent,
+			Mentions:         argStringSlice(args, "mentions"),
+			Type:             postType,
+			Title:            argString(args, "title"),
+			Body:             argString(args, "body"),
+			LockTo:           strings.TrimPrefix(strings.TrimSpace(argString(args, "lock_to")), "@"),
+			LockRepo:         strings.TrimSpace(argString(args, "lock_repo")),
+			Phase:            argString(args, "phase"),
+			Verdict:          argString(args, "verdict"),
+			CommitSHA:        argString(args, "commit_sha"),
+			Commits:          commits,
+			Silent:           silent,
+			Ask:              argString(args, "ask"),
+			Options:          options,
+			UntrustedSource:  argString(args, "untrusted_source"),
+			CompleteThreadID: strings.TrimSpace(argString(args, "complete_thread_id")),
 		}, &res)
 		return res, err
 
@@ -463,6 +486,7 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		var lease store.WriteLease
 		err = s.client.Call(ctx, "lock.transfer", daemon.TransferLockParams{
 			SessionID: sid,
+			RepoRoot:  strings.TrimSpace(argString(args, "repo_root")),
 			Actor:     agent,
 			ToMember:  strings.TrimPrefix(strings.TrimSpace(argString(args, "to_member")), "@"),
 			Reason:    argString(args, "reason"),
@@ -488,6 +512,8 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			WorkspaceMode: argString(args, "workspace"),
 			Brief:         argString(args, "brief"),
 			TTL:           argString(args, "ttl"),
+			PrimaryRepo:   strings.TrimSpace(argString(args, "primary_repo")),
+			RemotePeer:    strings.TrimSpace(argString(args, "peer", "remote_peer")),
 		}, &res)
 		return res, err
 
@@ -557,27 +583,34 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "hive_post",
-			"description": "向当前 Hive Session 留言板发帖并原子同步写锁、门控校验（PATCH 需洁净提交与 SHA）与下游事件唤醒。",
+			"description": "向当前 Hive Session 留言板发帖并原子同步写锁、门控校验（PATCH 支持单/多仓 Git 或写作文档门控）、DAG 线程完成推进、静默进展贴与人类决策卡。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"session_id": map[string]any{"type": "string"},
-					"agent":      map[string]any{"type": "string", "description": "发帖者名称"},
-					"type":       map[string]any{"type": "string", "enum": []string{"BRIEF", "PATCH", "REVIEW", "TELEMETRY", "DECISION", "QUESTION", "HUMAN_STEER", "SYSTEM_ALERT"}},
-					"mentions":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"title":      map[string]any{"type": "string"},
-					"body":       map[string]any{"type": "string"},
-					"lock_to":    map[string]any{"type": "string", "description": "写锁移交目标成员，或 keep"},
-					"verdict":    map[string]any{"type": "string"},
-					"commit_sha": map[string]any{"type": "string"},
-					"phase":      map[string]any{"type": "string"},
+					"session_id":         map[string]any{"type": "string"},
+					"agent":              map[string]any{"type": "string", "description": "发帖者名称"},
+					"type":               map[string]any{"type": "string", "enum": []string{"BRIEF", "PATCH", "REVIEW", "TELEMETRY", "DECISION", "QUESTION", "HUMAN_STEER", "SYSTEM_ALERT", "PROGRESS"}},
+					"mentions":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"title":              map[string]any{"type": "string"},
+					"body":               map[string]any{"type": "string"},
+					"lock_to":            map[string]any{"type": "string", "description": "写锁移交目标成员，或 keep"},
+					"lock_repo":          map[string]any{"type": "string", "description": "可选：多仓场景指定写锁归属子仓名或路径（留空默认取发帖者 primary_repo 或主仓）"},
+					"verdict":            map[string]any{"type": "string"},
+					"commit_sha":         map[string]any{"type": "string"},
+					"commits":            map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "可选：多仓 PATCH 提交映射 {repo: sha}"},
+					"silent":             map[string]any{"type": "boolean", "description": "静默进展贴：正常落库和广播但不唤醒下游（PROGRESS 默认 true）"},
+					"ask":                map[string]any{"type": "string", "description": "可选：结构化人类决策卡问题标题"},
+					"options":            map[string]any{"type": "array", "description": "可选：决策卡选项列表", "items": map[string]any{"type": "object", "properties": map[string]any{"id": map[string]any{"type": "string"}, "label": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "recommended": map[string]any{"type": "boolean"}}}},
+					"complete_thread_id": map[string]any{"type": "string", "description": "可选：声明完成的 Plan DAG 线程 ID，自动解锁下游依赖线程"},
+					"untrusted_source":   map[string]any{"type": "string", "description": "可选：标注外部不可信来源"},
+					"phase":              map[string]any{"type": "string"},
 				},
 				"required": []string{"type", "title", "body"},
 			},
 		},
 		{
 			"name":        "hive_plan_update",
-			"description": "（仅 @coord）更新当前 Hive Session 的结构化全局计划 plan_json，实时同步至 hive board 看板。",
+			"description": "（仅 @coord）更新当前 Hive Session 的结构化全局计划 plan_json（支持 DAG 依赖 deps 与产出物 deliverable），强制检测环依赖并实时同步至看板。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -586,20 +619,37 @@ func toolDefinitions() []map[string]any {
 					"goal_title": map[string]any{"type": "string"},
 					"goal_line":  map[string]any{"type": "string"},
 					"tasks":      map[string]any{"type": "object"},
-					"threads":    map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+					"threads": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"id":          map[string]any{"type": "string"},
+								"name":        map[string]any{"type": "string"},
+								"owner":       map[string]any{"type": "string"},
+								"status":      map[string]any{"type": "string"},
+								"summary":     map[string]any{"type": "string"},
+								"deps":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+								"deliverable": map[string]any{"type": "string"},
+								"commit_sha":  map[string]any{"type": "string"},
+								"post_seq":    map[string]any{"type": "integer"},
+							},
+						},
+					},
 				},
 				"required": []string{"goal_title"},
 			},
 		},
 		{
 			"name":        "hive_lock_transfer",
-			"description": "（@coord 或当前持锁人）在 worker 与 verifier 之间防死锁调拨代码写锁，严禁将锁赋予 coord 或 monitor。",
+			"description": "（@coord 或当前持锁人）在 worker 与 verifier 之间防死锁调拨代码写锁（支持多仓 repo_root），严禁将锁赋予 coord 或 monitor。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"session_id": map[string]any{"type": "string"},
 					"agent":      map[string]any{"type": "string"},
 					"to_member":  map[string]any{"type": "string"},
+					"repo_root":  map[string]any{"type": "string", "description": "可选：多仓场景下指定子仓名称或路径（留空默认主仓）"},
 					"reason":     map[string]any{"type": "string"},
 				},
 				"required": []string{"to_member"},
@@ -607,19 +657,21 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "hive_worker_spawn",
-			"description": "（仅 @coord）在护栏内按需动态创建新角色（推荐 worktree 隔离分支；若主工作树空闲也支持 inherit；自动建工作树、发首条 BRIEF 并唤醒执行）。",
+			"description": "（仅 @coord）在护栏内按需动态创建新角色（支持多仓 primary_repo 与远端 peer；推荐 worktree 隔离分支；自动建工作树、发首条 BRIEF 并唤醒执行）。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"session_id": map[string]any{"type": "string"},
-					"agent":      map[string]any{"type": "string"},
-					"name":       map[string]any{"type": "string"},
-					"role":       map[string]any{"type": "string", "enum": []string{"worker", "verifier", "monitor"}},
-					"driver":     map[string]any{"type": "string", "enum": []string{"agy", "codex"}},
-					"model":      map[string]any{"type": "string"},
-					"workspace":  map[string]any{"type": "string", "enum": []string{"worktree", "inherit", "readonly"}},
-					"brief":      map[string]any{"type": "string"},
-					"ttl":        map[string]any{"type": "string", "description": "自动回收 TTL，如 2h / 30m"},
+					"session_id":   map[string]any{"type": "string"},
+					"agent":        map[string]any{"type": "string"},
+					"name":         map[string]any{"type": "string"},
+					"role":         map[string]any{"type": "string", "enum": []string{"worker", "verifier", "monitor"}},
+					"driver":       map[string]any{"type": "string", "enum": []string{"agy", "codex", "claude", "gemini", "opencode", "acp"}},
+					"model":        map[string]any{"type": "string"},
+					"workspace":    map[string]any{"type": "string", "enum": []string{"worktree", "inherit", "readonly"}},
+					"primary_repo": map[string]any{"type": "string", "description": "可选：多仓场景下该成员主攻子仓名称或路径"},
+					"peer":         map[string]any{"type": "string", "description": "可选：远端协作节点名称"},
+					"brief":        map[string]any{"type": "string"},
+					"ttl":          map[string]any{"type": "string", "description": "自动回收 TTL，如 2h / 30m"},
 				},
 				"required": []string{"name", "role", "driver", "workspace", "brief"},
 			},

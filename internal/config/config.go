@@ -508,10 +508,10 @@ func (c *Config) Validate() error {
 
 func ValidateDriver(d string) error {
 	switch d {
-	case "agy", "codex", "claude":
+	case "agy", "codex", "claude", "gemini", "opencode", "acp":
 		return nil
 	default:
-		return fmt.Errorf("unsupported driver %q (allowed: agy, codex, claude)", d)
+		return fmt.Errorf("unsupported driver %q (allowed: agy, codex, claude, gemini, opencode, acp)", d)
 	}
 }
 

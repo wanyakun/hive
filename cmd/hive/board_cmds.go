@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -18,16 +20,22 @@ import (
 
 func newPostCmd() *cobra.Command {
 	var (
-		author    string
-		mentions  []string
-		postType  string
-		title     string
-		body      string
-		bodyFile  string
-		lockTo    string
-		phase     string
-		verdict   string
-		commitSHA string
+		author         string
+		mentions       []string
+		postType       string
+		title          string
+		body           string
+		bodyFile       string
+		lockTo         string
+		lockRepo       string
+		phase          string
+		verdict        string
+		commitSHA      string
+		commitsRaw     []string
+		silent         bool
+		askQuestion    string
+		optionSpecs    []string
+		completeThread string
 	)
 
 	cmd := &cobra.Command{
@@ -52,7 +60,7 @@ func newPostCmd() *cobra.Command {
 				return fmt.Errorf("请通过 --from（或环境变量 HIVE_AGENT）指定发帖者")
 			}
 			if strings.TrimSpace(postType) == "" {
-				return fmt.Errorf("请通过 --type 指定帖子类型（BRIEF|PATCH|REVIEW|TELEMETRY|DECISION|QUESTION|HUMAN_STEER|SYSTEM_ALERT）")
+				return fmt.Errorf("请通过 --type 指定帖子类型（BRIEF|PATCH|REVIEW|TELEMETRY|DECISION|QUESTION|HUMAN_STEER|SYSTEM_ALERT|PROGRESS）")
 			}
 			if strings.TrimSpace(title) == "" {
 				return fmt.Errorf("请通过 --title 指定帖子标题")
@@ -75,18 +83,32 @@ func newPostCmd() *cobra.Command {
 				}
 			}
 
+			commitsMap, err := parseCommitsFlag(commitsRaw)
+			if err != nil {
+				return err
+			}
+			options := parseDecisionOptionsFlag(optionSpecs)
+			normType := strings.ToUpper(strings.TrimSpace(postType))
+			effectiveSilent := silent || normType == "PROGRESS"
+
 			var res daemon.PostResult
 			err = client.Call(ctx, "board.post", daemon.PostParams{
-				SessionID: sess.ID,
-				Author:    authorName,
-				Mentions:  parseMentions(mentions),
-				Type:      strings.ToUpper(strings.TrimSpace(postType)),
-				Title:     title,
-				Body:      resolvedBody,
-				LockTo:    strings.TrimPrefix(strings.TrimSpace(lockTo), "@"),
-				Phase:     phase,
-				Verdict:   verdict,
-				CommitSHA: commitSHA,
+				SessionID:        sess.ID,
+				Author:           authorName,
+				Mentions:         parseMentions(mentions),
+				Type:             normType,
+				Title:            title,
+				Body:             resolvedBody,
+				LockTo:           strings.TrimPrefix(strings.TrimSpace(lockTo), "@"),
+				LockRepo:         strings.TrimSpace(lockRepo),
+				Phase:            phase,
+				Verdict:          verdict,
+				CommitSHA:        commitSHA,
+				Commits:          commitsMap,
+				Silent:           effectiveSilent,
+				Ask:              strings.TrimSpace(askQuestion),
+				Options:          options,
+				CompleteThreadID: strings.TrimSpace(completeThread),
 			}, &res)
 			if err != nil {
 				return err
@@ -94,24 +116,114 @@ func newPostCmd() *cobra.Command {
 			if flagJSON {
 				return printJSON(res)
 			}
-			fmt.Printf("已发布 #%d [%s] @%s: %s（Session=%s, 当前写锁=@%s）\n",
+			silentLabel := ""
+			if res.Post.Silent {
+				silentLabel = ", 静默"
+			}
+			fmt.Printf("已发布 #%d [%s] @%s: %s（Session=%s, 当前写锁=@%s%s）\n",
 				res.Post.Seq, res.Post.Type, res.Post.Author, res.Post.Title,
-				sess.Name, emptyDash(res.Lease.OwnerMember))
+				sess.Name, emptyDash(res.Lease.OwnerMember), silentLabel)
 			return nil
 		},
 	}
 
 	cmd.Flags().StringVar(&author, "from", "", "发帖者名称（如 coord / gpt / verifier / human）")
 	cmd.Flags().StringSliceVar(&mentions, "mention", nil, "点名成员，支持逗号分隔或重复传入（如 --mention gpt,verifier）")
-	cmd.Flags().StringVar(&postType, "type", "", "帖子类型（BRIEF|PATCH|REVIEW|TELEMETRY|DECISION|QUESTION|HUMAN_STEER|SYSTEM_ALERT）")
+	cmd.Flags().StringVar(&postType, "type", "", "帖子类型（BRIEF|PATCH|REVIEW|TELEMETRY|DECISION|QUESTION|HUMAN_STEER|SYSTEM_ALERT|PROGRESS）")
 	cmd.Flags().StringVar(&title, "title", "", "帖子标题")
 	cmd.Flags().StringVar(&body, "body", "", "帖子正文（未指定且存在管道输入时自动读取 stdin）")
 	cmd.Flags().StringVar(&bodyFile, "body-file", "", "从指定文件读取帖子正文")
 	cmd.Flags().StringVar(&lockTo, "lock-to", "", "交接写锁目标成员（或 keep 保持当前持锁人）")
+	cmd.Flags().StringVar(&lockRepo, "lock-repo", "", "可选：多仓场景指定写锁归属子仓名称或路径")
 	cmd.Flags().StringVar(&phase, "phase", "", "同时推进 Session 阶段")
 	cmd.Flags().StringVar(&verdict, "verdict", "", "结构化判定（如 CHANGES_REQUESTED / APPROVED / READY_FOR_HUMAN_GATE）")
 	cmd.Flags().StringVar(&commitSHA, "commit", "", "关联的 Git Commit SHA")
+	cmd.Flags().StringArrayVar(&commitsRaw, "commits", nil, "可选：多仓提交映射，格式 repo=sha（可重复或逗号分隔，或传 JSON 对象）")
+	cmd.Flags().BoolVar(&silent, "silent", false, "静默进展贴：不触发下游唤醒（PROGRESS 默认开启）")
+	cmd.Flags().StringVar(&askQuestion, "ask", "", "可选：结构化人类决策卡问题标题")
+	cmd.Flags().StringArrayVar(&optionSpecs, "option", nil, "可选：决策卡选项（可重复，支持 id:label[:desc] 或 *id:label[:desc] 标推荐）")
+	cmd.Flags().StringVar(&completeThread, "complete-thread", "", "可选：标记完成的 Plan DAG 线程 ID，自动解锁下游依赖线程")
 	return cmd
+}
+
+func parseCommitsFlag(entries []string) (map[string]string, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string)
+	for _, raw := range entries {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "{") {
+			var parsed map[string]string
+			if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+				return nil, fmt.Errorf("解析 --commits JSON 失败: %w", err)
+			}
+			for k, v := range parsed {
+				if ks := strings.TrimSpace(k); ks != "" && strings.TrimSpace(v) != "" {
+					out[ks] = strings.TrimSpace(v)
+				}
+			}
+			continue
+		}
+		for _, pair := range strings.Split(trimmed, ",") {
+			pair = strings.TrimSpace(pair)
+			if pair == "" {
+				continue
+			}
+			eq := strings.IndexByte(pair, '=')
+			if eq <= 0 || eq == len(pair)-1 {
+				return nil, fmt.Errorf("无效的 --commits 项 %q（应为 repo=sha）", pair)
+			}
+			out[strings.TrimSpace(pair[:eq])] = strings.TrimSpace(pair[eq+1:])
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func parseDecisionOptionsFlag(specs []string) []store.DecisionOption {
+	if len(specs) == 0 {
+		return nil
+	}
+	var opts []store.DecisionOption
+	for i, raw := range specs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		rec := false
+		if strings.HasPrefix(s, "*") {
+			rec = true
+			s = strings.TrimSpace(strings.TrimPrefix(s, "*"))
+		}
+		parts := strings.SplitN(s, ":", 3)
+		opt := store.DecisionOption{Recommended: rec}
+		switch len(parts) {
+		case 1:
+			opt.ID = strconv.Itoa(i + 1)
+			opt.Label = strings.TrimSpace(parts[0])
+		case 2:
+			opt.ID = strings.TrimSpace(parts[0])
+			opt.Label = strings.TrimSpace(parts[1])
+		default:
+			opt.ID = strings.TrimSpace(parts[0])
+			opt.Label = strings.TrimSpace(parts[1])
+			opt.Description = strings.TrimSpace(parts[2])
+		}
+		if opt.ID == "" {
+			opt.ID = strconv.Itoa(i + 1)
+		}
+		if opt.Label == "" {
+			opt.Label = opt.ID
+		}
+		opts = append(opts, opt)
+	}
+	return opts
 }
 
 func newReadCmd() *cobra.Command {
@@ -169,8 +281,28 @@ func newReadCmd() *cobra.Command {
 					p.Seq, p.Type, formatTS(p.CreatedAt), p.Author, mentions,
 					emptyDash(p.LockAfter), emptyDash(p.Verdict))
 				fmt.Printf("  标题: %s\n", p.Title)
+				if p.Silent {
+					fmt.Printf("  属性: 静默进展贴\n")
+				}
+				if p.LockRepo != "" {
+					fmt.Printf("  锁仓: %s\n", p.LockRepo)
+				}
 				if p.CommitSHA != "" {
 					fmt.Printf("  提交: %s\n", p.CommitSHA)
+				}
+				if p.Ask != "" || len(p.Options) > 0 {
+					status := "待拍板"
+					if p.AnsweredOption != "" {
+						status = fmt.Sprintf("已拍板=%s (#%d)", p.AnsweredOption, p.AnsweredBySeq)
+					}
+					fmt.Printf("  决策卡: %s [%s]\n", emptyDash(p.Ask), status)
+					for idx, opt := range p.Options {
+						rec := ""
+						if opt.Recommended {
+							rec = " [推荐]"
+						}
+						fmt.Printf("    %d. (%s) %s%s\n", idx+1, opt.ID, opt.Label, rec)
+					}
 				}
 				if strings.TrimSpace(p.Body) != "" {
 					for _, line := range strings.Split(strings.TrimRight(p.Body, "\n"), "\n") {
@@ -194,13 +326,14 @@ func newReadCmd() *cobra.Command {
 func newLockCmd() *cobra.Command {
 	var (
 		toMember string
+		repoRoot string
 		from     string
 		reason   string
 	)
 
 	cmd := &cobra.Command{
 		Use:   "lock",
-		Short: "在当前 Hive Session 内显式调拨代码写锁",
+		Short: "在当前 Hive Session 内显式调拨代码写锁（支持多仓 --repo）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			client, err := ensureClient(ctx)
@@ -222,6 +355,7 @@ func newLockCmd() *cobra.Command {
 			var lease store.WriteLease
 			err = client.Call(ctx, "lock.transfer", daemon.TransferLockParams{
 				SessionID: sess.ID,
+				RepoRoot:  strings.TrimSpace(repoRoot),
 				Actor:     actor,
 				ToMember:  target,
 				Reason:    reason,
@@ -232,13 +366,14 @@ func newLockCmd() *cobra.Command {
 			if flagJSON {
 				return printJSON(lease)
 			}
-			fmt.Printf("已将 Session %s (%s) 的写锁调拨至 @%s（操作人=@%s, 原因=%s）。\n",
-				sess.ID, sess.Name, lease.OwnerMember, actor, emptyDash(reason))
+			fmt.Printf("已将 Session %s (%s) 仓库 %s 的写锁调拨至 @%s（操作人=@%s, 原因=%s）。\n",
+				sess.ID, sess.Name, lease.RepoRoot, lease.OwnerMember, actor, emptyDash(reason))
 			return nil
 		},
 	}
 
 	cmd.Flags().StringVar(&toMember, "to", "", "新的写锁持有人名称（禁止为 coord 或 monitor）")
+	cmd.Flags().StringVar(&repoRoot, "repo", "", "可选：多仓场景指定目标子仓名称或路径（留空默认主仓）")
 	cmd.Flags().StringVar(&from, "from", "coord", "调拨操作人（默认 coord）")
 	cmd.Flags().StringVar(&reason, "reason", "", "调拨原因")
 	return cmd

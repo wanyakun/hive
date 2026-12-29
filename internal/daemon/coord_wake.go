@@ -35,7 +35,7 @@ func (w *CoordWaker) resolveCodexBin() string {
 
 // WakeIfNeeded checks whether post qualifies as a @coord milestone and triggers the codex queue channel if applicable.
 func (w *CoordWaker) WakeIfNeeded(ctx context.Context, sess *store.Session, coord *store.Member, post *store.BoardPost) {
-	if w == nil || sess == nil || coord == nil || post == nil {
+	if w == nil || sess == nil || coord == nil || post == nil || post.Silent {
 		return
 	}
 	if matchSinglePostForWake(coord, *post, false) == "" {

@@ -63,7 +63,9 @@ func (s *Store) CreateSession(ctx context.Context, in CreateSessionInput) (*Crea
 		phase = "PLANNING"
 	}
 	mode := strings.ToLower(strings.TrimSpace(in.Mode))
-	if mode != "solo" {
+	switch mode {
+	case "solo", "team", "writing", "research":
+	default:
 		mode = "team"
 	}
 	subReposJSON := "[]"
@@ -224,6 +226,25 @@ func (s *Store) CreateSession(ctx context.Context, in CreateSessionInput) (*Crea
 		return nil, fmt.Errorf("insert write_lease: %w", err)
 	}
 
+	// Initialize an independent write lease row for each attached sub-repository.
+	primaryNorm := normalizeRepoPath(in.RepoRoot)
+	seenSub := map[string]bool{primaryNorm: true}
+	for _, sr := range in.SubRepos {
+		srPath := subRepoEffectivePath(sr)
+		if srPath == "" || seenSub[srPath] {
+			continue
+		}
+		seenSub[srPath] = true
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT OR IGNORE INTO write_leases (session_id, repo_root, uses_main_tree, owner_member, holder_pid, status, updated_at)
+			 VALUES (?, ?, 0, '', 0, 'active', ?)`,
+			sid, srPath, nowUnix,
+		); err != nil {
+			return nil, fmt.Errorf("insert sub_repo write_lease (%s): %w", srPath, err)
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit create session: %w", err)
 	}
@@ -272,7 +293,7 @@ SELECT
     COALESCE(wl.owner_member, '') AS lock_owner,
     COALESCE(wl.uses_main_tree, 0) AS uses_main_tree
 FROM hive_sessions hs
-LEFT JOIN write_leases wl ON wl.session_id = hs.id
+LEFT JOIN write_leases wl ON wl.session_id = hs.id AND wl.repo_root = hs.repo_root
 `
 	var args []any
 	if !includeAll && strings.TrimSpace(repoRoot) != "" {
@@ -324,7 +345,7 @@ SELECT
     COALESCE(wl.owner_member, ''),
     COALESCE(wl.uses_main_tree, 0)
 FROM hive_sessions hs
-LEFT JOIN write_leases wl ON wl.session_id = hs.id
+LEFT JOIN write_leases wl ON wl.session_id = hs.id AND wl.repo_root = hs.repo_root
 WHERE hs.id = ?`, sessionID).Scan(
 		&sess.ID, &sess.Name, &sess.RepoRoot, &sess.Mode, &subReposRaw,
 		&sess.Phase, &sess.Verdict,
@@ -344,7 +365,8 @@ WHERE hs.id = ?`, sessionID).Scan(
 	return &sess, nil
 }
 
-// UpdateSessionSubRepos updates persisted sub_repos_json metadata for a Hive Session.
+// UpdateSessionSubRepos updates persisted sub_repos_json metadata and ensures independent
+// write_leases rows exist for every attached sub-repository (migrating symlink/worktree paths cleanly).
 func (s *Store) UpdateSessionSubRepos(ctx context.Context, sessionID string, subRepos []SubRepoSpec) error {
 	raw := "[]"
 	if len(subRepos) > 0 {
@@ -354,18 +376,142 @@ func (s *Store) UpdateSessionSubRepos(ctx context.Context, sessionID string, sub
 		}
 		raw = string(b)
 	}
-	res, err := s.db.ExecContext(
-		ctx,
-		`UPDATE hive_sessions SET sub_repos_json = ?, updated_at = ? WHERE id = ?`,
-		raw, time.Now().Unix(), sessionID,
-	)
+	nowUnix := time.Now().Unix()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrSessionNotFound
+	defer func() { _ = tx.Rollback() }()
+
+	var primaryRepo, oldSubReposRaw string
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT repo_root, COALESCE(sub_repos_json, '[]') FROM hive_sessions WHERE id = ?`,
+		sessionID,
+	).Scan(&primaryRepo, &oldSubReposRaw); err != nil {
+		if err == sql.ErrNoRows {
+			return ErrSessionNotFound
+		}
+		return err
 	}
-	return nil
+
+	var oldSubRepos []SubRepoSpec
+	if strings.TrimSpace(oldSubReposRaw) != "" && oldSubReposRaw != "[]" {
+		_ = json.Unmarshal([]byte(oldSubReposRaw), &oldSubRepos)
+	}
+	oldByName := make(map[string]string, len(oldSubRepos))
+	for _, osr := range oldSubRepos {
+		if osr.Name != "" {
+			if p := subRepoEffectivePath(osr); p != "" {
+				oldByName[osr.Name] = p
+			}
+		}
+	}
+
+	// Snapshot existing lease repo_root keys so symlink-equivalent paths migrate in-place.
+	var existingLeases []string
+	lrows, err := tx.QueryContext(ctx, `SELECT repo_root FROM write_leases WHERE session_id = ?`, sessionID)
+	if err != nil {
+		return err
+	}
+	for lrows.Next() {
+		var rr string
+		if scanErr := lrows.Scan(&rr); scanErr != nil {
+			lrows.Close()
+			return scanErr
+		}
+		existingLeases = append(existingLeases, rr)
+	}
+	lrows.Close()
+	if err := lrows.Err(); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE hive_sessions SET sub_repos_json = ?, updated_at = ? WHERE id = ?`,
+		raw, nowUnix, sessionID,
+	); err != nil {
+		return err
+	}
+
+	primaryNorm := normalizeRepoPath(primaryRepo)
+	seen := map[string]bool{primaryNorm: true}
+	for _, sr := range subRepos {
+		eff := subRepoEffectivePath(sr)
+		orig := normalizeRepoPath(sr.Path)
+		if eff == "" || seen[eff] || sameRepoPath(eff, primaryRepo) {
+			continue
+		}
+		seen[eff] = true
+
+		// Identify an existing lease row to migrate in place:
+		// 1) exact match already exists -> keep;
+		// 2) symlink-equivalent existing lease row (e.g. macOS /var -> /private/var);
+		// 3) previous effective path for the same sub-repo name or raw sr.Path -> EffectivePath transition.
+		alreadyExact := false
+		migrateFrom := ""
+		for _, ex := range existingLeases {
+			if ex == eff {
+				alreadyExact = true
+				break
+			}
+			if !sameRepoPath(ex, primaryRepo) && sameRepoPath(ex, eff) {
+				migrateFrom = ex
+			}
+		}
+		if alreadyExact {
+			continue
+		}
+		if migrateFrom == "" && orig != "" && orig != eff && !sameRepoPath(orig, primaryRepo) {
+			for _, ex := range existingLeases {
+				if ex == orig || sameRepoPath(ex, orig) {
+					migrateFrom = ex
+					break
+				}
+			}
+		}
+		if migrateFrom == "" && sr.Name != "" {
+			if oldPath := oldByName[sr.Name]; oldPath != "" && oldPath != eff && !sameRepoPath(oldPath, primaryRepo) {
+				for _, ex := range existingLeases {
+					if ex == oldPath {
+						migrateFrom = ex
+						break
+					}
+				}
+			}
+		}
+
+		if migrateFrom != "" {
+			res, uerr := tx.ExecContext(
+				ctx,
+				`UPDATE write_leases SET repo_root = ?, updated_at = ? WHERE session_id = ? AND repo_root = ?`,
+				eff, nowUnix, sessionID, migrateFrom,
+			)
+			if uerr == nil {
+				if n, _ := res.RowsAffected(); n > 0 {
+					for i, ex := range existingLeases {
+						if ex == migrateFrom {
+							existingLeases[i] = eff
+						}
+					}
+					continue
+				}
+			}
+		}
+
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT OR IGNORE INTO write_leases (session_id, repo_root, uses_main_tree, owner_member, holder_pid, status, updated_at)
+			 VALUES (?, ?, 0, '', 0, 'active', ?)`,
+			sessionID, eff, nowUnix,
+		); err != nil {
+			return fmt.Errorf("upsert sub_repo write_lease (%s): %w", eff, err)
+		}
+		existingLeases = append(existingLeases, eff)
+	}
+
+	return tx.Commit()
 }
 
 // ResolveSession resolves a Hive Session strictly following anti-cross-talk rules:
@@ -495,13 +641,17 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
 	return nil
 }
 
-// GetSessionStatus returns full status snapshot (session, lease, members, last 5 posts).
+// GetSessionStatus returns full status snapshot (session, primary lease, all sub-repo leases, members, last 5 posts).
 func (s *Store) GetSessionStatus(ctx context.Context, sessionID string) (*SessionStatus, error) {
 	sess, err := s.GetSession(ctx, sessionID)
 	if err != nil {
 		return nil, err
 	}
 	lease, err := s.GetLease(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	leases, err := s.ListLeases(ctx, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -521,6 +671,7 @@ func (s *Store) GetSessionStatus(ctx context.Context, sessionID string) (*Sessio
 	return &SessionStatus{
 		Session:     *sess,
 		Lease:       *lease,
+		Leases:      leases,
 		Members:     members,
 		RecentPosts: recent,
 	}, nil

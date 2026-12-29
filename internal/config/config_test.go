@@ -85,3 +85,14 @@ func TestLimitsDefaultsLegacyAliasAndSaveRoundTrip(t *testing.T) {
 		t.Fatalf("expected max_turn_footprint_mb in config.toml:\n%s", string(rawAfter))
 	}
 }
+
+func TestValidateDriverAllowsExtendedDrivers(t *testing.T) {
+	for _, d := range []string{"agy", "codex", "claude", "gemini", "opencode", "acp"} {
+		if err := ValidateDriver(d); err != nil {
+			t.Fatalf("expected driver %q to be valid, got %v", d, err)
+		}
+	}
+	if err := ValidateDriver("unknown-cli"); err == nil {
+		t.Fatalf("expected unsupported driver to fail validation")
+	}
+}

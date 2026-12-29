@@ -95,6 +95,8 @@ type AddWorkerParams struct {
 	BranchName    string `json:"branch_name,omitempty"`
 	CreatedBy     string `json:"created_by"`
 	TTLSeconds    int64  `json:"ttl_seconds,omitempty"`
+	PrimaryRepo   string `json:"primary_repo,omitempty"`
+	RemotePeer    string `json:"remote_peer,omitempty"`
 }
 
 type GitContextParams struct {
@@ -143,21 +145,42 @@ type CheckinParams struct {
 }
 
 type PostParams struct {
-	SessionID string   `json:"session_id"`
-	Author    string   `json:"author"`
-	Mentions  []string `json:"mentions"`
-	Type      string   `json:"type"`
-	Title     string   `json:"title"`
-	Body      string   `json:"body"`
-	LockTo    string   `json:"lock_to"`
-	Phase     string   `json:"phase"`
-	Verdict   string   `json:"verdict"`
-	CommitSHA string   `json:"commit_sha"`
+	SessionID        string                 `json:"session_id"`
+	Author           string                 `json:"author"`
+	Mentions         []string               `json:"mentions"`
+	Type             string                 `json:"type"`
+	Title            string                 `json:"title"`
+	Body             string                 `json:"body"`
+	LockTo           string                 `json:"lock_to"`
+	LockRepo         string                 `json:"lock_repo,omitempty"`
+	Phase            string                 `json:"phase"`
+	Verdict          string                 `json:"verdict"`
+	CommitSHA        string                 `json:"commit_sha"`
+	Commits          map[string]string      `json:"commits,omitempty"`
+	Silent           bool                   `json:"silent,omitempty"`
+	Ask              string                 `json:"ask,omitempty"`
+	Options          []store.DecisionOption `json:"options,omitempty"`
+	UntrustedSource  string                 `json:"untrusted_source,omitempty"`
+	CompleteThreadID string                 `json:"complete_thread_id,omitempty"`
 }
 
 type PostResult struct {
 	Post  store.BoardPost  `json:"post"`
 	Lease store.WriteLease `json:"lease"`
+}
+
+type AnswerDecisionParams struct {
+	SessionID string `json:"session_id"`
+	PostSeq   int    `json:"post_seq"`
+	Actor     string `json:"actor,omitempty"`
+	Choice    string `json:"choice"`
+	Comment   string `json:"comment,omitempty"`
+}
+
+type AnswerDecisionResult struct {
+	QuestionPost store.BoardPost  `json:"question_post"`
+	AnswerPost   store.BoardPost  `json:"answer_post"`
+	Lease        store.WriteLease `json:"lease"`
 }
 
 type ReadParams struct {
@@ -171,6 +194,7 @@ type ReadParams struct {
 
 type TransferLockParams struct {
 	SessionID string `json:"session_id"`
+	RepoRoot  string `json:"repo_root,omitempty"`
 	Actor     string `json:"actor"`
 	ToMember  string `json:"to_member"`
 	Reason    string `json:"reason"`
@@ -220,6 +244,8 @@ type SpawnWorkerParams struct {
 	WorkspaceMode string `json:"workspace_mode"`
 	Brief         string `json:"brief"`
 	TTL           string `json:"ttl,omitempty"`
+	PrimaryRepo   string `json:"primary_repo,omitempty"`
+	RemotePeer    string `json:"remote_peer,omitempty"`
 }
 
 type SpawnWorkerResult struct {

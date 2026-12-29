@@ -23,6 +23,8 @@ type AddMemberInput struct {
 	MaxTotalMembers    int
 	TTLExpiresAt       *int64
 	InitialLastReadSeq *int
+	PrimaryRepo        string
+	RemotePeer         string
 }
 
 func insertMemberTx(ctx context.Context, tx *sql.Tx, m Member) error {
@@ -36,12 +38,12 @@ func insertMemberTx(ctx context.Context, tx *sql.Tx, m Member) error {
 			session_id, name, role, driver, model, native_session_id, checkin_token,
 			workspace_mode, worktree_path, branch_name, state, state_reason,
 			last_read_seq, active_turn_id, active_turn_pid, created_by, ttl_expires_at,
-			last_heartbeat_at, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			last_heartbeat_at, created_at, primary_repo, remote_peer
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		m.SessionID, m.Name, m.Role, m.Driver, m.Model, nativeID, m.CheckinToken,
 		m.WorkspaceMode, m.WorktreePath, m.BranchName, m.State, m.StateReason,
 		m.LastReadSeq, m.ActiveTurnID, m.ActiveTurnPID, m.CreatedBy, m.TTLExpiresAt,
-		m.LastHeartbeatAt, m.CreatedAt,
+		m.LastHeartbeatAt, m.CreatedAt, strings.TrimSpace(m.PrimaryRepo), strings.TrimSpace(m.RemotePeer),
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") || strings.Contains(err.Error(), "PRIMARY KEY") {
@@ -115,8 +117,8 @@ func (s *Store) AddMember(ctx context.Context, in AddMemberInput) (*Member, erro
 	var curOwner string
 	if err := tx.QueryRowContext(
 		ctx,
-		`SELECT uses_main_tree, owner_member FROM write_leases WHERE session_id = ?`,
-		in.SessionID,
+		`SELECT uses_main_tree, owner_member FROM write_leases WHERE session_id = ? AND repo_root = ?`,
+		in.SessionID, repoRoot,
 	).Scan(&curUsesMain, &curOwner); err != nil {
 		return nil, fmt.Errorf("read write_lease: %w", err)
 	}
@@ -136,8 +138,8 @@ func (s *Store) AddMember(ctx context.Context, in AddMemberInput) (*Member, erro
 		}
 		if _, err := tx.ExecContext(
 			ctx,
-			`UPDATE write_leases SET uses_main_tree = 1, updated_at = ? WHERE session_id = ?`,
-			nowUnix, in.SessionID,
+			`UPDATE write_leases SET uses_main_tree = 1, updated_at = ? WHERE session_id = ? AND repo_root = ?`,
+			nowUnix, in.SessionID, repoRoot,
 		); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrMainTreeOccupied, err)
 		}
@@ -159,6 +161,9 @@ func (s *Store) AddMember(ctx context.Context, in AddMemberInput) (*Member, erro
 		}
 	}
 
+	primaryRepo := strings.TrimSpace(in.PrimaryRepo)
+	remotePeer := strings.TrimSpace(in.RemotePeer)
+
 	m := Member{
 		SessionID:       in.SessionID,
 		Name:            in.Name,
@@ -172,19 +177,59 @@ func (s *Store) AddMember(ctx context.Context, in AddMemberInput) (*Member, erro
 		TTLExpiresAt:    in.TTLExpiresAt,
 		LastHeartbeatAt: nowUnix,
 		CreatedAt:       nowUnix,
+		PrimaryRepo:     primaryRepo,
+		RemotePeer:      remotePeer,
 	}
 	if err := insertMemberTx(ctx, tx, m); err != nil {
 		return nil, err
 	}
 
-	// If session has no initial write lock owner yet and new member can hold lock, assign it.
-	if curOwner == "" && (in.Role == "worker" || in.Role == "verifier") {
-		if _, err := tx.ExecContext(
-			ctx,
-			`UPDATE write_leases SET owner_member = ?, updated_at = ? WHERE session_id = ?`,
-			in.Name, nowUnix, in.SessionID,
-		); err != nil {
-			return nil, err
+	// Auto-initialize write lease ownership when adding a worker/verifier:
+	// - If PrimaryRepo is specified, resolve its sub-repo lease row and claim it if unowned.
+	// - Otherwise fall back to claiming the primary repo lease if unowned.
+	if in.Role == "worker" || in.Role == "verifier" {
+		if primaryRepo != "" {
+			_, targetRepo, _, rerr := resolveLeaseRepoRoot(ctx, tx, in.SessionID, primaryRepo)
+			if rerr != nil {
+				return nil, rerr
+			}
+			if targetRepo == "" {
+				targetRepo = normalizeRepoPath(primaryRepo)
+			}
+			var subOwner string
+			serr := tx.QueryRowContext(
+				ctx,
+				`SELECT owner_member FROM write_leases WHERE session_id = ? AND repo_root = ?`,
+				in.SessionID, targetRepo,
+			).Scan(&subOwner)
+			if serr == sql.ErrNoRows {
+				if _, ierr := tx.ExecContext(
+					ctx,
+					`INSERT INTO write_leases (session_id, repo_root, uses_main_tree, owner_member, holder_pid, status, updated_at)
+					 VALUES (?, ?, 0, ?, 0, 'active', ?)`,
+					in.SessionID, targetRepo, in.Name, nowUnix,
+				); ierr != nil {
+					return nil, ierr
+				}
+			} else if serr != nil {
+				return nil, serr
+			} else if subOwner == "" {
+				if _, uerr := tx.ExecContext(
+					ctx,
+					`UPDATE write_leases SET owner_member = ?, updated_at = ? WHERE session_id = ? AND repo_root = ?`,
+					in.Name, nowUnix, in.SessionID, targetRepo,
+				); uerr != nil {
+					return nil, uerr
+				}
+			}
+		} else if curOwner == "" {
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE write_leases SET owner_member = ?, updated_at = ? WHERE session_id = ? AND repo_root = ?`,
+				in.Name, nowUnix, in.SessionID, repoRoot,
+			); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -224,7 +269,7 @@ func (s *Store) GetMember(ctx context.Context, sessionID, name string) (*Member,
 SELECT session_id, name, role, driver, model, COALESCE(native_session_id, ''), checkin_token,
        workspace_mode, worktree_path, branch_name, state, state_reason,
        last_read_seq, active_turn_id, active_turn_pid, created_by, ttl_expires_at,
-       last_heartbeat_at, created_at
+       last_heartbeat_at, created_at, COALESCE(primary_repo, ''), COALESCE(remote_peer, '')
 FROM members WHERE session_id = ? AND name = ?`, sessionID, name)
 	m, err := scanMember(row)
 	if err == sql.ErrNoRows {
@@ -242,7 +287,7 @@ func (s *Store) ListMembers(ctx context.Context, sessionID string) ([]Member, er
 SELECT session_id, name, role, driver, model, COALESCE(native_session_id, ''), checkin_token,
        workspace_mode, worktree_path, branch_name, state, state_reason,
        last_read_seq, active_turn_id, active_turn_pid, created_by, ttl_expires_at,
-       last_heartbeat_at, created_at
+       last_heartbeat_at, created_at, COALESCE(primary_repo, ''), COALESCE(remote_peer, '')
 FROM members
 WHERE session_id = ?
 ORDER BY CASE role WHEN 'coordinator' THEN 0 WHEN 'worker' THEN 1 WHEN 'verifier' THEN 2 ELSE 3 END, created_at ASC`, sessionID)
@@ -389,7 +434,7 @@ func (s *Store) RenameMember(ctx context.Context, sessionID, oldName, newName st
 SELECT session_id, name, role, driver, model, COALESCE(native_session_id, ''), checkin_token,
        workspace_mode, worktree_path, branch_name, state, state_reason,
        last_read_seq, active_turn_id, active_turn_pid, created_by, ttl_expires_at,
-       last_heartbeat_at, created_at
+       last_heartbeat_at, created_at, COALESCE(primary_repo, ''), COALESCE(remote_peer, '')
 FROM members WHERE session_id = ? AND name = ?`, sessionID, oldName)
 	cur, err := scanMember(row)
 	if err == sql.ErrNoRows {
@@ -635,7 +680,7 @@ func (s *Store) LookupByNativeSession(ctx context.Context, nativeSessionID strin
 SELECT session_id, name, role, driver, model, COALESCE(native_session_id, ''), checkin_token,
        workspace_mode, worktree_path, branch_name, state, state_reason,
        last_read_seq, active_turn_id, active_turn_pid, created_by, ttl_expires_at,
-       last_heartbeat_at, created_at
+       last_heartbeat_at, created_at, COALESCE(primary_repo, ''), COALESCE(remote_peer, '')
 FROM members WHERE native_session_id = ?`, nativeSessionID)
 	m, err := scanMember(row)
 	if err == sql.ErrNoRows {
@@ -752,7 +797,7 @@ func (s *Store) UpsertAdoptedMember(ctx context.Context, in AdoptMemberInput) (*
 			if oerr == nil && otherSID != "" {
 				return nil, fmt.Errorf("%w: 主目录正由会话 %s 占用，请改用 --workspace worktree", ErrMainTreeOccupied, otherSID)
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE write_leases SET uses_main_tree = 1, updated_at = ? WHERE session_id = ?`, nowUnix, in.SessionID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE write_leases SET uses_main_tree = 1, updated_at = ? WHERE session_id = ? AND repo_root = ?`, nowUnix, in.SessionID, repoRoot); err != nil {
 				return nil, err
 			}
 		}
@@ -920,7 +965,7 @@ func (s *Store) ListAllActiveMembers(ctx context.Context) ([]Member, error) {
 SELECT m.session_id, m.name, m.role, m.driver, m.model, COALESCE(m.native_session_id, ''), m.checkin_token,
        m.workspace_mode, m.worktree_path, m.branch_name, m.state, m.state_reason,
        m.last_read_seq, m.active_turn_id, m.active_turn_pid, m.created_by, m.ttl_expires_at,
-       m.last_heartbeat_at, m.created_at
+       m.last_heartbeat_at, m.created_at, COALESCE(m.primary_repo, ''), COALESCE(m.remote_peer, '')
 FROM members m
 JOIN hive_sessions s ON s.id = m.session_id
 WHERE s.status = 'active'
@@ -952,7 +997,7 @@ func scanMember(r rowScanner) (Member, error) {
 		&m.SessionID, &m.Name, &m.Role, &m.Driver, &m.Model, &m.NativeSessionID, &m.CheckinToken,
 		&m.WorkspaceMode, &m.WorktreePath, &m.BranchName, &m.State, &m.StateReason,
 		&m.LastReadSeq, &m.ActiveTurnID, &m.ActiveTurnPID, &m.CreatedBy, &ttl,
-		&m.LastHeartbeatAt, &m.CreatedAt,
+		&m.LastHeartbeatAt, &m.CreatedAt, &m.PrimaryRepo, &m.RemotePeer,
 	)
 	if err != nil {
 		return Member{}, err

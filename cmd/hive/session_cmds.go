@@ -44,11 +44,19 @@ func newNewSessionCmd() *cobra.Command {
 				}
 				repoDir = cwd
 			}
+			normMode := strings.ToLower(strings.TrimSpace(mode))
+			if normMode != "" {
+				switch normMode {
+				case "solo", "team", "writing", "research":
+				default:
+					return fmt.Errorf("不支持的 --mode %q（允许：solo | team | writing | research）", mode)
+				}
+			}
 			var res store.CreateSessionResult
 			err = client.Call(ctx, "session.create", daemon.CreateSessionParams{
 				Name:        name,
 				RepoRoot:    repoDir,
-				Mode:        mode,
+				Mode:        normMode,
 				CoordDriver: coordDriver,
 				CoordModel:  coordModel,
 				Phase:       phase,
@@ -61,7 +69,7 @@ func newNewSessionCmd() *cobra.Command {
 				return printJSON(res)
 			}
 
-			fmt.Printf("已创建 Hive Session：%s（名称: %s）\n", res.Session.ID, res.Session.Name)
+			fmt.Printf("已创建 Hive Session：%s（名称: %s, 模式: %s）\n", res.Session.ID, res.Session.Name, emptyDash(res.Session.Mode))
 			fmt.Printf("  仓库:     %s\n", res.Session.RepoRoot)
 			fmt.Printf("  阶段:     %s | 判定: %s\n", res.Session.Phase, res.Session.Verdict)
 			mainTreeLabel := "否（隔离 Worktree）"
@@ -91,10 +99,10 @@ func newNewSessionCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&name, "name", "", "Hive Session 可读别名（同仓库活跃 Session 内唯一）")
-	cmd.Flags().StringVar(&coordDriver, "coord", "", "Coordinator 原生 CLI 驱动（agy | codex）")
+	cmd.Flags().StringVar(&coordDriver, "coord", "", "Coordinator 原生 CLI 驱动（agy | codex | claude | gemini | opencode | acp）")
 	cmd.Flags().StringVar(&coordModel, "model", "", "Coordinator 默认模型")
 	cmd.Flags().StringVar(&repoDir, "repo", "", "目标 Git 仓库路径（默认为当前目录）")
-	cmd.Flags().StringVar(&mode, "mode", "", "会话模式（solo | team，默认 team）")
+	cmd.Flags().StringVar(&mode, "mode", "", "会话模式（solo | team | writing | research，默认 team）")
 	cmd.Flags().StringVar(&phase, "phase", "", "初始阶段名称（默认读取 .hive.toml）")
 	cmd.Flags().BoolVar(&empty, "empty", false, "跳过 .hive.toml 模板，仅创建 @coord")
 	cmd.Flags().BoolVar(&launch, "launch", false, "创建后直接 exec 进入原生 @coord 对话")
@@ -178,11 +186,21 @@ func newStatusCmd() *cobra.Command {
 				return printJSON(st)
 			}
 
-			fmt.Printf("Hive Session: %s (%s) [%s]\n", st.Session.ID, st.Session.Name, st.Session.Status)
+			fmt.Printf("Hive Session: %s (%s) [%s / mode=%s]\n", st.Session.ID, st.Session.Name, st.Session.Status, emptyDash(st.Session.Mode))
 			fmt.Printf("仓库路径:     %s\n", st.Session.RepoRoot)
 			fmt.Printf("阶段 / 判定:  %s / %s | 最新帖: #%d\n", st.Session.Phase, st.Session.Verdict, st.Session.LatestSeq)
 			fmt.Printf("写锁状态:     owner=%s | main_tree=%v | status=%s\n",
 				emptyDash(st.Lease.OwnerMember), st.Lease.UsesMainTree, st.Lease.Status)
+			if len(st.Leases) > 1 {
+				fmt.Println("\n多仓写锁:")
+				ltw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+				fmt.Fprintln(ltw, "  REPO\tOWNER\tMAIN_TREE\tSTATUS")
+				for _, l := range st.Leases {
+					fmt.Fprintf(ltw, "  %s\t%s\t%v\t%s\n",
+						l.RepoRoot, emptyDash(l.OwnerMember), l.UsesMainTree, l.Status)
+				}
+				_ = ltw.Flush()
+			}
 
 			fmt.Println("\n成员列表:")
 			tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
@@ -207,8 +225,19 @@ func newStatusCmd() *cobra.Command {
 				if len(p.Mentions) > 0 {
 					mentions = "@" + strings.Join(p.Mentions, ",@")
 				}
-				fmt.Printf("  #%d [%s] @%s -> %s | %s (lock=%s, verdict=%s)\n",
-					p.Seq, p.Type, p.Author, mentions, p.Title, emptyDash(p.LockAfter), emptyDash(p.Verdict))
+				extra := ""
+				if p.Silent {
+					extra += " [静默]"
+				}
+				if p.Ask != "" || len(p.Options) > 0 {
+					if p.AnsweredOption != "" {
+						extra += fmt.Sprintf(" [决策卡:已拍板=%s(#%d)]", p.AnsweredOption, p.AnsweredBySeq)
+					} else {
+						extra += fmt.Sprintf(" [决策卡:待拍板 %q]", p.Ask)
+					}
+				}
+				fmt.Printf("  #%d [%s] @%s -> %s | %s (lock=%s, verdict=%s)%s\n",
+					p.Seq, p.Type, p.Author, mentions, p.Title, emptyDash(p.LockAfter), emptyDash(p.Verdict), extra)
 			}
 			return nil
 		},

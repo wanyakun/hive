@@ -192,8 +192,9 @@ func (sc *Scheduler) EnqueueMembers(sessionID string, memberNames ...string) {
 }
 
 // NotifyPost routes newly created board posts to mentioned non-coordinator members and new lock holders.
+// Silent status posts (e.g. PROGRESS or Silent=true) never wake downstream workers.
 func (sc *Scheduler) NotifyPost(sessionID string, post *store.BoardPost, lease *store.WriteLease) {
-	if post == nil {
+	if post == nil || post.Silent {
 		return
 	}
 	var targets []string
@@ -404,9 +405,12 @@ func (sc *Scheduler) runMemberTurn(
 		triggerSeq = unread[len(unread)-1].Seq
 		reviewRound = unread[len(unread)-1].ReviewRound
 	}
-	lease, err := sc.srv.store.GetLease(bgCtx, sess.ID)
+	lease, err := sc.srv.store.GetRepoLease(bgCtx, sess.ID, member.PrimaryRepo)
 	if err != nil {
-		return
+		lease, err = sc.srv.store.GetLease(bgCtx, sess.ID)
+		if err != nil {
+			return
+		}
 	}
 
 	turn, err := sc.srv.store.StartTurn(bgCtx, store.StartTurnInput{
@@ -440,7 +444,7 @@ func (sc *Scheduler) runMemberTurn(
 	sc.emitTurnEvent(bgCtx, sess.ID, turn.ID, member.Name, "turn_start",
 		fmt.Sprintf("开始无头执行 (%s / trigger #%d)", member.Driver, triggerSeq), "", 0, 0)
 
-	workDir := gate.ResolveMemberWorkDir(sess.RepoRoot, &member)
+	workDir := gate.ResolveMemberRepoWorkDir(sess, &member, "")
 	prompt := driver.BuildTurnPrompt(driver.PromptInput{
 		Session:          *sess,
 		Member:           member,
@@ -588,14 +592,15 @@ func (sc *Scheduler) runMemberTurn(
 	}
 
 	if markStale {
-		if curLease, err := sc.srv.store.GetLease(bgCtx, sess.ID); err == nil && curLease.OwnerMember == member.Name {
-			if stale, err := sc.srv.store.MarkLeaseStale(bgCtx, sess.ID); err == nil {
+		if stales, err := sc.srv.store.MarkMemberLeasesStale(bgCtx, sess.ID, member.Name); err == nil {
+			for i := range stales {
+				stale := stales[i]
 				sc.srv.hub.Publish(StreamEvent{
 					SessionID: sess.ID,
 					Kind:      "lock",
 					TS:        stale.UpdatedAt,
-					Summary:   fmt.Sprintf("写锁 @%s 标记为 stale_alert", stale.OwnerMember),
-					Lease:     stale,
+					Summary:   fmt.Sprintf("写锁 @%s (%s) 标记为 stale_alert", stale.OwnerMember, stale.RepoRoot),
+					Lease:     &stale,
 				})
 			}
 		}
