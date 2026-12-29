@@ -214,8 +214,20 @@ impl WorkspaceApp {
             items.push(PaletteItem {
                 category: "设置",
                 label: "打开设置中心 (⌘,)".into(),
-                detail: "外观 / 终端 / 智能体与编排 / 技能与 MCP / 键盘快捷键".into(),
+                detail: "外观 / 终端 / 智能体与编排 / 通知与拍板桥 / 远端节点 / 技能与 MCP / 键盘快捷键".into(),
                 action: PaletteAction::OpenSettings(None),
+            });
+            items.push(PaletteItem {
+                category: "设置",
+                label: "配置飞书 / Telegram 通知与拍板桥".into(),
+                detail: "设置中心 · 飞书卡片 / Telegram / Webhook 推送与入站远程拍板监听".into(),
+                action: PaletteAction::OpenSettings(Some(SettingsCategory::Notifications)),
+            });
+            items.push(PaletteItem {
+                category: "设置",
+                label: "管理远端配对节点 (Remote Peers)".into(),
+                detail: "设置中心 · 配对远端 hive serve 节点、Ping 测速与分布式执行".into(),
+                action: PaletteAction::OpenSettings(Some(SettingsCategory::RemotePeers)),
             });
             items.push(PaletteItem {
                 category: "动作",
@@ -4562,7 +4574,46 @@ impl WorkspaceApp {
                         this.child(field_label("主责子仓库（多仓独立写锁）", p))
                             .child(repo_chips)
                     })
-                    .child(field_label("执行节点（本机 / 远端配对节点）", p))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(field_label("执行节点（本机 / 远端配对节点）", p))
+                            .child(
+                                div()
+                                    .id("aw-manage-remote-peers")
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(p.bg_sidebar)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .text_size(crate::theme::ui_px(10.5))
+                                    .text_color(p.accent)
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .tooltip(ui_tooltip(
+                                        "管理远端节点",
+                                        "打开设置中心 → 远端节点 (Remote Peers)",
+                                        p,
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|app, _, _, cx| {
+                                            app.close_modal(cx);
+                                            app.open_settings(
+                                                Some(SettingsCategory::RemotePeers),
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("⚙ 管理远端节点"),
+                            ),
+                    )
                     .child({
                         let mut peer_chips = div().flex().flex_wrap().gap_1p5().child(
                             div()

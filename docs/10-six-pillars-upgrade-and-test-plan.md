@@ -191,3 +191,42 @@ flowchart TB
 4. **GPUI 全路径切会话残留 `diff_comments`（#30 P1，`a701483` 修复）**：抽取 `clear_session_scoped_review_state` 统一接入全部 6 处会话切换/清空入口，杜绝跨会话串帖。
 5. **GPUI Diff 解析 `\ No newline at end of file` / 扩展头与非 hunk 假行号（#30 P1，`a701483` 修复）**：`parse_diff_lines` 将 `\ ` 及全部 Git 扩展头归为 `Meta`；Unified 与 Side-by-Side 均引入 `in_hunk` 边界守卫，Side-by-Side 跨 `\ No newline` 保持 Del/Add 配对不断裂。
 6. **并发主工作树提交纯净度修正（#35 阻断，`a701483` 修正）**：剔除误暂存的外部未完成 `daemon_client.rs` hunk，保留外部工作树原样，在独立 `git archive a701483` 快照下复测 `cargo build --release` 0 警告且 `cargo test --release` 88/88 PASS。
+
+---
+
+## 6. `Hive.app` 桌面端与 `hive` 终端 TUI 六大功能可视化操作指南
+
+> 本节汇总六大架构升级能力在 **`Hive.app`（Rust GPUI 桌面端）** 与 **`hive`（Go 终端 TUI）** 中的完整可视化配置、触发与查看入口，覆盖全流程零命令行门槛操作。
+
+### 总览速查表
+
+| 架构支柱 | `Hive.app` 桌面端入口 | `hive` 终端 TUI 入口 | 底层 RPC / 存储 |
+|---|---|---|---|
+| **1. 子仓写锁与写作/多仓门控** | `+ 新建会话 (⌘N)` 选模式（`solo`/`team`/`writing`/`research`）；`+ 添加角色` 选「主责子仓库」；左栏成员显示 `[仓:<name>]`；右栏看板顶部展示多仓锁条，`PLAN` 卡片按子仓芯片调拨写锁 | 新建 Session 弹窗 `←/→` 切模板/模式；添加成员弹窗选「主责子仓」；左栏与 `PLAN` 展示多仓写锁与多仓 commits | `session.create` / `worker.add(primary_repo)` / `lock.list` / `lock.transfer(repo_root)` |
+| **2. Task DAG 与静默进展** | 右栏「看板 & PLAN」展开 `PLAN`：查看 `← t1,t2` 依赖、点击未完成线程右侧 **`✓`** 一键完成并解锁下游、展开 **`+ 添加 DAG 线程`** 表单；发帖选 `PROGRESS` 静默上报 | 右栏 Board / `PLAN` 展示 DAG 依赖标记 `← t1,t2` 与 `[静默]` 徽章 | `session.plan_update` / `board.post(complete_thread_id, silent)` |
+| **3. 团队预设、长期记忆与角色 SOUL** | `+ 新建会话 (⌘N)` 选择团队预设模板并预览阵容；右栏看板顶栏点 **`记忆`** 抽屉（查看版本/体积、单行 `+ 记入记忆`、打开 `.hive/MEMORY.md` 与各角色 `SOUL` 芯片至编辑器 `⌘S` 保存）；Session 右键菜单或 `⌘K` 选「归档当前会话并沉淀记忆…」 | 新建 Session 弹窗 `←/→` 切换 5 套模板/模式；`Ctrl+K` 或 `/memory` 查看 `.hive/MEMORY.md`；Session 菜单 / `Ctrl+K` / `/archive-memory` 归档并沉淀记忆 | `template.list` / `memory.read` / `memory.write` / `soul.list` / `soul.read` / `soul.write` / `session.archive(memory_note)` |
+| **4. 决策卡与 Diff 行级直审** | 右栏看板发帖选 `QUESTION`/`DECISION` 自动展开 `Ask + Options`（末尾加 `*` 标推荐）；卡片上直接点选项按钮拍板；中列 Git Diff（Unified / Side-by-Side）行旁点 `+` 批注，顶栏一键「发送 N 条批注并交锁」 | 右栏 Board 选中未决决策卡直接按数字键 **`1..9`** 拍板；展开详情完整展示选项与已拍板状态 | `board.post(ask, options)` / `board.answer` / `hive review-diff` |
+| **5. 轻量触发器与双向拍板桥** | 右栏看板顶栏点 **`触发器 (N)`** 抽屉（支持条件等待/定时 Cron 新建、快捷芯片填充与取消）；`⌘,` 设置 → **「通知与拍板桥」**（或 `⌘K` 搜「通知与拍板桥」）配置飞书/Telegram/Webhook/入站监听并热生效、一键发送测试通知 | `Ctrl+K` 或 `/triggers` 打开可滚动触发器列表弹窗 | `trigger.list` / `trigger.add` / `trigger.cancel` / `notify.get_config` / `notify.save_config` / `notify.test` |
+| **6. 远端节点与六大一等驱动** | `⌘,` 设置 → **「智能体与编排」** 探测全部 6 大驱动（`agy`/`codex`/`claude`/`gemini`/`opencode`/`acp`）；`⌘,` 设置 → **「远端节点」**（或 `⌘K` 搜「远端节点」 / `+ 添加角色` 弹窗点 **`⚙ 管理远端节点`**）添加节点、Ping 测速、移除与复制 `hive serve` 启动命令；`+ 添加角色` 选执行节点，左栏展示 `[远端:<peer>]` | 新建 Session 与添加成员弹窗支持全部 6 大驱动；添加成员弹窗可选已配对「执行节点 (`RemotePeer`)」；`Ctrl+K` 或 `/peers` 查看远端节点列表 | `peer.list` / `peer.add` / `peer.ping` / `peer.remove` / `worker.add(remote_peer)` |
+
+### 分场景操作指引
+
+1. **创建团队 / 写作 / 调研会话并加载预设阵容**
+   - **`Hive.app`**：按 `⌘N` 或点击左栏 `+ 新建会话` → 选择模式卡片（`标准原生 (solo)` / `研发团队 (team)` / `写作编审 (writing)` / `并行调研 (research)`）→ 非 `solo` 时点选「团队预设模板」（如 `fullstack-redblue`、`writing-editorial`、`research-synthesis`）预览初始角色阵容并创建。
+   - **`hive` TUI**：打开新建 Session 弹窗 → 移至「团队模板」行按 `←/→` 切换 5 套预设（驱动行支持 6 大一等驱动），`Enter` 创建。
+2. **多仓分工、DAG 推进与 Diff 行级直审**
+   - **子仓与远端分配**：在 `+ 添加角色` 弹窗中为角色指定「主责子仓库」与「执行节点」（本机或远端节点），左栏成员行实时显示 `[仓:<name>]` 与 `[远端:<peer>]`。
+   - **按仓调拨写锁 & DAG 管理**：打开右栏「看板 & PLAN」（`⇧⌘4`）→ 展开 `PLAN` 卡片 → 多仓会话先选目标子仓芯片再点成员调拨写锁；点击未完成线程右侧 **`✓`** 即可自动完成并触发下游 DAG 解锁；点击 **`+ 添加 DAG 线程`** 可在线追加依赖线程。
+   - **行级 Diff 审查**：中列打开变更文件 Diff（支持 Unified / Side-by-Side）→ 悬停代码行点击 `+` 录入批注 → 顶部选择目标成员后一键发送 `REVIEW` 批注并交锁。
+3. **跨会话记忆（`MEMORY.md`）与角色灵魂（`SOUL`）可视化维护**
+   - **查看与编辑**：在 `Hive.app` 右栏看板顶栏点击 **`记忆`** 胶囊（或 `⌘K` 搜索「项目记忆」）→ 查看当前版本 `vN` 与体积（上限 `16 KiB`），可直接输入单行经验点 **`+ 记入记忆`**，或点击打开 `.hive/MEMORY.md` 及任意成员 `SOUL` 芯片（`.hive/roles/<name>.md`）到中列编辑器 `⌘S` 保存。
+   - **归档沉淀**：在左栏/顶栏 Session 右键菜单、`⌘K`（`Hive.app`）或 `Ctrl+K` / `/archive-memory`（TUI）选择「归档当前会话并沉淀记忆…」，留空将自动汇总本轮里程碑，也可手写踩坑结论自动写入 `.hive/MEMORY.md`。
+4. **人类决策卡发起与远程双向拍板**
+   - **发起与拍板**：在 `Hive.app` 看板底部发帖栏切至 `QUESTION` 或 `DECISION` → 填写 `Ask` 与候选选项（逗号或 `|` 分隔，末尾 `*` 标记推荐项）发布；在 `Hive.app` 直接点击卡片选项按钮，或在 TUI 看板选中决策卡按数字键 `1..9` 即可拍板。
+   - **配置飞书 / Telegram / Webhook 通知与入站远程拍板**：打开 `⌘,` 设置 → **「通知与拍板桥」**（或 `⌘K` 搜「通知与拍板桥」）→ 填入渠道凭据、入站监听地址（如 `127.0.0.1:9480`）与鉴权 Token（可点击「随机生成 Token」）、勾选推送事件 → 点击 **「保存并热生效」**（`hived` 立即原子落盘并热重载监听端口，绿色状态灯亮起）→ 点击 **「发送测试通知」** 现场验通。
+5. **零 Token 自动触发器（条件等待 & 定时 Cron）**
+   - 在 `Hive.app` 右栏看板顶栏点击 **`触发器 (N)`**（或 `⌘K` 搜「触发器」）→ 切换「条件等待」或「定时 Cron」，点选快捷表达式芯片（`@every 5m` / `@hourly` / `test -f ready.flag`）并选定唤醒目标成员与提示词即可创建；活跃项可随时点「取消」。
+   - 在 TUI 按 `Ctrl+K` 选择「查看当前会话自动触发器 (Triggers)」或输入 `/triggers` 查看实时运行状态与次数。
+6. **配对远端 `hive serve` 节点并派发六大驱动**
+   - 远端宿主机运行 `hive serve --listen 0.0.0.0:9477 --token <密钥>`（可在设置页底部一键复制启动命令）。
+   - 在 `Hive.app` 打开 `⌘,` 设置 → **「远端节点」**（或 `+ 添加角色` 弹窗点击 **`⚙ 管理远端节点`** / `⌘K` 搜「远端节点」）→ 填写节点别名、网关 URL、Bearer Token 与默认工作目录并添加 → 点击 **「Ping 测速」** 实时验证延迟与可用驱动（含 `agy`/`codex`/`claude`/`gemini`/`opencode`/`acp`）→ 添加角色时直接选中该远端节点即可透明远程执行。
