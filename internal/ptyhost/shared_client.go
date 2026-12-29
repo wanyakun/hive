@@ -772,6 +772,23 @@ func RunSharedInteractive(
 	}
 	defer func() { _ = sc.Close() }()
 
+	if tmuxPane := strings.TrimSpace(os.Getenv("TMUX_PANE")); tmuxPane != "" && strings.TrimSpace(sc.PtyID) != "" {
+		paneID := tmuxPane
+		ptyID := strings.TrimSpace(sc.PtyID)
+		go func() {
+			cmd := exec.Command("tmux", "-L", "hive", "set-option", "-p", "-t", paneID, "@hive_pty_id", ptyID)
+			cleanEnv := make([]string, 0, len(os.Environ()))
+			for _, kv := range os.Environ() {
+				if strings.HasPrefix(kv, "TMUX=") || strings.HasPrefix(kv, "TMUX_PANE=") {
+					continue
+				}
+				cleanEnv = append(cleanEnv, kv)
+			}
+			cmd.Env = cleanEnv
+			_ = cmd.Run()
+		}()
+	}
+
 	oldState, rawErr := term.MakeRaw(inFd)
 	if rawErr == nil {
 		defer func() { _ = term.Restore(inFd, oldState) }()

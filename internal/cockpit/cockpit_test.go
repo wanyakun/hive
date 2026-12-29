@@ -1,11 +1,14 @@
 package cockpit
 
 import (
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/wanyakun/hive/internal/ptyhost"
 )
 
 func TestFocusStateRoundTripAndLaunchScript(t *testing.T) {
@@ -689,5 +692,140 @@ func TestSyncCenterOnWorkspaceSelectNeverStealsFocus(t *testing.T) {
 	}
 	if !hasSwapDetached {
 		t.Fatalf("expected detached swap-pane -d, calls=%v", calls)
+	}
+}
+
+func TestSyncCenterAutoMountsSharedPTYWithoutStealingFocus(t *testing.T) {
+	if !IsSupported() {
+		t.Skip("tmux not supported on this platform")
+	}
+	hiveHome := t.TempDir()
+	t.Setenv("HIVE_HOME", hiveHome)
+	ptyhost.UpsertSharedRegistryEntry(hiveHome, ptyhost.SharedPtyRegistryEntry{
+		LogicalKey: ptyhost.AgentLogicalKey("hs_sync", "coord"),
+		PtyID:      "pty_shared_1",
+		SessionID:  "hs_sync",
+		MemberName: "coord",
+		Driver:     "agy",
+		Title:      "@coord",
+		WorkDir:    hiveHome,
+		ChildPID:   uint32(os.Getpid()),
+		UpdatedAt:  time.Now().Unix(),
+	})
+
+	origExec := tmuxExecFn
+	defer func() {
+		tmuxExecFn = origExec
+	}()
+
+	var calls []string
+	tmuxExecFn = func(args ...string) (string, error) {
+		joined := strings.Join(args, " ")
+		calls = append(calls, joined)
+		if len(args) == 0 {
+			return "", nil
+		}
+		switch args[0] {
+		case "list-panes":
+			return strings.Join([]string{
+				"%0\tmain\tleft\t\t0\t38\t0\t",
+				"%1\tmain\tcenter\t__placeholder__\t0\t90\t0\t",
+				"%2\tmain\tright\t\t0\t46\t0\t",
+			}, "\n"), nil
+		case "new-window":
+			return "%9", nil
+		}
+		return "", nil
+	}
+
+	res, err := SyncCenterOnWorkspaceSelect(WorkspaceTmuxSession, "hs_sync", "coord", "agent")
+	if err != nil {
+		t.Fatalf("SyncCenterOnWorkspaceSelect failed: %v", err)
+	}
+	if res != "rebound_shared" {
+		t.Fatalf("expected rebound_shared, got %q (calls=%v)", res, calls)
+	}
+
+	var hasNewWindow, hasPtyIDOpt, hasDetachedSwap bool
+	for _, c := range calls {
+		if strings.HasPrefix(c, "select-pane") {
+			t.Fatalf("SyncCenterOnWorkspaceSelect MUST NOT steal focus via select-pane: %q", c)
+		}
+		if strings.HasPrefix(c, "new-window -d") && strings.Contains(c, "_pty-attach --pty-id 'pty_shared_1'") {
+			hasNewWindow = true
+		}
+		if strings.Contains(c, "set-option -p -t %9 @hive_pty_id pty_shared_1") {
+			hasPtyIDOpt = true
+		}
+		if strings.Contains(c, "swap-pane -d -s %1 -t %9") {
+			hasDetachedSwap = true
+		}
+	}
+	if !hasNewWindow || !hasPtyIDOpt || !hasDetachedSwap {
+		t.Fatalf("expected detached mount + @hive_pty_id + swap-pane -d, got newWin=%v ptyOpt=%v swap=%v calls=%v",
+			hasNewWindow, hasPtyIDOpt, hasDetachedSwap, calls)
+	}
+}
+
+func TestSyncCenterHotRebindsLegacyPaneToSharedPTY(t *testing.T) {
+	if !IsSupported() {
+		t.Skip("tmux not supported on this platform")
+	}
+	hiveHome := t.TempDir()
+	t.Setenv("HIVE_HOME", hiveHome)
+	ptyhost.UpsertSharedRegistryEntry(hiveHome, ptyhost.SharedPtyRegistryEntry{
+		LogicalKey: ptyhost.AgentLogicalKey("hs_sync", "coord"),
+		PtyID:      "pty_shared_2",
+		SessionID:  "hs_sync",
+		MemberName: "coord",
+		Driver:     "agy",
+		Title:      "@coord",
+		WorkDir:    hiveHome,
+		ChildPID:   uint32(os.Getpid()),
+		UpdatedAt:  time.Now().Unix(),
+	})
+
+	origExec := tmuxExecFn
+	defer func() {
+		tmuxExecFn = origExec
+	}()
+
+	var calls []string
+	tmuxExecFn = func(args ...string) (string, error) {
+		joined := strings.Join(args, " ")
+		calls = append(calls, joined)
+		if len(args) > 0 && args[0] == "list-panes" {
+			return strings.Join([]string{
+				"%0\tmain\tleft\t\t0\t38\t0\t",
+				"%4\tmain\tcenter\tagent:hs_sync:coord\t0\t90\t0\t",
+				"%2\tmain\tright\t\t0\t46\t0\t",
+			}, "\n"), nil
+		}
+		return "", nil
+	}
+
+	res, err := SyncCenterOnWorkspaceSelect(WorkspaceTmuxSession, "hs_sync", "coord", "agent")
+	if err != nil {
+		t.Fatalf("SyncCenterOnWorkspaceSelect failed: %v", err)
+	}
+	if res != "rebound_shared" {
+		t.Fatalf("expected rebound_shared, got %q (calls=%v)", res, calls)
+	}
+
+	var hasRespawn, hasPtyIDOpt bool
+	for _, c := range calls {
+		if strings.HasPrefix(c, "select-pane") {
+			t.Fatalf("SyncCenterOnWorkspaceSelect MUST NOT steal focus via select-pane: %q", c)
+		}
+		if strings.HasPrefix(c, "respawn-pane -k -t %4") && strings.Contains(c, "_pty-attach --pty-id 'pty_shared_2'") {
+			hasRespawn = true
+		}
+		if strings.Contains(c, "set-option -p -t %4 @hive_pty_id pty_shared_2") {
+			hasPtyIDOpt = true
+		}
+	}
+	if !hasRespawn || !hasPtyIDOpt {
+		t.Fatalf("expected respawn-pane -k hot-rebind + @hive_pty_id update, got respawn=%v ptyOpt=%v calls=%v",
+			hasRespawn, hasPtyIDOpt, calls)
 	}
 }

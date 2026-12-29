@@ -1030,6 +1030,7 @@ pub struct WorkspaceApp {
     pub unread_tab_ids: HashSet<u64>,
     pub unread_members: HashSet<(String, String)>,
     pub shared_live_ptys: HashMap<String, SharedPtyRegistryEntry>,
+    pub last_pty_registry_mtime: Option<std::time::SystemTime>,
 
     // Right inspector: Agent History & LLM Quotas
     pub agent_history: Vec<AgentHistoryEntry>,
@@ -1356,6 +1357,15 @@ impl WorkspaceApp {
                         app.spinner_frame = (app.spinner_frame + 1) % 8;
                         cx.notify();
                     }
+                    let reg_mtime = std::fs::metadata(pty_host::registry_path(
+                        app.daemon.hive_home(),
+                    ))
+                    .and_then(|m| m.modified())
+                    .ok();
+                    let reg_changed = reg_mtime != app.last_pty_registry_mtime;
+                    if reg_changed {
+                        app.sync_shared_ptys_from_host(cx);
+                    }
                     if has_events {
                         app.handle_stream_events(drained, cx);
                     }
@@ -1365,7 +1375,9 @@ impl WorkspaceApp {
                         } else {
                             app.refresh_active_data(false, cx);
                         }
-                        app.sync_shared_ptys_from_host(cx);
+                        if !reg_changed {
+                            app.sync_shared_ptys_from_host(cx);
+                        }
                         app.sweep_idle_terminals(cx);
                         if app.resource_popover_open
                             || app.ports_popover_open
@@ -1486,6 +1498,7 @@ impl WorkspaceApp {
             unread_tab_ids: HashSet::new(),
             unread_members: HashSet::new(),
             shared_live_ptys: HashMap::new(),
+            last_pty_registry_mtime: None,
             agent_history: Vec::new(),
             agent_history_loading: false,
             history_scope: HistoryScope::Session,
@@ -1568,6 +1581,7 @@ impl WorkspaceApp {
         };
 
         app.refresh_all(cx);
+        app.seed_all_persisted_live_ptys_to_registry();
         app.sync_shared_ptys_from_host(cx);
         app.refresh_llm_quotas_async(cx);
         app.refresh_agent_history_async(cx);
@@ -2752,12 +2766,173 @@ impl WorkspaceApp {
         }
     }
 
+    /// Proactively probes persisted `pty_id`s across ALL saved sessions in `ui-prefs.json` on
+    /// startup and backfills every still-alive `hive-pty-host` session into `~/.hive/pty-registry.json`.
+    /// This guarantees Terminal clients immediately discover live Desktop sessions even for
+    /// background projects/sessions that have not been clicked in Desktop yet.
+    pub fn seed_all_persisted_live_ptys_to_registry(&mut self) {
+        let hive_home = self.daemon.hive_home().to_path_buf();
+        let mut known_pty_ids: HashSet<String> = pty_host::load_live_registry(&hive_home)
+            .into_iter()
+            .map(|e| e.pty_id)
+            .collect();
+        let saved_sessions: Vec<(String, SavedSessionTabs)> = self
+            .prefs
+            .session_tabs
+            .iter()
+            .filter(|(sid, _)| !sid.trim().is_empty() && sid.as_str() != "__default__")
+            .map(|(sid, tabs)| (sid.clone(), tabs.clone()))
+            .collect();
+        let now_ts = chrono::Utc::now().timestamp();
+
+        for (sid, saved) in saved_sessions {
+            let has_unregistered_candidate = saved.tabs.iter().any(|desc| match desc {
+                SavedTabDescriptor::Agent {
+                    was_live: true,
+                    pty_id: Some(pid),
+                    ..
+                }
+                | SavedTabDescriptor::Shell {
+                    agent_driver: Some(_),
+                    pty_id: Some(pid),
+                    ..
+                } => {
+                    let clean = pid.trim();
+                    !clean.is_empty() && !known_pty_ids.contains(clean)
+                }
+                _ => false,
+            });
+            if !has_unregistered_candidate {
+                continue;
+            }
+
+            let repo_root = self
+                .sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| s.repo_root.clone())
+                .unwrap_or_default();
+            let members: Vec<Member> = if let Some(cached) = self.cached_session_members.get(&sid) {
+                cached.clone()
+            } else if let Ok(st) = self.daemon.session_status(&sid) {
+                self.cached_session_members
+                    .insert(sid.clone(), st.members.clone());
+                st.members
+            } else {
+                Vec::new()
+            };
+
+            for desc in saved.tabs {
+                match desc {
+                    SavedTabDescriptor::Agent {
+                        member_name,
+                        was_live: true,
+                        pty_id: Some(pid),
+                        ..
+                    } => {
+                        let clean_pid = pid.trim();
+                        if clean_pid.is_empty() || known_pty_ids.contains(clean_pid) {
+                            continue;
+                        }
+                        if let Ok(conn) = pty_host::attach_via_host(&hive_home, clean_pid, 100, 30)
+                        {
+                            let is_alive = conn.alive;
+                            let child_pid = conn.child_pid;
+                            drop(conn);
+                            if is_alive {
+                                let mem_opt = members.iter().find(|m| m.name == member_name);
+                                let driver = mem_opt
+                                    .map(|m| m.driver.clone())
+                                    .filter(|d| !d.trim().is_empty())
+                                    .unwrap_or_else(|| "agy".to_string());
+                                let work_dir = mem_opt
+                                    .map(|m| m.effective_work_dir(&repo_root))
+                                    .filter(|w| !w.trim().is_empty())
+                                    .unwrap_or_else(|| repo_root.clone());
+                                pty_host::upsert_registry_entry(
+                                    &hive_home,
+                                    SharedPtyRegistryEntry {
+                                        logical_key: agent_logical_key(&sid, &member_name),
+                                        pty_id: clean_pid.to_string(),
+                                        session_id: sid.clone(),
+                                        member_name: member_name.clone(),
+                                        driver,
+                                        title: format!("@{member_name}"),
+                                        work_dir,
+                                        child_pid,
+                                        updated_at: now_ts,
+                                    },
+                                );
+                            }
+                        }
+                        known_pty_ids.insert(clean_pid.to_string());
+                    }
+                    SavedTabDescriptor::Shell {
+                        title,
+                        work_dir,
+                        agent_driver: Some(drv),
+                        native_session_id,
+                        pty_id: Some(pid),
+                    } => {
+                        let clean_pid = pid.trim();
+                        if clean_pid.is_empty() || known_pty_ids.contains(clean_pid) {
+                            continue;
+                        }
+                        if let Ok(conn) = pty_host::attach_via_host(&hive_home, clean_pid, 100, 30)
+                        {
+                            let is_alive = conn.alive;
+                            let child_pid = conn.child_pid;
+                            drop(conn);
+                            if is_alive {
+                                let slot_seed = native_session_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| {
+                                        let trimmed_title = title.trim();
+                                        if trimmed_title.is_empty() {
+                                            clean_pid
+                                        } else {
+                                            trimmed_title
+                                        }
+                                    });
+                                pty_host::upsert_registry_entry(
+                                    &hive_home,
+                                    SharedPtyRegistryEntry {
+                                        logical_key: standalone_logical_key(&sid, &drv, slot_seed),
+                                        pty_id: clean_pid.to_string(),
+                                        session_id: sid.clone(),
+                                        member_name: String::new(),
+                                        driver: drv,
+                                        title,
+                                        work_dir,
+                                        child_pid,
+                                        updated_at: now_ts,
+                                    },
+                                );
+                            }
+                        }
+                        known_pty_ids.insert(clean_pid.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.last_pty_registry_mtime = std::fs::metadata(pty_host::registry_path(&hive_home))
+            .and_then(|m| m.modified())
+            .ok();
+    }
+
     /// Synchronizes live shared PTYs from `hive-pty-host` / `~/.hive/pty-registry.json`:
     /// - Keeps `shared_live_ptys` fresh so left sidebar dots reflect Terminal-launched CLI sessions.
     /// - Auto-attaches any Terminal-launched Agent PTY belonging to the currently active Hive Session
     ///   as a live synced tab without stealing keyboard focus.
     pub fn sync_shared_ptys_from_host(&mut self, cx: &mut Context<Self>) {
         let entries = pty_host::list_shared_ptys(self.daemon.hive_home());
+        self.last_pty_registry_mtime =
+            std::fs::metadata(pty_host::registry_path(self.daemon.hive_home()))
+                .and_then(|m| m.modified())
+                .ok();
         let mut next_map: HashMap<String, SharedPtyRegistryEntry> = HashMap::new();
         for e in &entries {
             if !e.logical_key.trim().is_empty() {
@@ -2831,9 +3006,21 @@ impl WorkspaceApp {
                 ) {
                     let tv = self.create_terminal_view(sess, cx);
                     let alloc_id = self.alloc_tab_id();
-                    let mounted_tid = {
+                    let active_member_matches = self.active_member_name == mname;
+                    let (mounted_tid, old_tv_to_detach) = {
                         let set = self.session_tabs.entry(active_sid.clone()).or_default();
-                        if let Some(existing) = set.tabs.iter_mut().find(|t| {
+                        let primary_is_unlaunched = set
+                            .resolved_primary_index()
+                            .and_then(|i| set.tabs.get(i))
+                            .map(|t| {
+                                matches!(
+                                    &t.kind,
+                                    TabKind::AgentCli { terminal: None, .. }
+                                )
+                            })
+                            .unwrap_or(true);
+                        let mut detached_old: Option<Entity<TerminalView>> = None;
+                        let tid = if let Some(existing) = set.tabs.iter_mut().find(|t| {
                             matches!(&t.kind, TabKind::AgentCli { member_name, .. } if member_name == &mname)
                         }) {
                             if let TabKind::AgentCli {
@@ -2842,7 +3029,7 @@ impl WorkspaceApp {
                                 ..
                             } = &mut existing.kind
                             {
-                                *terminal = Some(tv);
+                                detached_old = terminal.replace(tv);
                                 *started_at = now_ts;
                             }
                             existing.id
@@ -2858,8 +3045,22 @@ impl WorkspaceApp {
                                 },
                             });
                             alloc_id
+                        };
+                        let should_activate = set.tabs.len() == 1
+                            || set.primary_active_tab_id == Some(tid)
+                            || (active_member_matches && primary_is_unlaunched);
+                        if should_activate {
+                            set.primary_active_tab_id = Some(tid);
+                            if let Some(pos) = set.tabs.iter().position(|t| t.id == tid) {
+                                set.active_index = pos;
+                            }
+                            set.rebalance_pane_groups();
                         }
+                        (tid, detached_old)
                     };
+                    if let Some(old_tv) = old_tv_to_detach {
+                        old_tv.read(cx).session().detach();
+                    }
                     self.hibernated_tabs.remove(&mounted_tid);
                     self.tab_pty_ids.insert(mounted_tid, entry.pty_id.clone());
                     self.touch_tab_activity(mounted_tid);
@@ -2889,21 +3090,68 @@ impl WorkspaceApp {
                     None,
                 ) {
                     let tv = self.create_terminal_view(sess, cx);
-                    let id = self.alloc_tab_id();
-                    let set = self.session_tabs.entry(active_sid.clone()).or_default();
-                    set.tabs.push(WorkspaceTab {
-                        id,
-                        title,
-                        kind: TabKind::Shell {
-                            work_dir,
-                            terminal: tv,
-                            agent_driver: Some(entry.driver.clone()),
-                            native_session_id: None,
-                            started_at: now_ts,
-                        },
-                    });
-                    self.tab_pty_ids.insert(id, entry.pty_id.clone());
-                    self.touch_tab_activity(id);
+                    let alloc_id = self.alloc_tab_id();
+                    let (mounted_tid, old_tv_to_detach) = {
+                        let set = self.session_tabs.entry(active_sid.clone()).or_default();
+                        let primary_is_unlaunched = set
+                            .resolved_primary_index()
+                            .and_then(|i| set.tabs.get(i))
+                            .map(|t| {
+                                matches!(
+                                    &t.kind,
+                                    TabKind::AgentCli { terminal: None, .. }
+                                )
+                            })
+                            .unwrap_or(true);
+                        let existing_tid = set.tabs.iter().find_map(|t| {
+                            self.tab_pty_ids
+                                .get(&t.id)
+                                .filter(|p| *p == &entry.pty_id)
+                                .map(|_| t.id)
+                        });
+                        let mut detached_old: Option<Entity<TerminalView>> = None;
+                        let tid = if let Some(etid) = existing_tid {
+                            if let Some(existing) = set.tabs.iter_mut().find(|t| t.id == etid) {
+                                if let TabKind::Shell {
+                                    terminal,
+                                    started_at,
+                                    ..
+                                } = &mut existing.kind
+                                {
+                                    detached_old = Some(std::mem::replace(terminal, tv));
+                                    *started_at = now_ts;
+                                }
+                            }
+                            etid
+                        } else {
+                            set.tabs.push(WorkspaceTab {
+                                id: alloc_id,
+                                title,
+                                kind: TabKind::Shell {
+                                    work_dir,
+                                    terminal: tv,
+                                    agent_driver: Some(entry.driver.clone()),
+                                    native_session_id: None,
+                                    started_at: now_ts,
+                                },
+                            });
+                            alloc_id
+                        };
+                        if set.tabs.len() == 1 || primary_is_unlaunched {
+                            set.primary_active_tab_id = Some(tid);
+                            if let Some(pos) = set.tabs.iter().position(|t| t.id == tid) {
+                                set.active_index = pos;
+                            }
+                            set.rebalance_pane_groups();
+                        }
+                        (tid, detached_old)
+                    };
+                    if let Some(old_tv) = old_tv_to_detach {
+                        old_tv.read(cx).session().detach();
+                    }
+                    self.hibernated_tabs.remove(&mounted_tid);
+                    self.tab_pty_ids.insert(mounted_tid, entry.pty_id.clone());
+                    self.touch_tab_activity(mounted_tid);
                     attached_any = true;
                 }
             }

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 
 	"github.com/wanyakun/hive/internal/cockpit"
 	"github.com/wanyakun/hive/internal/config"
+	"github.com/wanyakun/hive/internal/ptyhost"
 	"github.com/wanyakun/hive/internal/store"
 )
 
@@ -142,6 +144,56 @@ func (m *BoardModel) applyExternalFocusTick() tea.Cmd {
 		return nil
 	}
 
+	var regCmds []tea.Cmd
+	if paths, perr := config.ResolveHomePaths(); perr == nil {
+		if fi, serr := os.Stat(ptyhost.SharedRegistryPath(paths.Root)); serr == nil {
+			regMod := fi.ModTime()
+			if !regMod.Equal(m.ptyRegistryMod) {
+				if m.isCockpitLeft() {
+					if m.centerMode == "file" || m.centerMode == "diff" {
+						m.ptyRegistryMod = regMod
+					} else {
+						tmuxSess := m.cockpitTmuxSession()
+						centerMode := m.centerMode
+						node := m.selectedTreeNode()
+						if node != nil && node.kind == nodeStandaloneAgent && strings.TrimSpace(node.sharedPtyID) != "" {
+							m.ptyRegistryMod = regMod
+							pid := node.sharedPtyID
+							wd := node.sharedWorkDir
+							title := node.sharedTitle
+							regCmds = append(regCmds, func() tea.Msg {
+								_, _ = cockpit.SyncStandalonePTYInWorkspace("", tmuxSess, pid, wd, title)
+								return nil
+							})
+						} else {
+							sid := m.sessionID
+							member := ""
+							if node != nil && node.kind == nodeMember {
+								if strings.TrimSpace(node.sessionID) != "" {
+									sid = node.sessionID
+								}
+								member = node.memberName
+							} else if cur := m.currentMember(); cur != nil {
+								member = cur.Name
+							}
+							if strings.TrimSpace(sid) != "" && strings.TrimSpace(member) != "" {
+								m.ptyRegistryMod = regMod
+								regCmds = append(regCmds, func() tea.Msg {
+									_, _ = cockpit.SyncCenterOnWorkspaceSelect(tmuxSess, sid, member, centerMode)
+									return nil
+								})
+							}
+						}
+					}
+				} else {
+					m.ptyRegistryMod = regMod
+				}
+			}
+		} else if !m.ptyRegistryMod.IsZero() {
+			m.ptyRegistryMod = time.Time{}
+		}
+	}
+
 	var (
 		st  cockpit.FocusState
 		mt  time.Time
@@ -153,12 +205,16 @@ func (m *BoardModel) applyExternalFocusTick() tea.Cmd {
 		st, mt, err = cockpit.ReadFocusState(m.sessionID)
 	}
 	if err != nil || !mt.After(m.cockpitFocusMod) {
+		if len(regCmds) > 0 {
+			return tea.Batch(append([]tea.Cmd{cockpitPollTickCmd()}, regCmds...)...)
+		}
 		return cockpitPollTickCmd()
 	}
 	m.cockpitFocusMod = mt
 
 	var cmds []tea.Cmd
 	cmds = append(cmds, cockpitPollTickCmd())
+	cmds = append(cmds, regCmds...)
 
 	// 1. Live theme & sidebar visibility sync across all 3 panes.
 	if st.ThemeID != "" && st.ThemeID != m.themeID {

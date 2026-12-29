@@ -461,6 +461,25 @@ func (m *BoardModel) onTreeCursorChanged() tea.Cmd {
 			cmds = append(cmds, c)
 		}
 		return tea.Batch(cmds...)
+
+	case nodeStandaloneAgent:
+		if node.sessionID != "" && node.sessionID != m.sessionID {
+			cmds = append(cmds, m.switchActiveSessionInPlace(node.sessionID, ""))
+		}
+		if c := m.publishCockpitFocusCmd(); c != nil {
+			cmds = append(cmds, c)
+		}
+		if m.isCockpitLeft() && strings.TrimSpace(node.sharedPtyID) != "" && m.centerMode != "file" && m.centerMode != "diff" {
+			tmuxSess := m.cockpitTmuxSession()
+			pid := node.sharedPtyID
+			wd := node.sharedWorkDir
+			title := node.sharedTitle
+			cmds = append(cmds, func() tea.Msg {
+				_, _ = cockpit.SyncStandalonePTYInWorkspace("", tmuxSess, pid, wd, title)
+				return nil
+			})
+		}
+		return tea.Batch(cmds...)
 	}
 	return nil
 }

@@ -312,6 +312,7 @@ type BoardModel struct {
 	cockpitSessionID  string
 	cockpitStartCoord bool
 	cockpitFocusMod   time.Time
+	ptyRegistryMod    time.Time
 
 	subCh        chan daemon.StreamEvent
 	subCancel    context.CancelFunc
