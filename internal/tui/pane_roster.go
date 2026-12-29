@@ -57,7 +57,7 @@ func renderRosterBox(m *BoardModel, width, height int) string {
 		statusStyled, statusPlain := memberRowStatusDot(mem, hasLiveTTY, m.pulsePhase)
 		brand := agentBrandGlyph(mem.Driver)
 		lockMark := ""
-		if !isRetired && m.status.Lease.OwnerMember == mem.Name {
+		if !isRetired && memberHasAnyWriteLock(m.status, mem.Name) {
 			lockMark = " 🔒"
 		}
 		ageTS := mem.LastHeartbeatAt
@@ -123,6 +123,13 @@ func renderRosterBox(m *BoardModel, width, height int) string {
 		memberLines = append(memberLines, styleMuted.Render("选中 @coord 按 Enter 分屏对话"))
 	}
 
+	// Multi-repo write leases summary when session tracks multiple sub-repos.
+	if len(m.status.Leases) > 1 {
+		memberLines = append(memberLines, "")
+		memberLines = append(memberLines, styleMuted.Render(truncateANSI(fmt.Sprintf("── 🔒 子仓写锁 (%d) ──", len(m.status.Leases)), innerW)))
+		memberLines = append(memberLines, formatMultiRepoLeaseRows(m.status, innerW)...)
+	}
+
 	// Plan section below members: now a first-class selectable item (index = len(Members)+1)!
 	plan := m.parseCurrentPlan()
 	planSelected := m.isPlanSelected()
@@ -143,6 +150,7 @@ func renderRosterBox(m *BoardModel, width, height int) string {
 		if plan.GoalLine != "" {
 			memberLines = append(memberLines, styleMuted.Render("  "+plan.GoalLine))
 		}
+		hasDAG := planHasDAGDeps(plan.Threads)
 		for _, th := range plan.Threads {
 			icon := "○"
 			switch strings.ToLower(th.Status) {
@@ -154,10 +162,24 @@ func renderRosterBox(m *BoardModel, width, height int) string {
 				icon = styleError.Render("✗")
 			}
 			label := th.Name
+			if hasDAG && strings.TrimSpace(th.ID) != "" {
+				label = fmt.Sprintf("[%s] %s", strings.TrimSpace(th.ID), th.Name)
+			}
 			if th.Owner != "" {
 				label += " (@" + th.Owner + ")"
 			}
-			memberLines = append(memberLines, fmt.Sprintf("  %s %s", icon, label))
+			base := fmt.Sprintf("  %s %s", icon, label)
+			depsTag := formatThreadDeps(th.Deps)
+			if depsTag == "" {
+				memberLines = append(memberLines, truncateANSI(base, innerW))
+			} else if visWidth(base)+1+visWidth(depsTag) <= innerW {
+				memberLines = append(memberLines, base+" "+styleMuted.Render(depsTag))
+			} else {
+				memberLines = append(memberLines, truncateANSI(base, innerW))
+				for _, wl := range wrapLine(depsTag, maxInt(6, innerW-4)) {
+					memberLines = append(memberLines, styleMuted.Render("    "+wl))
+				}
+			}
 		}
 		if len(plan.Tasks) > 0 {
 			keys := make([]string, 0, len(plan.Tasks))

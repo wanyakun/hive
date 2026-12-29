@@ -140,7 +140,9 @@ func renderPlanDetailBox(m *BoardModel, width, height, innerW, innerH int, focus
 	plan := m.parseCurrentPlan()
 
 	lockStr := "无锁"
-	if m.status.Lease.OwnerMember != "" {
+	if len(m.status.Leases) > 1 {
+		lockStr = fmt.Sprintf("多仓(%d)", len(m.status.Leases))
+	} else if m.status.Lease.OwnerMember != "" {
 		lockStr = "@" + m.status.Lease.OwnerMember
 	}
 	header := []string{
@@ -152,6 +154,11 @@ func renderPlanDetailBox(m *BoardModel, width, height, innerW, innerH int, focus
 	}
 
 	var body []string
+	if len(m.status.Leases) > 1 {
+		body = append(body, styleSectionTitle.Render(fmt.Sprintf("🔒 多仓写锁 (%d)", len(m.status.Leases))))
+		body = append(body, formatMultiRepoLeaseRows(m.status, innerW)...)
+		body = append(body, "")
+	}
 	if plan.GoalTitle == "" && plan.GoalLine == "" && len(plan.Threads) == 0 && len(plan.Tasks) == 0 {
 		body = append(body, styleSectionTitle.Render("当前 Session 尚未设置全局计划 (PLAN)"))
 		body = append(body, "")
@@ -181,6 +188,8 @@ func renderPlanDetailBox(m *BoardModel, width, height, innerW, innerH int, focus
 		if len(plan.Threads) > 0 {
 			body = append(body, "")
 			body = append(body, styleSectionTitle.Render(fmt.Sprintf("🧵 并行子任务线程 (%d)", len(plan.Threads))))
+			hasDAG := planHasDAGDeps(plan.Threads)
+			depStyle := lipgloss.NewStyle().Foreground(colorAccent)
 			for _, th := range plan.Threads {
 				badge := styleMuted.Render("○ 待处理")
 				switch strings.ToLower(th.Status) {
@@ -195,8 +204,22 @@ func renderPlanDetailBox(m *BoardModel, width, height, innerW, innerH int, focus
 				if th.Owner != "" {
 					ownerPart = " (@" + th.Owner + ")"
 				}
-				head := fmt.Sprintf("  %s  %s%s", badge, styleHeaderMeta.Render(th.Name), styleMuted.Render(ownerPart))
-				body = append(body, head)
+				displayName := th.Name
+				if hasDAG && strings.TrimSpace(th.ID) != "" {
+					displayName = fmt.Sprintf("[%s] %s", strings.TrimSpace(th.ID), th.Name)
+				}
+				head := fmt.Sprintf("  %s  %s%s", badge, styleHeaderMeta.Render(displayName), styleMuted.Render(ownerPart))
+				depsTag := formatThreadDeps(th.Deps)
+				if depsTag == "" {
+					body = append(body, truncateANSI(head, innerW))
+				} else if visWidth(head)+2+visWidth(depsTag) <= innerW {
+					body = append(body, head+"  "+depStyle.Render(depsTag))
+				} else {
+					body = append(body, truncateANSI(head, innerW))
+					for _, wl := range wrapLine(depsTag, maxInt(8, innerW-6)) {
+						body = append(body, truncateANSI("      "+depStyle.Render(wl), innerW))
+					}
+				}
 				if strings.TrimSpace(th.Summary) != "" {
 					for _, wl := range wrapLine(strings.TrimSpace(th.Summary), maxInt(10, innerW-6)) {
 						body = append(body, styleMuted.Render("      "+wl))

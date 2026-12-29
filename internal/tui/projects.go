@@ -151,6 +151,8 @@ type treeNode struct {
 	memberIdx        int
 	member           *store.Member
 	leaseOwner       string
+	hasWriteLock     bool
+	multiLeaseTag    string
 	planGoal         string
 	sessionCount     int
 	activeCount      int
@@ -307,15 +309,30 @@ func BuildWorkspaceTreeNodes(
 					}
 				}
 			}
+			sessLeaseTag := ""
+			if hasStatus && len(st.Leases) > 1 {
+				var held []string
+				for _, l := range st.Leases {
+					if strings.TrimSpace(l.OwnerMember) != "" && l.Status != "released" {
+						held = append(held, resolveLeaseRepoName(l, st.Session)+":@"+l.OwnerMember)
+					}
+				}
+				if len(held) > 0 {
+					sessLeaseTag = " 🔒" + strings.Join(held, ",")
+				} else {
+					sessLeaseTag = fmt.Sprintf(" 🔓多仓(%d)", len(st.Leases))
+				}
+			}
 			nodes = append(nodes, treeNode{
-				kind:        nodeSession,
-				repoRoot:    g.repoRoot,
-				projectName: g.name,
-				sessionID:   sess.ID,
-				session:     &sessCopy,
-				leaseOwner:  sess.LockOwner,
-				unreadCount: sessUnread,
-				expanded:    sExp,
+				kind:          nodeSession,
+				repoRoot:      g.repoRoot,
+				projectName:   g.name,
+				sessionID:     sess.ID,
+				session:       &sessCopy,
+				leaseOwner:    sess.LockOwner,
+				multiLeaseTag: sessLeaseTag,
+				unreadCount:   sessUnread,
+				expanded:      sExp,
 			})
 			if !sExp {
 				continue
@@ -363,17 +380,18 @@ func BuildWorkspaceTreeNodes(
 						memUnread = latest - memCopy.LastReadSeq
 					}
 					nodes = append(nodes, treeNode{
-						kind:        nodeMember,
-						repoRoot:    g.repoRoot,
-						projectName: g.name,
-						sessionID:   sess.ID,
-						session:     &sessCopy,
-						groupKind:   groupKind,
-						memberName:  memCopy.Name,
-						memberIdx:   im.idx,
-						member:      &memCopy,
-						leaseOwner:  leaseOwner,
-						unreadCount: memUnread,
+						kind:         nodeMember,
+						repoRoot:     g.repoRoot,
+						projectName:  g.name,
+						sessionID:    sess.ID,
+						session:      &sessCopy,
+						groupKind:    groupKind,
+						memberName:   memCopy.Name,
+						memberIdx:    im.idx,
+						member:       &memCopy,
+						leaseOwner:   leaseOwner,
+						hasWriteLock: memberHasAnyWriteLock(st, memCopy.Name),
+						unreadCount:  memUnread,
 					})
 				}
 
