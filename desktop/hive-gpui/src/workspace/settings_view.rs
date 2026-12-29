@@ -17,6 +17,9 @@ use crate::text_input::{TextField, TextFieldEvent};
 use crate::theme::{AgentUserConfig, ThemeId, ThemePalette};
 use crate::workspace::{ModalState, TITLEBAR_HEIGHT, WorkspaceApp, send_macos_notification};
 
+#[path = "settings_notify_peers.rs"]
+mod settings_notify_peers;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredAgentCli {
     pub name: &'static str,
@@ -34,7 +37,10 @@ pub fn collect_agent_cli_search_dirs() -> Vec<PathBuf> {
 pub fn discover_agent_clis_in_dirs(search_dirs: &[PathBuf]) -> Vec<DiscoveredAgentCli> {
     let mut result = Vec::new();
     for spec in AGENT_SPECS {
-        let first_class = matches!(spec.id, "agy" | "codex" | "claude");
+        let first_class = matches!(
+            spec.id,
+            "agy" | "codex" | "claude" | "gemini" | "opencode" | "acp"
+        );
         let found = spec.detect_cmds.iter().find_map(|cmd| {
             search_dirs.iter().find_map(|dir| {
                 let cand = dir.join(cmd);
@@ -194,7 +200,19 @@ impl WorkspaceApp {
                 SettingsCategory::Agents,
                 UiIcon::Cpu,
                 "智能体",
-                "智能体 驱动 模型 权限 通知 内存 swap 磁盘 熔断 agy codex claude grok path config.toml",
+                "智能体 驱动 模型 权限 通知 内存 swap 磁盘 熔断 agy codex claude gemini opencode acp grok path config.toml",
+            ),
+            (
+                SettingsCategory::Notifications,
+                UiIcon::Bell,
+                "通知与拍板桥",
+                "飞书 telegram webhook 通知 远程拍板 inbound feishu token 桥",
+            ),
+            (
+                SettingsCategory::RemotePeers,
+                UiIcon::Globe,
+                "远端节点",
+                "remote peer serve 远端 节点 服务器 配对 分布式",
             ),
             (
                 SettingsCategory::SkillsMcp,
@@ -293,6 +311,12 @@ impl WorkspaceApp {
             SettingsCategory::Terminal => self.render_settings_terminal(cx).into_any_element(),
             SettingsCategory::Agents => {
                 self.render_settings_agents(&config_path, cx).into_any_element()
+            }
+            SettingsCategory::Notifications => {
+                self.render_settings_notifications(cx).into_any_element()
+            }
+            SettingsCategory::RemotePeers => {
+                self.render_settings_remote_peers(cx).into_any_element()
             }
             SettingsCategory::QuickCommands => {
                 self.render_settings_quick_commands(cx).into_any_element()
@@ -3329,7 +3353,10 @@ pub fn parse_hive_config_toml(raw: &str) -> HiveConfigForm {
         match (section.as_str(), key) {
             ("coordinator", "driver") => {
                 let s = unquote_toml_str(val);
-                if matches!(s.as_str(), "agy" | "codex" | "claude" | "gemini" | "opencode") {
+                if matches!(
+                    s.as_str(),
+                    "agy" | "codex" | "claude" | "gemini" | "opencode" | "acp"
+                ) {
                     form.driver = s;
                 }
             }
@@ -3598,6 +3625,7 @@ protected_paths = ["src", "tests"]
         std::fs::write(bin_dir.join("agy"), "#!/bin/sh\n").unwrap();
         std::fs::write(bin_dir.join("claude"), "#!/bin/sh\n").unwrap();
         std::fs::write(bin_dir.join("gemini"), "#!/bin/sh\n").unwrap();
+        std::fs::write(bin_dir.join("acp-agent"), "#!/bin/sh\n").unwrap();
 
         let clis = discover_agent_clis_in_dirs(&[bin_dir]);
         let agy = clis.iter().find(|c| c.name == "agy").unwrap();
@@ -3607,9 +3635,14 @@ protected_paths = ["src", "tests"]
         let codex = clis.iter().find(|c| c.name == "codex").unwrap();
         assert!(!codex.installed && codex.first_class);
         let gemini = clis.iter().find(|c| c.name == "gemini").unwrap();
-        assert!(gemini.installed && !gemini.first_class);
+        assert!(gemini.installed && gemini.first_class);
+        let opencode = clis.iter().find(|c| c.name == "opencode").unwrap();
+        assert!(!opencode.installed && opencode.first_class);
+        let acp = clis.iter().find(|c| c.name == "acp").unwrap();
+        assert!(acp.installed && acp.first_class);
         // Uninstalled non-first-class CLI should not clutter the list
-        assert!(clis.iter().all(|c| c.name != "opencode"));
+        assert!(clis.iter().all(|c| c.name != "aider"));
+        assert!(clis.iter().all(|c| c.name != "grok"));
 
         let agy_presets = model_presets_for_driver("agy");
         assert!(agy_presets.iter().any(|(v, _)| v == "gemini-4-neon-xhigh"));
@@ -3619,10 +3652,20 @@ protected_paths = ["src", "tests"]
         assert!(claude_presets.iter().any(|(v, _)| v == "opus"));
         assert!(claude_presets.iter().any(|(v, _)| v == "sonnet"));
         assert!(claude_presets.iter().any(|(v, _)| v == "haiku"));
+        let gemini_presets = model_presets_for_driver("gemini");
+        assert!(gemini_presets.iter().any(|(v, _)| v == "gemini-2.5-pro"));
+        let opencode_presets = model_presets_for_driver("opencode");
+        assert!(opencode_presets.len() >= 3);
+        let acp_presets = model_presets_for_driver("acp");
+        assert!(acp_presets.iter().any(|(v, _)| v == "default"));
 
-        // Verify claude driver parses and persists in config.toml
+        // Verify claude & acp drivers parse and persist in config.toml
         let parsed = parse_hive_config_toml("[coordinator]\ndriver = \"claude\"\nmodel = \"opus\"\n");
         assert_eq!(parsed.driver, "claude");
         assert_eq!(parsed.model, "opus");
+        let parsed_acp =
+            parse_hive_config_toml("[coordinator]\ndriver = \"acp\"\nmodel = \"default\"\n");
+        assert_eq!(parsed_acp.driver, "acp");
+        assert_eq!(parsed_acp.model, "default");
     }
 }

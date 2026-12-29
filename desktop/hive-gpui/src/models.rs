@@ -1116,6 +1116,8 @@ pub enum SettingsCategory {
     Appearance,
     Terminal,
     Agents,
+    Notifications,
+    RemotePeers,
     #[allow(dead_code)]
     QuickCommands,
     SkillsMcp,

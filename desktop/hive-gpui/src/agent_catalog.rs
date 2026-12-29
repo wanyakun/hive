@@ -24,7 +24,7 @@ pub enum ResumeKind {
     GenericResume,   // `<bin> --resume <id>`
 }
 
-/// Built-in catalog of 20 mainstream local AI Agent CLIs for automatic host discovery.
+/// Built-in catalog of mainstream local AI Agent CLIs for automatic host discovery.
 pub const AGENT_SPECS: &[AgentSpec] = &[
     AgentSpec {
         id: "agy",
@@ -79,6 +79,15 @@ pub const AGENT_SPECS: &[AgentSpec] = &[
         permission_auto_flag: "",
         permission_full_flag: "",
         description: "OpenCode Terminal Agent",
+    },
+    AgentSpec {
+        id: "acp",
+        display_name: "ACP Agent",
+        detect_cmds: &["acp-agent"],
+        resume_kind: ResumeKind::FlagResume,
+        permission_auto_flag: "",
+        permission_full_flag: "",
+        description: "Agent Client Protocol (JSON-RPC stdio)",
     },
     AgentSpec {
         id: "cursor",
@@ -227,6 +236,9 @@ pub fn find_agent_spec(id: &str) -> Option<&'static AgentSpec> {
     let norm = match lower.as_str() {
         "antigravity" => "agy",
         "claude-code" | "claude-agent-teams" => "claude",
+        "gemini-cli" => "gemini",
+        "opencode2" | "open-code" => "opencode",
+        "acp-agent" | "acp-cli" => "acp",
         "cursor-agent" => "cursor",
         "qwen-code" => "qwen",
         "mistral-vibe" => "vibe",
@@ -545,8 +557,8 @@ pub fn detect_agent_account(agent_id: &str, home_dir: &Path) -> Option<String> {
 
 /// Model presets dynamically matched to any discovered agent CLI.
 pub fn model_presets_for_agent(driver: &str) -> Vec<(String, String)> {
-    match driver.trim().to_ascii_lowercase().as_str() {
-        "agy" | "antigravity" => vec![
+    match normalize_agent_driver_id(driver).as_str() {
+        "agy" => vec![
             (String::new(), "默认 (继承 CLI)".into()),
             ("gemini-4-carbon-high".into(), "gemini-4-carbon-high".into()),
             ("gemini-4-neon-xhigh".into(), "gemini-4-neon-xhigh".into()),
@@ -572,9 +584,21 @@ pub fn model_presets_for_agent(driver: &str) -> Vec<(String, String)> {
             ("grok-code-fast-1".into(), "Grok Code Fast".into()),
         ],
         "gemini" => vec![
-            ("".into(), "默认".into()),
+            (String::new(), "默认 (继承 Gemini)".into()),
             ("gemini-2.5-pro".into(), "Gemini 2.5 Pro".into()),
             ("gemini-2.5-flash".into(), "Gemini 2.5 Flash".into()),
+        ],
+        "opencode" => vec![
+            (String::new(), "默认 (继承 OpenCode)".into()),
+            ("anthropic/claude-sonnet-4-5".into(), "Claude Sonnet 4.5".into()),
+            ("openai/gpt-5.4".into(), "OpenAI GPT-5.4".into()),
+            ("google/gemini-2.5-pro".into(), "Gemini 2.5 Pro".into()),
+        ],
+        "acp" => vec![
+            (String::new(), "默认 (ACP 协商)".into()),
+            ("default".into(), "ACP Default".into()),
+            ("claude-sonnet-4-5".into(), "claude-sonnet-4-5".into()),
+            ("gpt-5.4".into(), "gpt-5.4".into()),
         ],
         _ => vec![("".into(), "默认".into())],
     }
@@ -1013,5 +1037,48 @@ mod tests {
         );
         assert!(drivers_match("agy", "antigravity"));
         assert!(drivers_match("claude", "claude-code"));
+    }
+
+    #[test]
+    fn test_six_first_class_drivers_catalog_and_presets() {
+        for (id, expected_name, expected_cmd) in [
+            ("agy", "Antigravity", "agy"),
+            ("codex", "Codex", "codex"),
+            ("claude", "Claude Code", "claude"),
+            ("gemini", "Gemini CLI", "gemini"),
+            ("opencode", "OpenCode", "opencode"),
+            ("acp", "ACP Agent", "acp-agent"),
+        ] {
+            let spec = find_agent_spec(id).unwrap_or_else(|| panic!("missing spec for {id}"));
+            assert_eq!(spec.id, id);
+            assert_eq!(spec.display_name, expected_name);
+            assert_eq!(spec.detect_cmds[0], expected_cmd);
+        }
+
+        // Alias normalization for gemini / opencode / acp
+        assert_eq!(find_agent_spec("gemini-cli").unwrap().id, "gemini");
+        assert_eq!(find_agent_spec("opencode2").unwrap().id, "opencode");
+        assert_eq!(find_agent_spec("open-code").unwrap().id, "opencode");
+        assert_eq!(find_agent_spec("acp-agent").unwrap().id, "acp");
+        assert!(drivers_match("acp", "acp-agent"));
+        assert!(drivers_match("opencode", "opencode2"));
+        assert_eq!(find_agent_spec("acp").unwrap().resume_kind, ResumeKind::FlagResume);
+        assert_eq!(
+            find_agent_spec("acp").unwrap().description,
+            "Agent Client Protocol (JSON-RPC stdio)"
+        );
+
+        // Friendly model presets for opencode and acp (including alias lookups)
+        let oc_presets = model_presets_for_agent("opencode");
+        assert!(oc_presets.len() >= 3);
+        assert_eq!(oc_presets[0].0, "");
+        assert!(oc_presets.iter().any(|(v, _)| v.contains("claude")));
+        assert_eq!(model_presets_for_agent("opencode2"), oc_presets);
+
+        let acp_presets = model_presets_for_agent("acp");
+        assert!(acp_presets.len() >= 3);
+        assert_eq!(acp_presets[0].0, "");
+        assert!(acp_presets.iter().any(|(v, _)| v == "default"));
+        assert_eq!(model_presets_for_agent("acp-agent"), acp_presets);
     }
 }
