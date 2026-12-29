@@ -574,7 +574,7 @@ func (m *BoardModel) handleWorkspaceTreeKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 			}
 			m.selectTreeNodeByKey("sess:" + curNode.sessionID)
 			return true, m.onTreeCursorChanged()
-		case nodeAddMember, nodePlan:
+		case nodeAddMember, nodePlan, nodeStandaloneAgent:
 			m.selectTreeNodeByKey("sess:" + curNode.sessionID)
 			return true, m.onTreeCursorChanged()
 		}
@@ -616,6 +616,27 @@ func (m *BoardModel) handleWorkspaceTreeKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 				return true, m.openMemberWithLayoutCmd(*curNode.member, bootstrap.LayoutSplit, false)
 			}
 			m.openMemberMenuModal()
+			return true, nil
+		case nodeStandaloneAgent:
+			if curNode.sessionID != "" && curNode.sessionID != m.sessionID {
+				m.switchActiveSessionInPlace(curNode.sessionID, "")
+			}
+			if m.isCockpitLeft() && strings.TrimSpace(curNode.sharedPtyID) != "" {
+				m.centerMode = "agent"
+				exe, err := os.Executable()
+				if err != nil {
+					exe = "hive"
+				}
+				tmuxSess := m.cockpitTmuxSession()
+				ptyID := curNode.sharedPtyID
+				workDir := curNode.sharedWorkDir
+				title := curNode.sharedTitle
+				m.setNotice("正在中列同屏接入共享会话: "+title, false)
+				return true, func() tea.Msg {
+					_, aerr := cockpit.ActivateStandalonePTYInWorkspace(exe, tmuxSess, ptyID, workDir, title)
+					return actionResultMsg{err: aerr}
+				}
+			}
 			return true, nil
 		case nodeAddMember:
 			if curNode.sessionID != "" && curNode.sessionID != m.sessionID {

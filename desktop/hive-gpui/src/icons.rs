@@ -87,6 +87,17 @@ pub enum UiIcon {
     Minus,
     Maximize2,
     Activity,
+    CircleCheck,
+    CircleStop,
+    MessageCircleQuestion,
+    Spinner0,
+    Spinner1,
+    Spinner2,
+    Spinner3,
+    Spinner4,
+    Spinner5,
+    Spinner6,
+    Spinner7,
     // Official monochrome agent brand vector icons
     AgentAntigravity,
     AgentCodex,
@@ -282,6 +293,17 @@ impl UiIcon {
         Self::Minus,
         Self::Maximize2,
         Self::Activity,
+        Self::CircleCheck,
+        Self::CircleStop,
+        Self::MessageCircleQuestion,
+        Self::Spinner0,
+        Self::Spinner1,
+        Self::Spinner2,
+        Self::Spinner3,
+        Self::Spinner4,
+        Self::Spinner5,
+        Self::Spinner6,
+        Self::Spinner7,
         Self::AgentAntigravity,
         Self::AgentCodex,
         Self::AgentClaude,
@@ -511,6 +533,39 @@ impl UiIcon {
             Self::Activity => lucide_svg!(
                 r#"<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/>"#
             ),
+            Self::CircleCheck => lucide_svg!(
+                r#"<circle cx="12" cy="12" r="9"/><path d="m8.5 12.2 2.3 2.3 4.8-4.8"/>"#
+            ),
+            Self::CircleStop => lucide_svg!(
+                r#"<circle cx="12" cy="12" r="9"/><rect x="9" y="9" width="6" height="6" rx="1"/>"#
+            ),
+            Self::MessageCircleQuestion => lucide_svg!(
+                r#"<path d="M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>"#
+            ),
+            Self::Spinner0 => lucide_svg!(
+                r#"<circle cx="12" cy="12" r="9" stroke-opacity="0.24" stroke-width="2.6"/><path d="M12.0 3.0 A9 9 0 0 1 20.69 14.33" stroke-width="2.6"/>"#
+            ),
+            Self::Spinner1 => lucide_svg!(
+                r#"<circle cx="12" cy="12" r="9" stroke-opacity="0.24" stroke-width="2.6"/><path d="M18.36 5.64 A9 9 0 0 1 16.50 19.79" stroke-width="2.6"/>"#
+            ),
+            Self::Spinner2 => lucide_svg!(
+                r#"<circle cx="12" cy="12" r="9" stroke-opacity="0.24" stroke-width="2.6"/><path d="M21.0 12.0 A9 9 0 0 1 9.67 20.69" stroke-width="2.6"/>"#
+            ),
+            Self::Spinner3 => lucide_svg!(
+                r#"<circle cx="12" cy="12" r="9" stroke-opacity="0.24" stroke-width="2.6"/><path d="M18.36 18.36 A9 9 0 0 1 4.21 16.50" stroke-width="2.6"/>"#
+            ),
+            Self::Spinner4 => lucide_svg!(
+                r#"<circle cx="12" cy="12" r="9" stroke-opacity="0.24" stroke-width="2.6"/><path d="M12.0 21.0 A9 9 0 0 1 3.31 9.67" stroke-width="2.6"/>"#
+            ),
+            Self::Spinner5 => lucide_svg!(
+                r#"<circle cx="12" cy="12" r="9" stroke-opacity="0.24" stroke-width="2.6"/><path d="M5.64 18.36 A9 9 0 0 1 7.50 4.21" stroke-width="2.6"/>"#
+            ),
+            Self::Spinner6 => lucide_svg!(
+                r#"<circle cx="12" cy="12" r="9" stroke-opacity="0.24" stroke-width="2.6"/><path d="M3.0 12.0 A9 9 0 0 1 14.33 3.31" stroke-width="2.6"/>"#
+            ),
+            Self::Spinner7 => lucide_svg!(
+                r#"<circle cx="12" cy="12" r="9" stroke-opacity="0.24" stroke-width="2.6"/><path d="M5.64 5.64 A9 9 0 0 1 19.79 7.50" stroke-width="2.6"/>"#
+            ),
             // Official Antigravity levitating apex mark
             Self::AgentAntigravity => mono_fill_svg!(
                 r#"<path d="M12 2.4c1.25 0 2.38.74 2.9 1.94l6.25 14.35c.54 1.24-.42 2.58-1.76 2.47-1.48-.12-2.75-.9-3.65-2.06-1.08-1.4-2.32-2.22-3.74-2.22s-2.66.82-3.74 2.22c-.9 1.16-2.17 1.94-3.65 2.06-1.34.11-2.3-1.23-1.76-2.47L9.1 4.34C9.62 3.14 10.75 2.4 12 2.4zm0 4.35-3.25 7.72c1.02-.52 2.1-.8 3.25-.8s2.23.28 3.25.8L12 6.75z"/>"#
@@ -547,6 +602,20 @@ impl UiIcon {
                 r#"<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/>"#
             ),
         }
+    }
+}
+
+/// Returns the 8-frame clockwise rotating ring spinner icon for active agent turns.
+pub fn spinner_frame_icon(frame: usize) -> UiIcon {
+    match frame % 8 {
+        0 => UiIcon::Spinner0,
+        1 => UiIcon::Spinner1,
+        2 => UiIcon::Spinner2,
+        3 => UiIcon::Spinner3,
+        4 => UiIcon::Spinner4,
+        5 => UiIcon::Spinner5,
+        6 => UiIcon::Spinner6,
+        _ => UiIcon::Spinner7,
     }
 }
 

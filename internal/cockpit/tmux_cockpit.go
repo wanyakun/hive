@@ -332,6 +332,11 @@ func ShellPaneRole(sessionID, memberName string) string {
 	return "shell:" + sanitizeID(sid) + ":" + sanitizeID(mem)
 }
 
+// StandalonePaneRole returns the unique @hive_role identifier for a shared standalone Agent PTY pane.
+func StandalonePaneRole(ptyID string) string {
+	return "sharedpty:" + sanitizeID(strings.TrimSpace(ptyID))
+}
+
 // ParseShellPaneRole parses an @hive_role string formatted as "shell:<sessionID>:<memberName>".
 func ParseShellPaneRole(role string) (sessionID, memberName string, ok bool) {
 	if !strings.HasPrefix(role, "shell:") {
@@ -1429,6 +1434,80 @@ func ActivateMemberInWorkspace(hiveBin, tmuxSess, sessionID, workDir, memberName
 	_, _ = runTmux("select-window", "-t", sess+":main")
 	_, _ = runTmux("select-pane", "-t", targetPane)
 	return "activated", nil
+}
+
+// ActivateStandalonePTYInWorkspace mounts a Desktop-created shared standalone Agent PTY
+// (`pty_id` hosted inside `hive-pty-host`) directly into the center column via `hive _pty-attach`.
+func ActivateStandalonePTYInWorkspace(hiveBin, tmuxSess, ptyID, workDir, title string) (string, error) {
+	if !IsSupported() {
+		return "", fmt.Errorf("未检测到 tmux")
+	}
+	pid := strings.TrimSpace(ptyID)
+	if pid == "" {
+		return "", fmt.Errorf("缺少共享终端 pty_id")
+	}
+	sess := resolveTmuxSession(tmuxSess)
+	panes, err := listTmuxSessionPanes(sess)
+	if err != nil {
+		return "", err
+	}
+	roleID := StandalonePaneRole(pid)
+	var leftPane, curCenter, rightPane, targetPane, deadTarget string
+	var leftW, rightW int
+	for _, p := range panes {
+		if p.Window == "main" {
+			switch p.Slot {
+			case "left":
+				if !p.Dead {
+					leftPane = p.ID
+					leftW = p.Width
+				}
+			case "center":
+				if !p.Dead {
+					curCenter = p.ID
+				}
+			case "right":
+				if !p.Dead {
+					rightPane = p.ID
+					rightW = p.Width
+				}
+			}
+		}
+		if p.Role == roleID {
+			if p.Dead || p.Crashed {
+				deadTarget = p.ID
+			} else {
+				targetPane = p.ID
+			}
+		}
+	}
+	if targetPane == "" && deadTarget != "" {
+		_, _ = runTmux("kill-pane", "-t", deadTarget)
+	}
+	if targetPane == "" {
+		resolvedBin := resolveHiveBin(hiveBin)
+		healSuffix := buildHealShellSnippet(resolvedBin, sess)
+		launchCmd := fmt.Sprintf("HIVE_COCKPIT_PANE=1 %s _pty-attach --pty-id %s --title %s; %s",
+			shellQuote(resolvedBin), shellQuote(pid), shellQuote(title), healSuffix)
+		if strings.TrimSpace(workDir) == "" {
+			workDir = "."
+		}
+		winName := "bg_sp_" + sanitizeID(pid)
+		newID, cerr := runTmux("new-window", "-d", "-t", sess, "-n", winName, "-P", "-F", "#{pane_id}", "-c", workDir, launchCmd)
+		if cerr != nil {
+			return "", fmt.Errorf("挂载共享智能体会话失败: %v (%s)", cerr, newID)
+		}
+		targetPane = strings.TrimSpace(newID)
+		_, _ = runTmux("set-option", "-p", "-t", targetPane, "@hive_slot", "center")
+		_, _ = runTmux("set-option", "-p", "-t", targetPane, "@hive_role", roleID)
+		_, _ = runTmux("set-option", "-p", "-t", targetPane, "@hive_last_active", strconv.FormatInt(time.Now().Unix(), 10))
+	}
+	if err := placeIntoCenterSlot(sess, leftPane, leftW, curCenter, rightPane, rightW, targetPane); err != nil {
+		return "", err
+	}
+	_, _ = runTmux("select-window", "-t", sess+":main")
+	_, _ = runTmux("select-pane", "-t", targetPane)
+	return "standalone_activated", nil
 }
 
 // ActivateShellInWorkspace ensures a persistent interactive Shell terminal exists in workDir for (sessionID, memberName),

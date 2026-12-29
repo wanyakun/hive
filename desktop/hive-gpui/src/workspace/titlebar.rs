@@ -8,11 +8,13 @@ use gpui::{
 
 use crate::agent_catalog::{agent_display_name, discover_all_agents};
 use crate::fs_browser::{FilePreviewContent, scan_file_tree_for_search};
-use crate::icons::{UiIcon, agent_brand_icon, ui_icon, ui_tooltip};
+use crate::icons::{UiIcon, agent_brand_icon, spinner_frame_icon, ui_icon, ui_tooltip};
 use crate::models::SettingsCategory;
 use crate::terminal::TerminalLinkTarget;
 use crate::text_input::TextField;
+use crate::theme::hex;
 use crate::webview_host::open_external_url;
+use crate::workspace::left_sidebar::AgentVisualStatus;
 use crate::workspace::{
     ContextMenuKind, ModalState, ResolvedTerminalPath, RightInspectorTab, TITLEBAR_HEIGHT,
     TabKind, TerminalLinkPopoverState, WorkspaceApp,
@@ -96,12 +98,14 @@ impl WorkspaceApp {
         let left_collapsed = self.left_collapsed;
         let right_collapsed = self.right_collapsed;
 
+        let spin_frame = self.spinner_frame;
         let tab_summaries: Vec<(
             usize,
             u64,
             String,
             Option<String>,
             UiIcon,
+            Option<AgentVisualStatus>,
             bool,
             bool,
             bool,
@@ -131,25 +135,64 @@ impl WorkspaceApp {
                             TabKind::FilePreview { is_dirty: true, .. }
                         );
                         let mut brand_drv: Option<String> = None;
+                        let mut agent_status: Option<AgentVisualStatus> = None;
                         let icon = if is_hib {
                             UiIcon::Moon
                         } else {
                             match &t.kind {
-                                TabKind::AgentCli { member_name, .. } => {
-                                    let drv = self
+                                TabKind::AgentCli {
+                                    member_name,
+                                    terminal,
+                                    ..
+                                } => {
+                                    let mem_opt = self
                                         .session_status
                                         .as_ref()
                                         .and_then(|st| {
                                             st.members.iter().find(|m| &m.name == member_name)
-                                        })
+                                        });
+                                    let drv = mem_opt
                                         .map(|m| m.driver.as_str())
                                         .unwrap_or("agy");
                                     brand_drv = Some(drv.to_string());
+                                    let alive = terminal
+                                        .as_ref()
+                                        .is_some_and(|tv| tv.read(cx).session().is_alive());
+                                    if let Some(m) = mem_opt {
+                                        agent_status = Some(self.resolve_member_visual_status(
+                                            &tab_key,
+                                            m,
+                                            alive || m.live_terminals > 0,
+                                            cx,
+                                        ));
+                                    } else {
+                                        agent_status = Some(
+                                            self.resolve_mounted_agent_visual_status(
+                                                &tab_key,
+                                                Some(t.id),
+                                                alive,
+                                                cx,
+                                            ),
+                                        );
+                                    }
                                     UiIcon::Terminal
                                 }
-                                TabKind::Shell { agent_driver, .. } => {
+                                TabKind::Shell {
+                                    agent_driver,
+                                    terminal,
+                                    ..
+                                } => {
                                     if let Some(drv) = agent_driver {
                                         brand_drv = Some(drv.clone());
+                                        let alive = terminal.read(cx).session().is_alive();
+                                        agent_status = Some(
+                                            self.resolve_mounted_agent_visual_status(
+                                                &tab_key,
+                                                Some(t.id),
+                                                alive,
+                                                cx,
+                                            ),
+                                        );
                                     } else if t.title.starts_with("Antigravity · ") {
                                         brand_drv = Some("agy".to_string());
                                     } else if t.title.starts_with("Codex · ") {
@@ -182,6 +225,7 @@ impl WorkspaceApp {
                             t.title.clone(),
                             brand_drv,
                             icon,
+                            agent_status,
                             pane_active_idx == Some(i),
                             is_hib,
                             is_pinned,
@@ -205,9 +249,50 @@ impl WorkspaceApp {
             .min_w_0()
             .overflow_x_scroll();
 
-        for (idx, tab_id, title, brand_drv, icon, active, is_hib, is_pinned, is_dirty) in
-            tab_summaries
+        for (
+            idx,
+            tab_id,
+            title,
+            brand_drv,
+            icon,
+            agent_status,
+            active,
+            is_hib,
+            is_pinned,
+            is_dirty,
+        ) in tab_summaries
         {
+            let tab_status_badge: Option<gpui::AnyElement> = match agent_status {
+                Some(AgentVisualStatus::Working) => Some(
+                    ui_icon(spinner_frame_icon(spin_frame), 11.0, p.warning).into_any_element(),
+                ),
+                Some(AgentVisualStatus::WaitingApproval) => Some(
+                    ui_icon(
+                        UiIcon::MessageCircleQuestion,
+                        11.0,
+                        if p.is_dark { hex(0xfb923c) } else { hex(0xea580c) },
+                    )
+                    .into_any_element(),
+                ),
+                Some(AgentVisualStatus::DoneUnread) => Some(
+                    ui_icon(
+                        UiIcon::CircleCheck,
+                        11.0,
+                        if p.is_dark { hex(0x34d399) } else { hex(0x059669) },
+                    )
+                    .into_any_element(),
+                ),
+                Some(AgentVisualStatus::Error) => Some(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(p.danger)
+                        .into_any_element(),
+                ),
+                _ => None,
+            };
             tabs_strip = tabs_strip.child(
                 div()
                     .id(("tb-tab", tab_id))
@@ -266,6 +351,7 @@ impl WorkspaceApp {
                             cx.stop_propagation();
                         }),
                     )
+                    .when_some(tab_status_badge, |this, badge| this.child(badge))
                     .child(if let Some(drv) = brand_drv {
                         agent_brand_icon(
                             &drv,

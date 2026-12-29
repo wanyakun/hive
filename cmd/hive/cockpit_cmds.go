@@ -13,6 +13,7 @@ import (
 
 	"github.com/wanyakun/hive/internal/cockpit"
 	"github.com/wanyakun/hive/internal/config"
+	"github.com/wanyakun/hive/internal/ptyhost"
 	"github.com/wanyakun/hive/internal/tui"
 	"github.com/wanyakun/hive/internal/worktree"
 )
@@ -393,5 +394,31 @@ func newCockpitPreviewCmd() *cobra.Command {
 	cmd.Flags().StringVar(&filePath, "file", "", "待预览文件的绝对路径")
 	cmd.Flags().IntVar(&lineNo, "line", 0, "目标行号")
 	cmd.Flags().StringVar(&themeID, "theme", "", "预览主题 ID")
+	return cmd
+}
+
+func newCockpitPtyAttachCmd() *cobra.Command {
+	var (
+		ptyID string
+		title string
+	)
+	cmd := &cobra.Command{
+		Use:    "_pty-attach",
+		Hidden: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stopSig()
+			paths, err := config.ResolveHomePaths()
+			if err != nil {
+				return err
+			}
+			return ptyhost.RunSharedInteractive(sigCtx, ptyhost.SpawnOrAttachOptions{
+				HiveHome: paths.Root,
+				Title:    title,
+			}, strings.TrimSpace(ptyID), nil)
+		},
+	}
+	cmd.Flags().StringVar(&ptyID, "pty-id", "", "目标共享 hive-pty-host PTY ID")
+	cmd.Flags().StringVar(&title, "title", "", "会话展示标题")
 	return cmd
 }

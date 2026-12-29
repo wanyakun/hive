@@ -9,36 +9,45 @@ import (
 	"github.com/wanyakun/hive/internal/store"
 )
 
-// memberRowStatusDot maps member runtime state & live terminal attachment to the exact
-// desktop status indicator semantics:
+// memberRowStatusDot maps member runtime state & live terminal attachment to the unified
+// desktop 8-state visual semantics:
 //   - Retired: muted dash "─"
-//   - Error/Blocked: red solid dot "●"
-//   - Other Abnormal: amber solid dot "●"
-//   - Working/Running: amber pulsing dot "◉"/"●"
-//   - Live TTY attached: green solid dot "●" (replaces legacy "[TTY]" badge)
-//   - Idle/Paused/Hibernated: muted hollow circle "○"
-func memberRowStatusDot(mem store.Member, hasLiveTTY bool, pulse bool) (styled string, plain string) {
+//   - Blocked / NeedsHuman: orange question mark "?"
+//   - Error / Failed: coral red solid dot "●"
+//   - Working / Running: amber rotating spinner glyph "◐"/"◑"
+//   - Done + Unread: emerald check "✓"
+//   - Live TTY attached (local or shared host): green solid dot "●"
+//   - Idle / Paused / Hibernated: muted hollow circle "○"
+func memberRowStatusDot(mem store.Member, hasLiveTTY bool, hasUnread bool, pulse bool) (styled string, plain string) {
 	if isRetiredMember(mem) {
 		return styleMuted.Render("─"), "─"
 	}
 	st := strings.ToLower(strings.TrimSpace(mem.State))
 	if isAbnormalMember(mem) {
 		switch st {
-		case "blocked", "needs_human", "failed", "error":
-			return styleError.Render("●"), "●"
+		case "blocked", "needs_human":
+			return lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#EA580C", Dark: "#FB923C"}).Render("?"), "?"
 		default:
-			return styleWarn.Render("●"), "●"
+			return styleError.Render("●"), "●"
 		}
 	}
 	switch st {
 	case "working", "running":
 		if pulse {
-			return styleWarn.Render("◉"), "◉"
+			return styleWarn.Render("◐"), "◐"
 		}
-		return styleWarn.Render("●"), "●"
+		return styleWarn.Render("◑"), "◑"
+	case "done":
+		if hasUnread {
+			return lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#059669", Dark: "#34D399"}).Render("✓"), "✓"
+		}
+		return styleMuted.Render("✓"), "✓"
 	case "hibernated", "paused", "offline":
 		return styleMuted.Render("○"), "○"
 	default:
+		if hasUnread && hasLiveTTY {
+			return lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#059669", Dark: "#34D399"}).Render("✓"), "✓"
+		}
 		if hasLiveTTY {
 			return styleOK.Render("●"), "●"
 		}
@@ -283,8 +292,8 @@ func renderWorkspaceTreeBox(m *BoardModel, width, height int) string {
 				indent = "      "
 				subIndent = "          "
 			}
-			hasLiveTTY := !isRetired && (mem.LiveTerminals > 0 || strings.EqualFold(strings.TrimSpace(mem.State), "attached"))
-			statusStyled, statusPlain := memberRowStatusDot(*mem, hasLiveTTY, m.pulsePhase)
+			hasLiveTTY := !isRetired && (mem.LiveTerminals > 0 || n.hasSharedTTY || strings.EqualFold(strings.TrimSpace(mem.State), "attached"))
+			statusStyled, statusPlain := memberRowStatusDot(*mem, hasLiveTTY, n.unreadCount > 0, m.pulsePhase)
 			brand := agentBrandGlyph(mem.Driver)
 
 			lockMark := ""
@@ -356,6 +365,25 @@ func renderWorkspaceTreeBox(m *BoardModel, width, height int) string {
 				allLines = append(allLines, styleError.Render(subIndent+abnormalReason))
 			} else if branchBadge != "" {
 				allLines = append(allLines, styleMuted.Render(subIndent+branchBadge))
+			}
+
+		case nodeStandaloneAgent:
+			brand := agentBrandGlyph(n.sharedDriver)
+			ageStr := formatCompactAge(n.sharedUpdatedAt, time.Now().Unix())
+			if selected {
+				leftPlain := fmt.Sprintf("▎    ● %s %s", brand, n.sharedTitle)
+				allLines = append(allLines, renderHighlightRow(composeRowWithRightMeta(leftPlain, ageStr, innerW), innerW))
+			} else {
+				leftStyled := fmt.Sprintf("     %s %s %s",
+					styleOK.Render("●"),
+					styleMuted.Render(brand),
+					styleHeaderMeta.Render(n.sharedTitle),
+				)
+				rightStyled := ""
+				if ageStr != "" {
+					rightStyled = styleMuted.Render(ageStr)
+				}
+				allLines = append(allLines, composeRowWithRightMeta(leftStyled, rightStyled, innerW))
 			}
 
 		case nodeAddMember:

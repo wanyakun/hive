@@ -91,23 +91,27 @@ All surfaces read strictly from `ThemePalette` (`System`, `Hive Light`, `Hive Da
 
 ## 5. Sidebar Role & Agent Session Row Specification
 
-Every role row (`@coord`, `@agy`, etc.) and mounted standalone Agent session row in the left sidebar strictly adheres to a unified single-line anatomy so icons, logos, and titles align vertically across the entire tree:
+Every role row (`@coord`, `@agy`, etc.) and mounted standalone Agent session row in the left sidebar strictly adheres to a unified single-line anatomy so status indicators, official brand logos, and titles align vertically across the entire tree:
 
 ```text
-[10×10 Status Slot]  [13.5px Official Agent Logo]  [Role / Session Name]      [Compact Age]  [···]
+[12×12 Status Slot]  [13.5px Official Agent Logo]  [Role / Session Name]      [Compact Age]  [···]
 ```
 
-### Leading Status Dot Semantics (Always Placed Left of the Agent Logo)
-| State | Geometry & Color | Meaning |
-| :--- | :--- | :--- |
-| **Working / Running** | `10×10px` `warning_bg` halo + `6×6px` `warning` core | Agent is actively running or executing a turn |
-| **Live / Connected** | `6×6px` solid circle (`success`) | Interactive terminal session is live and attached |
-| **Idle / Paused / Hibernated** | `6×6px` hollow ring (`1px` `text_muted` border) | Resting, paused, or not yet attached |
-| **Warning** | `6×6px` solid circle (`warning`) | Non-fatal anomaly requiring inspection |
-| **Error / Blocked** | `6×6px` solid circle (`danger`) | Failed execution or blocked waiting for human intervention |
-| **Retired** | `6×2px` horizontal dash (`text_muted`) + row `opacity(0.58)` | Archived/retired role |
+### Leading Status Indicator Semantics (Always Placed Left of the Agent Logo)
+| State | Desktop Indicator (`12×12` slot) | Terminal Glyph | Dark Color | Light Color | Meaning & Transition |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **回合执行中 (`Working`)** | `11.5px` 8-frame clockwise rotating ring spinner (`Spinner0..7`, `24%` track + `105°` arc) | `◐ ◓ ◑ ◒` | `#eab308` (`warning`) | `#ca8a04` (`warning`) | Turn actively thinking / streaming / running tools |
+| **等待确认 / 提问 (`WaitingApproval`)** | `11.5px` question bubble (`MessageCircleQuestion`) | `?` | `#fb923c` | `#ea580c` | CLI awaits permission approval, choice, or human answer; triggers notification |
+| **回合执行完成 · 未阅读 (`DoneUnread`)** | `11.5px` check-circle (`CircleCheck`) | `✓` | `#34d399` | `#059669` | Turn completed while user was on another tab/session or window in background |
+| **回合执行完成 · 已阅读 (`DoneRead`)** | `11.5px` muted check-circle (`CircleCheck`) | `✓` | `text_muted` (`78%`) | `text_muted` (`78%`) | Completed turn already viewed/focused by the user |
+| **在线就绪 (`LiveIdle`)** | `6×6px` solid circle | `●` | `#86efac` (`success`) | `#147638` (`success`) | Interactive CLI attached and ready at prompt |
+| **未启动 / 已休眠 (`Idle`)** | `6×6px` `1px` hollow ring | `○` | `text_muted` (`65%`) | `text_muted` (`65%`) | Not launched, hibernated, or paused |
+| **本轮已中断 (`Interrupted`)** | `11.5px` stop-circle (`CircleStop`) | `■` | `text_muted` | `text_muted` | User cancelled turn with `Esc` / `Ctrl+C` (never fires completion alert) |
+| **执行异常 (`Error`)** | `6×6px` solid circle | `●` | `#ff6568` (`danger`) | `#e40014` (`danger`) | Execution error or failed process |
+| **已退役 (`Retired`)** | `6×2px` horizontal dash + row `opacity(0.58)` | `─` | `text_muted` | `text_muted` | Archived/retired role |
 
 ### Clean Row Invariants
-1. **No Right-Side Status Clutter**: Never render `TTY` pills, lock icons, pause glyphs, or unread dots next to the compact timestamp on role/agent rows. Only `[Compact Age]` and the `[···]` action trigger appear on the trailing edge.
-2. **No Duplicate Provider Subtitle**: Because the official provider logo is already rendered inline, **never** display a secondary subtitle line repeating provider names such as `agy`, `codex`, `claude`, or `gemini`.
-3. **Optional Context Line Only**: Normal role rows and all standalone Agent session rows stay strictly single-line. A compact secondary line (aligned under the title text) is rendered **only** when displaying an actionable error reason or an isolated multi-agent worktree branch (`⎇ branch`).
+1. **No Project-Row `+` Clutter**: Project rows (`L1`) expose only a single trailing `[···]` action trigger; session creation and project operations live cleanly inside the unified project menu.
+2. **No Right-Side Status Clutter**: Never render `TTY` pills, lock icons, pause glyphs, or duplicate status dots next to the compact timestamp on role/agent rows. Only `[Compact Age]` and `[···]` appear on the trailing edge.
+3. **No Duplicate Provider Subtitle**: Because the official provider logo is already rendered inline, **never** display a secondary subtitle line repeating provider names such as `agy`, `codex`, `claude`, or `gemini`.
+4. **Optional Context Line Only**: Normal role rows and all standalone Agent session rows stay strictly single-line. A compact secondary line (aligned under the title text) is rendered **only** when displaying an actionable error reason or an isolated multi-agent worktree branch (`⎇ branch`).

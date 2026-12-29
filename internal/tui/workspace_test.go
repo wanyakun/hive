@@ -2179,7 +2179,7 @@ func TestMemberRowMatchesDesktopLayoutWithoutTTYOrRedundantDriverLine(t *testing
 	m.Update(m.loadSnapshotCmd("hs_align", false)())
 
 	view := ansi.Strip(m.View())
-	for _, want := range []string{"● ▲ @coord", "○ ◈ @gpt", "● ✻ @claude", "⎇ feat/align"} {
+	for _, want := range []string{"● ▲ @coord", "○ ◈ @gpt", "◑ ✻ @claude", "⎇ feat/align"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("expected desktop-aligned member row %q in TUI left tree, got:\n%s", want, view)
 		}

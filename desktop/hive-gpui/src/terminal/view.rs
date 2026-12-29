@@ -601,6 +601,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        self.session.notify_client_focused();
         cx.emit(TerminalViewEvent::Focused);
         let (col, row, side) = self.grid_coords_from_point(event.position);
         self.forwarding_mouse_to_pty = false;
@@ -829,6 +830,7 @@ impl TerminalView {
 
         let mode = *self.session.term().lock().mode();
         if let Some(bytes) = encode_special_key(&ks.key, ks.modifiers, mode) {
+            self.session.notify_client_focused();
             self.session.clear_selection();
             self.session.write_user_input(&bytes);
             cx.stop_propagation();
@@ -900,6 +902,7 @@ impl EntityInputHandler for TerminalView {
     ) {
         self.marked_text.clear();
         if !text.is_empty() {
+            self.session.notify_client_focused();
             self.session.clear_selection();
             self.session.write_user_input(text.as_bytes());
         }
@@ -1631,7 +1634,7 @@ impl Element for TerminalCanvasElement {
         let cols = ((inner_w / cell_width_f).floor() as usize).clamp(20, 360);
         let rows_count = ((inner_h / line_height_f).floor() as usize).clamp(6, 160);
 
-        session.resize(cols, rows_count);
+        session.resize_with_focus(cols, rows_count, focused);
 
         let mut bg_quads: Vec<PaintQuad> = Vec::with_capacity(rows_count * 2);
         let mut row_texts: Vec<String> = vec![String::with_capacity(cols); rows_count];

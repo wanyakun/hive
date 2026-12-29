@@ -6,6 +6,9 @@ GPUI_DIR="${ROOT_DIR}/desktop/hive-gpui"
 OUT_APP="${ROOT_DIR}/bin/Hive.app"
 
 export PATH="${HOME}/.cargo/bin:${PATH}"
+if [[ -z "${SDKROOT:-}" && -d "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" ]]; then
+  export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+fi
 
 if ! command -v cargo >/dev/null 2>&1; then
   echo "missing cargo toolchain: please install Rust stable (https://rustup.rs)" >&2

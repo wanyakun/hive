@@ -6,8 +6,9 @@ use gpui::{
     MouseDownEvent, Window, anchored, deferred, div, point, prelude::*, px,
 };
 
-use crate::icons::{UiIcon, agent_brand_icon, ui_icon, ui_tooltip};
+use crate::icons::{UiIcon, agent_brand_icon, spinner_frame_icon, ui_icon, ui_tooltip};
 use crate::models::{Member, NavRailMode, Session, partition_members_by_tier};
+use crate::terminal::InteractiveTurnPhase;
 use crate::text_input::{TextField, TextFieldEvent};
 use crate::theme::{ThemePalette, hex};
 use crate::workspace::{
@@ -600,7 +601,6 @@ impl WorkspaceApp {
 
         let root_for_chevron = root_path.clone();
         let root_for_toggle = root_path.clone();
-        let root_for_new = root_path.clone();
         let root_for_ctx_r = root_path.clone();
         let root_for_ctx_btn = root_path.clone();
 
@@ -611,7 +611,7 @@ impl WorkspaceApp {
             .when(indented, |this| this.pl_2p5())
             .when(is_hidden_item, |this| this.opacity(0.55));
 
-        // L1 Project Row (monochrome 2-letter badge + name + hover `+` & `···` + right-click menu)
+        // L1 Project Row (monochrome 2-letter badge + name + unified `···` menu + right-click menu)
         block = block.child(
             div()
                 .id(("proj-row", proj_idx))
@@ -772,31 +772,6 @@ impl WorkspaceApp {
                         .items_center()
                         .gap_0p5()
                         .flex_shrink_0()
-                        .child(
-                            div()
-                                .id(("proj-new-sess", proj_idx))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .w(px(18.0))
-                                .h(px(18.0))
-                                .rounded(px(4.0))
-                                .cursor(CursorStyle::PointingHand)
-                                .tooltip(ui_tooltip("在此项目新建 Hive Session", "⌘N", p))
-                                .hover(move |s| s.bg(p.bg_active))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |app, _, window, cx| {
-                                        app.open_new_session_modal(
-                                            root_for_new.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child(ui_icon(UiIcon::Plus, 12.0, p.text_muted)),
-                        )
                         .child(
                             div()
                                 .id(("proj-more", proj_idx))
@@ -1536,11 +1511,8 @@ impl WorkspaceApp {
         let wd_ctx_r = work_dir.to_string();
         let wd_ctx_btn = work_dir.to_string();
         let age_str = format_compact_age(started_at, now_ts);
-        let row_status = if is_alive {
-            AgentRowStatus::Live
-        } else {
-            AgentRowStatus::Idle
-        };
+        let row_status = self.resolve_mounted_agent_visual_status(session_id, tab_id, is_alive, cx);
+        let spin_frame = self.spinner_frame;
 
         div()
             .id(("mounted-agent-card", row_id))
@@ -1603,7 +1575,12 @@ impl WorkspaceApp {
                     .gap_1p5()
                     .min_w_0()
                     .flex_1()
-                    .child(render_agent_status_dot(row_status, &p))
+                    .child(render_agent_status_indicator(
+                        ("ma-st", row_id),
+                        row_status,
+                        spin_frame,
+                        &p,
+                    ))
                     .child(agent_brand_icon(
                         driver,
                         13.5,
@@ -1690,7 +1667,8 @@ impl WorkspaceApp {
         let has_local_tty = self.is_member_local_pty_alive(&sess.id, &member.name, cx);
         let has_tty = !is_retired && (member.live_terminals > 0 || has_local_tty);
         let branch_badge = member_branch_label(member, sess);
-        let row_status = member_row_status(member, has_tty);
+        let row_status = self.resolve_member_visual_status(&sess.id, member, has_tty, cx);
+        let spin_frame = self.spinner_frame;
         let age_ts = member.last_heartbeat_at.max(member.created_at);
         let age_str = format_compact_age(age_ts, now_ts);
 
@@ -1804,7 +1782,12 @@ impl WorkspaceApp {
                             .gap_1p5()
                             .min_w_0()
                             .flex_1()
-                            .child(render_agent_status_dot(row_status, &p))
+                            .child(render_agent_status_indicator(
+                                ("mem-st", row_id),
+                                row_status,
+                                spin_frame,
+                                &p,
+                            ))
                             .child(agent_brand_icon(
                                 &member.driver,
                                 13.5,
@@ -2783,7 +2766,8 @@ impl WorkspaceApp {
         member_name: &str,
         cx: &Context<Self>,
     ) -> bool {
-        self.session_tabs
+        let local = self
+            .session_tabs
             .get(session_id)
             .map(|set| {
                 set.tabs.iter().any(|t| match &t.kind {
@@ -2791,11 +2775,83 @@ impl WorkspaceApp {
                         member_name: m,
                         terminal: Some(tv),
                         ..
-                    } if m == member_name => tv.read(cx).session().is_alive(),
+                    } if m == member_name => {
+                        !self.hibernated_tabs.contains(&t.id)
+                            && tv.read(cx).session().is_alive()
+                    }
                     _ => false,
                 })
             })
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if local {
+            return true;
+        }
+        let key = crate::terminal::pty_host::agent_logical_key(session_id, member_name);
+        self.shared_live_ptys.contains_key(&key)
+    }
+
+    pub(crate) fn resolve_member_visual_status(
+        &self,
+        session_id: &str,
+        member: &Member,
+        has_tty: bool,
+        cx: &Context<Self>,
+    ) -> AgentVisualStatus {
+        let (tab_phase, tab_unread) = self
+            .session_tabs
+            .get(session_id)
+            .and_then(|set| {
+                set.tabs.iter().find_map(|t| match &t.kind {
+                    TabKind::AgentCli {
+                        member_name: m,
+                        terminal: Some(tv),
+                        ..
+                    } if m == &member.name => {
+                        let phase = if self.hibernated_tabs.contains(&t.id) {
+                            InteractiveTurnPhase::Idle
+                        } else {
+                            tv.read(cx).session().poll_agent_turn_snapshot().phase
+                        };
+                        Some((phase, self.unread_tab_ids.contains(&t.id)))
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap_or((InteractiveTurnPhase::Idle, false));
+        let is_unread = tab_unread
+            || self
+                .unread_members
+                .contains(&(session_id.to_string(), member.name.clone()));
+        resolve_member_agent_visual_status(member, has_tty, tab_phase, is_unread)
+    }
+
+    pub(crate) fn resolve_mounted_agent_visual_status(
+        &self,
+        session_id: &str,
+        tab_id: Option<u64>,
+        is_alive: bool,
+        cx: &Context<Self>,
+    ) -> AgentVisualStatus {
+        let Some(tid) = tab_id else {
+            return if is_alive {
+                AgentVisualStatus::LiveIdle
+            } else {
+                AgentVisualStatus::Idle
+            };
+        };
+        let phase = self
+            .session_tabs
+            .get(session_id)
+            .and_then(|set| set.tabs.iter().find(|t| t.id == tid))
+            .and_then(|t| match &t.kind {
+                TabKind::Shell { terminal, .. } if !self.hibernated_tabs.contains(&tid) => {
+                    Some(terminal.read(cx).session().poll_agent_turn_snapshot().phase)
+                }
+                _ => None,
+            })
+            .unwrap_or(InteractiveTurnPhase::Idle);
+        let is_unread = self.unread_tab_ids.contains(&tid);
+        resolve_interactive_visual_status(is_alive, phase, is_unread)
     }
 }
 
@@ -2848,76 +2904,169 @@ fn member_branch_label(member: &Member, sess: &Session) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AgentRowStatus {
+pub(crate) enum AgentVisualStatus {
+    /// 回合执行中（动态旋转 Loading 圆环，琥珀黄）
     Working,
-    Live,
+    /// 等待确认 / 权限审批 / 提问（橙色问号气泡）
+    WaitingApproval,
+    /// 回合执行完成 · 未阅读（翠绿色完成对勾圆标）
+    DoneUnread,
+    /// 回合执行完成 · 已阅读（柔和灰暗完成对勾圆标）
+    DoneRead,
+    /// 在线连接就绪 / 空闲交互终端（绿色实心圆点）
+    LiveIdle,
+    /// 未启动 / 已休眠 / 暂停（灰色空心圆环）
     Idle,
-    Warning,
+    /// 用户主动中断本轮执行（灰色停止圆标）
+    Interrupted,
+    /// 异常 / 失败（珊瑚红实心圆点）
     Error,
+    /// 已退役（灰色短横线）
     Retired,
 }
 
-fn member_row_status(member: &Member, has_tty: bool) -> AgentRowStatus {
-    if member.is_retired() {
-        return AgentRowStatus::Retired;
+impl AgentVisualStatus {
+    pub(crate) fn tooltip_label(self) -> &'static str {
+        match self {
+            Self::Working => "回合执行中",
+            Self::WaitingApproval => "等待确认或输入",
+            Self::DoneUnread => "回合执行完成 · 未阅读",
+            Self::DoneRead => "回合执行完成 · 已阅读",
+            Self::LiveIdle => "在线就绪",
+            Self::Idle => "未启动 / 已休眠",
+            Self::Interrupted => "本轮已中断",
+            Self::Error => "执行异常",
+            Self::Retired => "已退役",
+        }
     }
-    if member.is_abnormal() {
-        return match member.state.trim().to_ascii_lowercase().as_str() {
-            "blocked" | "needs_human" | "failed" | "error" => AgentRowStatus::Error,
-            _ => AgentRowStatus::Warning,
+}
+
+pub(crate) fn resolve_interactive_visual_status(
+    is_alive: bool,
+    turn_phase: InteractiveTurnPhase,
+    is_unread: bool,
+) -> AgentVisualStatus {
+    if !is_alive {
+        return if is_unread {
+            AgentVisualStatus::DoneUnread
+        } else {
+            AgentVisualStatus::Idle
         };
     }
-    match member.state.trim().to_ascii_lowercase().as_str() {
-        "working" | "running" => AgentRowStatus::Working,
-        "hibernated" | "paused" | "offline" => AgentRowStatus::Idle,
-        _ => {
-            if has_tty {
-                AgentRowStatus::Live
+    match turn_phase {
+        InteractiveTurnPhase::Working => AgentVisualStatus::Working,
+        InteractiveTurnPhase::WaitingApproval => AgentVisualStatus::WaitingApproval,
+        InteractiveTurnPhase::Done => {
+            if is_unread {
+                AgentVisualStatus::DoneUnread
             } else {
-                AgentRowStatus::Idle
+                AgentVisualStatus::DoneRead
+            }
+        }
+        InteractiveTurnPhase::Interrupted => AgentVisualStatus::Interrupted,
+        InteractiveTurnPhase::Idle => {
+            if is_unread {
+                AgentVisualStatus::DoneUnread
+            } else {
+                AgentVisualStatus::LiveIdle
             }
         }
     }
 }
 
-fn render_agent_status_dot(status: AgentRowStatus, p: &ThemePalette) -> gpui::Div {
+pub(crate) fn resolve_member_agent_visual_status(
+    member: &Member,
+    has_tty: bool,
+    turn_phase: InteractiveTurnPhase,
+    is_unread: bool,
+) -> AgentVisualStatus {
+    if member.is_retired() {
+        return AgentVisualStatus::Retired;
+    }
+    let state_lower = member.state.trim().to_ascii_lowercase();
+    if member.is_abnormal() {
+        return match state_lower.as_str() {
+            "blocked" | "needs_human" => AgentVisualStatus::WaitingApproval,
+            _ => AgentVisualStatus::Error,
+        };
+    }
+    if matches!(state_lower.as_str(), "working" | "running")
+        || turn_phase == InteractiveTurnPhase::Working
+    {
+        return AgentVisualStatus::Working;
+    }
+    if turn_phase == InteractiveTurnPhase::WaitingApproval {
+        return AgentVisualStatus::WaitingApproval;
+    }
+    if is_unread {
+        return AgentVisualStatus::DoneUnread;
+    }
+    if turn_phase == InteractiveTurnPhase::Done || state_lower == "done" {
+        return AgentVisualStatus::DoneRead;
+    }
+    if turn_phase == InteractiveTurnPhase::Interrupted {
+        return AgentVisualStatus::Interrupted;
+    }
+    if matches!(state_lower.as_str(), "hibernated" | "paused" | "offline") {
+        return AgentVisualStatus::Idle;
+    }
+    if has_tty {
+        AgentVisualStatus::LiveIdle
+    } else {
+        AgentVisualStatus::Idle
+    }
+}
+
+pub(crate) fn render_agent_status_indicator(
+    id: (&'static str, usize),
+    status: AgentVisualStatus,
+    spinner_frame: usize,
+    p: &ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    let approval_color = if p.is_dark { hex(0xfb923c) } else { hex(0xea580c) };
+    let done_unread_color = if p.is_dark { hex(0x34d399) } else { hex(0x059669) };
+    let done_read_color = p.text_muted.opacity(0.78);
     let slot = div()
-        .w(px(10.0))
-        .h(px(10.0))
+        .id(id)
+        .w(px(12.0))
+        .h(px(12.0))
         .flex()
         .items_center()
         .justify_center()
-        .flex_shrink_0();
+        .flex_shrink_0()
+        .tooltip(ui_tooltip(status.tooltip_label(), "", *p));
+
     match status {
-        AgentRowStatus::Working => slot.child(
-            div()
-                .w(px(10.0))
-                .h(px(10.0))
-                .rounded_full()
-                .bg(p.warning_bg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(p.warning)),
-        ),
-        AgentRowStatus::Live => {
+        AgentVisualStatus::Working => {
+            slot.child(ui_icon(spinner_frame_icon(spinner_frame), 11.5, p.warning))
+        }
+        AgentVisualStatus::WaitingApproval => {
+            slot.child(ui_icon(UiIcon::MessageCircleQuestion, 11.5, approval_color))
+        }
+        AgentVisualStatus::DoneUnread => {
+            slot.child(ui_icon(UiIcon::CircleCheck, 11.5, done_unread_color))
+        }
+        AgentVisualStatus::DoneRead => {
+            slot.child(ui_icon(UiIcon::CircleCheck, 11.5, done_read_color))
+        }
+        AgentVisualStatus::LiveIdle => {
             slot.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(p.success))
         }
-        AgentRowStatus::Idle => slot.child(
+        AgentVisualStatus::Idle => slot.child(
             div()
                 .w(px(6.0))
                 .h(px(6.0))
                 .rounded_full()
                 .border_1()
-                .border_color(p.text_muted),
+                .border_color(p.text_muted.opacity(0.65)),
         ),
-        AgentRowStatus::Warning => {
-            slot.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(p.warning))
+        AgentVisualStatus::Interrupted => {
+            slot.child(ui_icon(UiIcon::CircleStop, 11.5, p.text_muted))
         }
-        AgentRowStatus::Error => {
+        AgentVisualStatus::Error => {
             slot.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(p.danger))
         }
-        AgentRowStatus::Retired => {
+        AgentVisualStatus::Retired => {
             slot.child(div().w(px(6.0)).h(px(2.0)).rounded_full().bg(p.text_muted))
         }
     }
@@ -3047,5 +3196,69 @@ mod tests {
         assert_eq!(format_compact_age(now - 300, now), "5分钟");
         assert_eq!(format_compact_age(now - 19 * 3600, now), "19小时");
         assert_eq!(format_compact_age(now - 3 * 86_400, now), "3天");
+    }
+
+    #[test]
+    fn test_agent_visual_status_resolution() {
+        assert_eq!(
+            resolve_interactive_visual_status(true, InteractiveTurnPhase::Working, false),
+            AgentVisualStatus::Working
+        );
+        assert_eq!(
+            resolve_interactive_visual_status(true, InteractiveTurnPhase::WaitingApproval, false),
+            AgentVisualStatus::WaitingApproval
+        );
+        assert_eq!(
+            resolve_interactive_visual_status(true, InteractiveTurnPhase::Done, true),
+            AgentVisualStatus::DoneUnread
+        );
+        assert_eq!(
+            resolve_interactive_visual_status(true, InteractiveTurnPhase::Done, false),
+            AgentVisualStatus::DoneRead
+        );
+        assert_eq!(
+            resolve_interactive_visual_status(true, InteractiveTurnPhase::Interrupted, false),
+            AgentVisualStatus::Interrupted
+        );
+        assert_eq!(
+            resolve_interactive_visual_status(true, InteractiveTurnPhase::Idle, false),
+            AgentVisualStatus::LiveIdle
+        );
+        assert_eq!(
+            resolve_interactive_visual_status(false, InteractiveTurnPhase::Idle, false),
+            AgentVisualStatus::Idle
+        );
+
+        let mut m: Member = serde_json::from_str(
+            r#"{"session_id":"s1","name":"agy","role":"coordinator","driver":"agy","state":"waiting","live_terminals":1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_member_agent_visual_status(&m, true, InteractiveTurnPhase::Working, false),
+            AgentVisualStatus::Working
+        );
+        assert_eq!(
+            resolve_member_agent_visual_status(&m, true, InteractiveTurnPhase::Done, true),
+            AgentVisualStatus::DoneUnread
+        );
+        assert_eq!(
+            resolve_member_agent_visual_status(&m, true, InteractiveTurnPhase::Done, false),
+            AgentVisualStatus::DoneRead
+        );
+        m.state = "blocked".into();
+        assert_eq!(
+            resolve_member_agent_visual_status(&m, true, InteractiveTurnPhase::Idle, false),
+            AgentVisualStatus::WaitingApproval
+        );
+        m.state = "failed".into();
+        assert_eq!(
+            resolve_member_agent_visual_status(&m, true, InteractiveTurnPhase::Idle, false),
+            AgentVisualStatus::Error
+        );
+        m.state = "retired".into();
+        assert_eq!(
+            resolve_member_agent_visual_status(&m, false, InteractiveTurnPhase::Idle, false),
+            AgentVisualStatus::Retired
+        );
     }
 }

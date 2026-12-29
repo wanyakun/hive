@@ -88,6 +88,473 @@ impl EventListener for TermEventProxy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractiveTurnPhase {
+    Idle,
+    Working,
+    WaitingApproval,
+    Done,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTurnSnapshot {
+    pub phase: InteractiveTurnPhase,
+    pub completed_seq: u64,
+    pub attention_seq: u64,
+    pub last_summary: String,
+}
+
+impl Default for AgentTurnSnapshot {
+    fn default() -> Self {
+        Self {
+            phase: InteractiveTurnPhase::Idle,
+            completed_seq: 0,
+            attention_seq: 0,
+            last_summary: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TurnTrackerState {
+    phase: InteractiveTurnPhase,
+    created_ms: u64,
+    last_submit_ms: u64,
+    has_pending_input_chars: bool,
+    output_bytes_since_submit: usize,
+    last_output_ms: u64,
+    last_chunk_tick_ms: u64,
+    streaming_burst_ticks: u32,
+    working_started_ms: u64,
+    interrupt_requested_ms: u64,
+    osc_override: Option<(InteractiveTurnPhase, u64)>,
+    completed_seq: u64,
+    attention_seq: u64,
+    last_summary: String,
+    last_inspected_gen: u64,
+    last_eval_ms: u64,
+}
+
+impl TurnTrackerState {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            phase: InteractiveTurnPhase::Idle,
+            created_ms: now_ms,
+            last_submit_ms: 0,
+            has_pending_input_chars: false,
+            output_bytes_since_submit: 0,
+            last_output_ms: 0,
+            last_chunk_tick_ms: 0,
+            streaming_burst_ticks: 0,
+            working_started_ms: 0,
+            interrupt_requested_ms: 0,
+            osc_override: None,
+            completed_seq: 0,
+            attention_seq: 0,
+            last_summary: String::new(),
+            last_inspected_gen: 0,
+            last_eval_ms: 0,
+        }
+    }
+
+    fn record_user_input(&mut self, bytes: &[u8], now_ms: u64) {
+        if bytes.is_empty() {
+            return;
+        }
+        // Single Esc or Ctrl+C while working signals intentional user interruption.
+        if matches!(
+            self.phase,
+            InteractiveTurnPhase::Working | InteractiveTurnPhase::WaitingApproval
+        ) && (bytes == [0x1b] || bytes.contains(&0x03))
+        {
+            self.interrupt_requested_ms = now_ms;
+            self.has_pending_input_chars = false;
+            return;
+        }
+
+        let mut saw_submit = false;
+        for &b in bytes {
+            if b == b'\r' || b == b'\n' {
+                saw_submit = true;
+            } else if b >= 0x20 && b != 0x7f {
+                self.has_pending_input_chars = true;
+            }
+        }
+        if saw_submit
+            && (self.has_pending_input_chars
+                || self.phase == InteractiveTurnPhase::WaitingApproval)
+        {
+            self.last_submit_ms = now_ms;
+            self.output_bytes_since_submit = 0;
+            self.streaming_burst_ticks = 0;
+            self.interrupt_requested_ms = 0;
+            self.has_pending_input_chars = false;
+            self.osc_override = None;
+        }
+    }
+
+    fn record_output_chunk(&mut self, chunk: &[u8], now_ms: u64) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.last_output_ms > 0 && now_ms.saturating_sub(self.last_output_ms) > 4_000 {
+            self.streaming_burst_ticks = 0;
+        }
+        self.last_output_ms = now_ms;
+        if self.last_submit_ms > 0 && now_ms >= self.last_submit_ms {
+            self.output_bytes_since_submit =
+                self.output_bytes_since_submit.saturating_add(chunk.len());
+        }
+        if self.last_chunk_tick_ms == 0 || now_ms.saturating_sub(self.last_chunk_tick_ms) >= 80 {
+            self.last_chunk_tick_ms = now_ms;
+            self.streaming_burst_ticks = self.streaming_burst_ticks.saturating_add(1);
+        }
+        if let Some(osc_phase) = scan_osc7501_turn_phase(chunk) {
+            self.osc_override = Some((osc_phase, now_ms));
+        }
+    }
+
+    fn evaluate_at(&mut self, now_ms: u64, viewport_lines: &[String]) -> AgentTurnSnapshot {
+        self.last_eval_ms = now_ms;
+
+        // 1. Honor explicit OSC 7501 program-status reports if emitted by the CLI/wrapper.
+        if let Some((osc_phase, osc_ts)) = self.osc_override {
+            if now_ms.saturating_sub(osc_ts) <= 30_000 {
+                let prev = self.phase;
+                match osc_phase {
+                    InteractiveTurnPhase::Working => {
+                        if prev != InteractiveTurnPhase::Working {
+                            self.working_started_ms = now_ms;
+                            self.interrupt_requested_ms = 0;
+                        }
+                        self.phase = InteractiveTurnPhase::Working;
+                        return self.snapshot();
+                    }
+                    InteractiveTurnPhase::WaitingApproval => {
+                        if prev != InteractiveTurnPhase::WaitingApproval {
+                            self.attention_seq = self.attention_seq.saturating_add(1);
+                            self.last_summary = extract_turn_summary(viewport_lines)
+                                .unwrap_or_else(|| "智能体正在等待你的确认或输入".to_string());
+                        }
+                        self.phase = InteractiveTurnPhase::WaitingApproval;
+                        return self.snapshot();
+                    }
+                    InteractiveTurnPhase::Done => {
+                        if prev == InteractiveTurnPhase::Working {
+                            self.completed_seq = self.completed_seq.saturating_add(1);
+                            self.last_summary = extract_turn_summary(viewport_lines)
+                                .unwrap_or_else(|| "已完成当前对话轮次".to_string());
+                        }
+                        self.phase = InteractiveTurnPhase::Done;
+                        self.last_submit_ms = 0;
+                        self.streaming_burst_ticks = 0;
+                        self.osc_override = None;
+                        return self.snapshot();
+                    }
+                    InteractiveTurnPhase::Idle | InteractiveTurnPhase::Interrupted => {
+                        self.phase = osc_phase;
+                        self.osc_override = None;
+                        return self.snapshot();
+                    }
+                }
+            } else {
+                self.osc_override = None;
+            }
+        }
+
+        let quiet_ms = if self.last_output_ms == 0 {
+            u64::MAX
+        } else {
+            now_ms.saturating_sub(self.last_output_ms)
+        };
+        let sig = inspect_viewport_turn_signals(viewport_lines, quiet_ms);
+
+        let submitted_streaming = self.last_submit_ms > 0
+            && now_ms >= self.created_ms.saturating_add(1_200)
+            && self.output_bytes_since_submit >= 120
+            && self.last_output_ms >= self.last_submit_ms.saturating_add(450)
+            && quiet_ms < 1_400;
+
+        // Cross-client (e.g. terminal-side input) sustained streaming burst detection.
+        let remote_streaming = self.last_submit_ms == 0
+            && now_ms >= self.created_ms.saturating_add(2_500)
+            && self.streaming_burst_ticks >= 6
+            && quiet_ms < 1_400;
+
+        match self.phase {
+            InteractiveTurnPhase::Idle
+            | InteractiveTurnPhase::Done
+            | InteractiveTurnPhase::Interrupted => {
+                if sig.has_active_work_banner || submitted_streaming || remote_streaming {
+                    self.phase = InteractiveTurnPhase::Working;
+                    self.working_started_ms = if self.last_submit_ms > 0 {
+                        self.last_submit_ms
+                    } else {
+                        now_ms
+                    };
+                    self.interrupt_requested_ms = 0;
+                } else if sig.has_approval_banner
+                    && now_ms >= self.created_ms.saturating_add(1_500)
+                    && self.last_output_ms > 0
+                {
+                    self.phase = InteractiveTurnPhase::WaitingApproval;
+                    self.attention_seq = self.attention_seq.saturating_add(1);
+                    self.last_summary = extract_turn_summary(viewport_lines)
+                        .unwrap_or_else(|| "智能体正在等待你的确认或输入".to_string());
+                }
+            }
+            InteractiveTurnPhase::Working => {
+                if sig.has_approval_banner {
+                    self.phase = InteractiveTurnPhase::WaitingApproval;
+                    self.attention_seq = self.attention_seq.saturating_add(1);
+                    self.last_summary = extract_turn_summary(viewport_lines)
+                        .unwrap_or_else(|| "智能体正在等待你的确认或输入".to_string());
+                } else if !sig.has_active_work_banner {
+                    let was_interrupted = (self.interrupt_requested_ms > 0 && quiet_ms >= 1_100)
+                        || (sig.has_interrupted_banner && quiet_ms >= 1_000);
+                    if was_interrupted {
+                        self.phase = InteractiveTurnPhase::Interrupted;
+                        self.last_submit_ms = 0;
+                        self.streaming_burst_ticks = 0;
+                        self.interrupt_requested_ms = 0;
+                    } else {
+                        let quiet_threshold = if sig.has_idle_prompt { 1_400 } else { 2_400 };
+                        let min_turn_span = now_ms.saturating_sub(self.working_started_ms) >= 900;
+                        if quiet_ms >= quiet_threshold && min_turn_span {
+                            self.phase = InteractiveTurnPhase::Done;
+                            self.completed_seq = self.completed_seq.saturating_add(1);
+                            self.last_summary = extract_turn_summary(viewport_lines)
+                                .unwrap_or_else(|| "已完成当前对话轮次，点击查看结果".to_string());
+                            self.last_submit_ms = 0;
+                            self.streaming_burst_ticks = 0;
+                            self.interrupt_requested_ms = 0;
+                        }
+                    }
+                }
+            }
+            InteractiveTurnPhase::WaitingApproval => {
+                if sig.has_active_work_banner || submitted_streaming || remote_streaming {
+                    self.phase = InteractiveTurnPhase::Working;
+                    self.working_started_ms = now_ms;
+                    self.interrupt_requested_ms = 0;
+                } else if !sig.has_approval_banner {
+                    if self.interrupt_requested_ms > 0 && quiet_ms >= 1_100 {
+                        self.phase = InteractiveTurnPhase::Interrupted;
+                        self.last_submit_ms = 0;
+                        self.streaming_burst_ticks = 0;
+                        self.interrupt_requested_ms = 0;
+                    } else if sig.has_idle_prompt && quiet_ms >= 1_800 {
+                        self.phase = InteractiveTurnPhase::Done;
+                        self.completed_seq = self.completed_seq.saturating_add(1);
+                        self.last_summary = extract_turn_summary(viewport_lines)
+                            .unwrap_or_else(|| "已完成当前对话轮次，点击查看结果".to_string());
+                        self.last_submit_ms = 0;
+                        self.streaming_burst_ticks = 0;
+                    }
+                }
+            }
+        }
+        self.snapshot()
+    }
+
+    fn snapshot(&self) -> AgentTurnSnapshot {
+        AgentTurnSnapshot {
+            phase: self.phase,
+            completed_seq: self.completed_seq,
+            attention_seq: self.attention_seq,
+            last_summary: self.last_summary.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ViewportTurnSignals {
+    has_active_work_banner: bool,
+    has_approval_banner: bool,
+    has_interrupted_banner: bool,
+    has_idle_prompt: bool,
+}
+
+fn scan_osc7501_turn_phase(chunk: &[u8]) -> Option<InteractiveTurnPhase> {
+    const PREFIX: &[u8] = b"\x1b]7501;";
+    let mut start = 0usize;
+    let mut result = None;
+    while let Some(rel) = chunk[start..].windows(PREFIX.len()).position(|w| w == PREFIX) {
+        let body_start = start + rel + PREFIX.len();
+        let rest = &chunk[body_start..];
+        let body_end_rel = rest
+            .iter()
+            .position(|&b| b == 0x07)
+            .or_else(|| rest.windows(2).position(|w| w == b"\x1b\\"));
+        let Some(end_rel) = body_end_rel else {
+            break;
+        };
+        if let Ok(body) = std::str::from_utf8(&rest[..end_rel]) {
+            for kv in body.split(':') {
+                if let Some(val) = kv.trim().strip_prefix("state=") {
+                    match val.trim() {
+                        "working" => result = Some(InteractiveTurnPhase::Working),
+                        "done" => result = Some(InteractiveTurnPhase::Done),
+                        "blocked" => result = Some(InteractiveTurnPhase::WaitingApproval),
+                        "idle" | "clear" => result = Some(InteractiveTurnPhase::Idle),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        start = body_start + end_rel + 1;
+        if start >= chunk.len() {
+            break;
+        }
+    }
+    result
+}
+
+fn inspect_viewport_turn_signals(lines: &[String], quiet_ms: u64) -> ViewportTurnSignals {
+    let mut sig = ViewportTurnSignals::default();
+    if lines.is_empty() {
+        return sig;
+    }
+    let tail_start = lines.len().saturating_sub(14);
+    let tail = &lines[tail_start..];
+    let mut joined_lower = String::new();
+    let mut has_braille_spinner = false;
+
+    for (idx, line) in tail.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        joined_lower.push_str(&lower);
+        joined_lower.push('\n');
+
+        // Explicit active-turn banners emitted by modern interactive Agent CLIs.
+        if (lower.contains("esc to interrupt")
+            || lower.contains("esc to cancel")
+            || lower.contains("ctrl+c to interrupt")
+            || lower.contains("ctrl+c to cancel")
+            || lower.contains("press esc to stop"))
+            && quiet_ms <= 12_000
+        {
+            sig.has_active_work_banner = true;
+        }
+        if trimmed
+            .chars()
+            .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+            && quiet_ms <= 1_800
+        {
+            has_braille_spinner = true;
+        }
+
+        // Check bottom 8 non-empty lines for interrupted markers & idle input prompts.
+        let from_bottom = tail.len().saturating_sub(idx);
+        if from_bottom <= 8 {
+            if lower.contains("interrupted")
+                || lower.contains("request cancelled")
+                || lower.contains("request canceled")
+                || lower.contains("operation cancelled")
+                || lower.contains("aborted by user")
+            {
+                sig.has_interrupted_banner = true;
+            }
+            if from_bottom <= 6
+                && (trimmed == ">"
+                    || trimmed == "❯"
+                    || trimmed == "›"
+                    || trimmed.starts_with("> ")
+                    || trimmed.starts_with("❯ ")
+                    || trimmed.starts_with("› "))
+            {
+                sig.has_idle_prompt = true;
+            }
+        }
+    }
+
+    if has_braille_spinner {
+        sig.has_active_work_banner = true;
+    }
+
+    if !sig.has_active_work_banner && quiet_ms >= 900 {
+        let has_allow_deny = joined_lower.contains("allow")
+            && (joined_lower.contains("deny")
+                || joined_lower.contains("reject")
+                || joined_lower.contains("decline"));
+        let has_prompt_phrase = joined_lower.contains("yes, allow")
+            || joined_lower.contains("do you want to proceed")
+            || joined_lower.contains("do you want to run")
+            || joined_lower.contains("approve this")
+            || joined_lower.contains("[y/n]")
+            || joined_lower.contains("(y/n)")
+            || joined_lower.contains("waiting for approval")
+            || joined_lower.contains("needs approval")
+            || joined_lower.contains("press enter to confirm");
+        if has_allow_deny || has_prompt_phrase {
+            sig.has_approval_banner = true;
+        }
+    }
+
+    sig
+}
+
+fn is_chrome_or_status_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().all(|c| {
+        matches!(
+            c,
+            '─' | '━' | '═' | '╌' | '┄' | '╭' | '╮' | '╰' | '╯' | '│' | '┃' | '┌' | '┐' | '└'
+                | '┘' | '-' | '=' | '_' | ' '
+        )
+    }) {
+        return true;
+    }
+    if trimmed == ">"
+        || trimmed == "❯"
+        || trimmed == "›"
+        || trimmed.starts_with("> ")
+        || trimmed.starts_with("❯ ")
+        || trimmed.starts_with("› ")
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if (lower.contains("model ") && lower.contains('|'))
+        || (lower.contains("context ") && lower.contains('%'))
+        || lower.contains("esc to interrupt")
+        || lower.contains("esc to cancel")
+        || lower.contains("? for shortcuts")
+        || lower.contains("shift+tab")
+    {
+        return true;
+    }
+    false
+}
+
+fn extract_turn_summary(lines: &[String]) -> Option<String> {
+    for line in lines.iter().rev() {
+        let trimmed = line.trim();
+        if is_chrome_or_status_line(trimmed) {
+            continue;
+        }
+        let clean = trimmed
+            .trim_start_matches(['•', '●', '◦', '▸', '▪', '✓', '✔', '✦', '✻', ' '])
+            .trim();
+        if clean.chars().count() < 2 {
+            continue;
+        }
+        let truncated: String = clean.chars().take(120).collect();
+        return Some(if clean.chars().count() > 120 {
+            format!("{truncated}…")
+        } else {
+            truncated
+        });
+    }
+    None
+}
+
 #[allow(dead_code)]
 pub struct TerminalSession {
     pub title: Arc<Mutex<String>>,
@@ -96,8 +563,11 @@ pub struct TerminalSession {
     pub member_name: Option<String>,
     pub child_pid: u32,
     pty_id: Option<String>,
+    logical_key: Option<String>,
     host_hive_home: Option<PathBuf>,
     kill_on_drop: AtomicBool,
+    initial_remote_sized: AtomicBool,
+    last_focus_notify_ms: AtomicU64,
     hosted_ctrl: Mutex<Option<UnixStream>>,
     term: Arc<Mutex<Term<TermEventProxy>>>,
     pty_writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
@@ -111,6 +581,7 @@ pub struct TerminalSession {
     inject_lock: Arc<Mutex<()>>,
     last_size: Mutex<(usize, usize)>,
     pending_unsubmitted_pastes: Mutex<Vec<String>>,
+    turn_tracker: Arc<Mutex<TurnTrackerState>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,8 +689,68 @@ impl TerminalSession {
         self.pty_id.as_deref()
     }
 
+    #[allow(dead_code)]
+    pub fn logical_key(&self) -> Option<&str> {
+        self.logical_key.as_deref()
+    }
+
     pub fn child_pid(&self) -> u32 {
         self.child_pid
+    }
+
+    /// Evaluates the real-time interactive Agent CLI turn state (`Idle` / `Working` /
+    /// `WaitingApproval` / `Done` / `Interrupted`) from live PTY streams and viewport lines.
+    pub fn poll_agent_turn_snapshot(&self) -> AgentTurnSnapshot {
+        if !self.is_agent || !self.is_alive() {
+            return AgentTurnSnapshot::default();
+        }
+        let now = now_millis();
+        let cur_gen = self.dirty_generation();
+        {
+            let tr = self.turn_tracker.lock();
+            let needs_timeout_check = matches!(
+                tr.phase,
+                InteractiveTurnPhase::Working | InteractiveTurnPhase::WaitingApproval
+            ) || tr.last_submit_ms > 0
+                || tr.osc_override.is_some();
+            if cur_gen == tr.last_inspected_gen
+                && (!needs_timeout_check || now.saturating_sub(tr.last_eval_ms) < 220)
+            {
+                return tr.snapshot();
+            }
+        }
+
+        let lines = self.snapshot_visible_nonempty_lines();
+        let mut tr = self.turn_tracker.lock();
+        tr.last_inspected_gen = cur_gen;
+        tr.evaluate_at(now, &lines)
+    }
+
+    fn snapshot_visible_nonempty_lines(&self) -> Vec<String> {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let screen = grid.screen_lines() as i32;
+        let cols = grid.columns();
+        let mut out = Vec::with_capacity(screen.max(0) as usize);
+        for line_idx in 0..screen {
+            let row = &grid[Line(line_idx)];
+            let mut s = String::with_capacity(cols);
+            for col in 0..cols {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
+                    || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                s.push(ch);
+            }
+            let trimmed = s.trim_end();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
     }
 
     pub fn spawn_shell_hosted(
@@ -290,8 +821,20 @@ impl TerminalSession {
         } else {
             None
         };
-        Self::spawn_raw_with_host(
+        let shared_meta = pty_host::SharedPtyRegistryEntry {
+            logical_key: pty_host::agent_logical_key(&session.id, &member.name),
+            pty_id: String::new(),
+            session_id: session.id.clone(),
+            member_name: member.name.clone(),
+            driver: member.driver.clone(),
+            title: format!("@{}", member.name),
+            work_dir: work_dir.clone(),
+            child_pid: 0,
+            updated_at: 0,
+        };
+        Self::spawn_raw_with_host_shared(
             Some(daemon.hive_home()),
+            Some(shared_meta),
             format!("@{}", member.name),
             &work_dir,
             &argv,
@@ -339,8 +882,28 @@ impl TerminalSession {
         if !extra_dirs.is_empty() {
             env_pairs.push(("HIVE_EXTRA_DIRS".to_string(), extra_dirs.join(":")));
         }
-        Self::spawn_raw_with_host(
+        let shared_meta = if !session_id.trim().is_empty() {
+            let slot_seed = resume_session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&title);
+            Some(pty_host::SharedPtyRegistryEntry {
+                logical_key: pty_host::standalone_logical_key(session_id, driver_id, slot_seed),
+                pty_id: String::new(),
+                session_id: session_id.to_string(),
+                member_name: String::new(),
+                driver: driver_id.to_string(),
+                title: title.clone(),
+                work_dir: work_dir.to_string(),
+                child_pid: 0,
+                updated_at: 0,
+            })
+        } else {
+            None
+        };
+        Self::spawn_raw_with_host_shared(
             Some(daemon.hive_home()),
+            shared_meta,
             title,
             work_dir,
             &argv,
@@ -421,12 +984,20 @@ impl TerminalSession {
         };
         let term = Arc::new(Mutex::new(Term::new(cfg, &dims, proxy)));
 
-        // Replay prior ANSI output buffer in <2ms before streaming live frames.
+        // Replay prior ANSI output buffer in <2ms before streaming live frames
+        // (intentionally before turn_tracker starts recording live chunks so startup replay never false-fires).
         if !conn.replay_bytes.is_empty() {
             let mut t = term.lock();
             let mut proc: AnsiProcessor = AnsiProcessor::new();
             proc.advance(&mut *t, &conn.replay_bytes);
         }
+
+        let turn_tracker = Arc::new(Mutex::new(TurnTrackerState::new(now_millis())));
+        let logical_key = if conn.logical_key.trim().is_empty() {
+            None
+        } else {
+            Some(conn.logical_key)
+        };
 
         let sess = Arc::new(Self {
             title: title_arc,
@@ -435,8 +1006,11 @@ impl TerminalSession {
             member_name,
             child_pid: conn.child_pid,
             pty_id: Some(conn.pty_id),
+            logical_key,
             host_hive_home: Some(hive_home),
             kill_on_drop: AtomicBool::new(false),
+            initial_remote_sized: AtomicBool::new(false),
+            last_focus_notify_ms: AtomicU64::new(0),
             hosted_ctrl: Mutex::new(Some(ctrl_stream)),
             term: term.clone(),
             pty_writer,
@@ -450,6 +1024,7 @@ impl TerminalSession {
             inject_lock,
             last_size: Mutex::new((cols, rows)),
             pending_unsubmitted_pastes: Mutex::new(Vec::new()),
+            turn_tracker: turn_tracker.clone(),
         });
 
         // Reader thread pumping live binary frames from `hive-pty-host` into `alacritty_terminal`.
@@ -459,6 +1034,8 @@ impl TerminalSession {
             let alive = alive.clone();
             let bridge_stop = bridge_stop.clone();
             let last_activity_ms = last_activity_ms.clone();
+            let turn_tracker = turn_tracker.clone();
+            let track_agent = is_agent;
             let mut reader_stream = conn.reader_stream;
             std::thread::spawn(move || {
                 let mut processor: AnsiProcessor = AnsiProcessor::new();
@@ -471,7 +1048,11 @@ impl TerminalSession {
                                     let mut t = term.lock();
                                     processor.advance(&mut *t, &payload);
                                 }
-                                last_activity_ms.store(now_millis(), Ordering::Relaxed);
+                                let now = now_millis();
+                                last_activity_ms.store(now, Ordering::Relaxed);
+                                if track_agent {
+                                    turn_tracker.lock().record_output_chunk(&payload, now);
+                                }
                                 dirty_gen.fetch_add(1, Ordering::Release);
                             }
                         }
@@ -524,10 +1105,42 @@ impl TerminalSession {
         member_name: Option<String>,
         bridge_cfg: Option<(DaemonClient, String, String)>,
     ) -> Result<Arc<Self>> {
+        Self::spawn_raw_with_host_shared(
+            hive_home,
+            None,
+            title,
+            work_dir,
+            argv,
+            extra_env,
+            cols,
+            rows,
+            is_agent,
+            member_name,
+            bridge_cfg,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_raw_with_host_shared(
+        hive_home: Option<&Path>,
+        shared_meta: Option<pty_host::SharedPtyRegistryEntry>,
+        title: String,
+        work_dir: &str,
+        argv: &[String],
+        extra_env: &[(String, String)],
+        cols: usize,
+        rows: usize,
+        is_agent: bool,
+        member_name: Option<String>,
+        bridge_cfg: Option<(DaemonClient, String, String)>,
+    ) -> Result<Arc<Self>> {
         if let Some(home) = hive_home {
-            if let Ok(conn) =
+            let conn_res = if let Some(ref meta) = shared_meta {
+                pty_host::spawn_or_attach_via_host(home, meta, argv, extra_env, cols, rows)
+            } else {
                 pty_host::spawn_via_host(home, &title, work_dir, argv, extra_env, cols, rows)
-            {
+            };
+            if let Ok(conn) = conn_res {
                 if let Ok(sess) = Self::from_hosted_connection(
                     home.to_path_buf(),
                     conn,
@@ -650,6 +1263,7 @@ impl TerminalSession {
         };
         let term = Arc::new(Mutex::new(Term::new(cfg, &dims, proxy)));
 
+        let turn_tracker = Arc::new(Mutex::new(TurnTrackerState::new(now_millis())));
         let sess = Arc::new(Self {
             title: title_arc,
             work_dir: work_dir.to_string(),
@@ -657,8 +1271,11 @@ impl TerminalSession {
             member_name,
             child_pid,
             pty_id: None,
+            logical_key: None,
             host_hive_home: None,
             kill_on_drop: AtomicBool::new(true),
+            initial_remote_sized: AtomicBool::new(true),
+            last_focus_notify_ms: AtomicU64::new(0),
             hosted_ctrl: Mutex::new(None),
             term: term.clone(),
             pty_writer: pty_writer.clone(),
@@ -672,6 +1289,7 @@ impl TerminalSession {
             inject_lock: inject_lock.clone(),
             last_size: Mutex::new((cols, rows)),
             pending_unsubmitted_pastes: Mutex::new(Vec::new()),
+            turn_tracker: turn_tracker.clone(),
         });
 
         // Reader thread feeding PTY bytes into alacritty_terminal VTE state machine.
@@ -681,6 +1299,8 @@ impl TerminalSession {
             let alive = alive.clone();
             let bridge_stop = bridge_stop.clone();
             let last_activity_ms = last_activity_ms.clone();
+            let turn_tracker = turn_tracker.clone();
+            let track_agent = is_agent;
             std::thread::spawn(move || {
                 let mut reader = reader;
                 let mut processor: AnsiProcessor = AnsiProcessor::new();
@@ -693,7 +1313,11 @@ impl TerminalSession {
                                 let mut t = term.lock();
                                 processor.advance(&mut *t, &buf[..n]);
                             }
-                            last_activity_ms.store(now_millis(), Ordering::Relaxed);
+                            let now = now_millis();
+                            last_activity_ms.store(now, Ordering::Relaxed);
+                            if track_agent {
+                                turn_tracker.lock().record_output_chunk(&buf[..n], now);
+                            }
                             dirty_gen.fetch_add(1, Ordering::Release);
                         }
                         Err(_) => break,
@@ -773,6 +1397,9 @@ impl TerminalSession {
         let now = now_millis();
         self.last_user_input_ms.store(now, Ordering::Relaxed);
         self.last_activity_ms.store(now, Ordering::Relaxed);
+        if self.is_agent {
+            self.turn_tracker.lock().record_user_input(bytes, now);
+        }
         // Typing snaps back to bottom if user scrolled up in scrollback history.
         {
             let mut t = self.term.lock();
@@ -1000,32 +1627,74 @@ impl TerminalSession {
         }
     }
 
+    /// Claims active viewport ownership on the shared `hive-pty-host` (`Latest-Active Wins`)
+    /// and syncs this client's `(cols, rows)` so the CLI reflows cleanly when switching focus
+    /// between Desktop and Terminal clients.
+    pub fn notify_client_focused(&self) {
+        if !self.is_alive() {
+            return;
+        }
+        let now = now_millis();
+        let prev_ms = self.last_focus_notify_ms.load(Ordering::Relaxed);
+        if prev_ms > 0 && now.saturating_sub(prev_ms) < 350 {
+            return;
+        }
+        self.last_focus_notify_ms.store(now, Ordering::Relaxed);
+        let (cols, rows) = *self.last_size.lock();
+        if let Some(ctrl) = self.hosted_ctrl.lock().as_mut() {
+            let _ = pty_host::send_focus_frame(ctrl, cols as u16, rows as u16);
+            let _ = pty_host::send_resize_frame(ctrl, cols as u16, rows as u16);
+            self.initial_remote_sized.store(true, Ordering::Release);
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn resize(&self, cols: usize, rows: usize) {
+        self.resize_with_focus(cols, rows, true);
+    }
+
+    /// Resizes the local VTE grid to match the GPUI canvas while forwarding `FRAME_RESIZE`
+    /// to the shared `hive-pty-host` ONLY when this client is focused (or on its initial layout),
+    /// ensuring an unfocused Desktop window never steals SIGWINCH width from an active Terminal client.
+    pub fn resize_with_focus(&self, cols: usize, rows: usize, is_focused: bool) {
         let cols = cols.clamp(20, 400);
         let rows = rows.clamp(6, 200);
-        {
+        let size_changed = {
             let mut prev = self.last_size.lock();
             if *prev == (cols, rows) {
-                return;
+                false
+            } else {
+                *prev = (cols, rows);
+                true
             }
-            *prev = (cols, rows);
+        };
+        let needs_initial_remote = !self.initial_remote_sized.load(Ordering::Acquire);
+        if !size_changed && !needs_initial_remote {
+            return;
         }
         if let Some(ctrl) = self.hosted_ctrl.lock().as_mut() {
-            let _ = pty_host::send_resize_frame(ctrl, cols as u16, rows as u16);
-        } else if let Some(master) = self.pty_master.lock().as_ref() {
-            let _ = master.resize(PtySize {
-                rows: rows as u16,
-                cols: cols as u16,
-                pixel_width: 0,
-                pixel_height: 0,
-            });
+            if is_focused || needs_initial_remote {
+                let _ = pty_host::send_resize_frame(ctrl, cols as u16, rows as u16);
+                self.initial_remote_sized.store(true, Ordering::Release);
+            }
+        } else if size_changed {
+            if let Some(master) = self.pty_master.lock().as_ref() {
+                let _ = master.resize(PtySize {
+                    rows: rows as u16,
+                    cols: cols as u16,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                });
+            }
         }
-        let dims = GridDimensions {
-            columns: cols,
-            screen_lines: rows,
-        };
-        self.term.lock().resize(dims);
-        self.mark_dirty();
+        if size_changed {
+            let dims = GridDimensions {
+                columns: cols,
+                screen_lines: rows,
+            };
+            self.term.lock().resize(dims);
+            self.mark_dirty();
+        }
     }
 
     pub fn should_forward_mouse(&self) -> bool {
@@ -2732,6 +3401,77 @@ mod tests {
 
         // Unrelated prompt returns None.
         assert!(compute_attachment_retraction_plan("> hello world", p).is_none());
+    }
+
+    #[test]
+    fn test_interactive_agent_turn_tracker_full_lifecycle() {
+        // 1. Startup welcome screen must stay Idle (zero false completion notifications).
+        let mut tr = TurnTrackerState::new(1_000);
+        let welcome = vec![
+            "Introducing Agent CLI".to_string(),
+            "esc to dismiss".to_string(),
+            "> ".to_string(),
+        ];
+        tr.record_output_chunk(b"welcome banner", 1_100);
+        let s0 = tr.evaluate_at(4_000, &welcome);
+        assert_eq!(s0.phase, InteractiveTurnPhase::Idle);
+        assert_eq!(s0.completed_seq, 0);
+
+        // 2. User types prompt and hits Enter -> streaming output & "esc to interrupt" enters Working.
+        tr.record_user_input(b"fix the bug\r", 5_000);
+        tr.record_output_chunk(&vec![b'x'; 200], 5_600);
+        let working_screen = vec![
+            "Thought for 3s".to_string(),
+            "Analyzing repository files...".to_string(),
+            "esc to interrupt".to_string(),
+        ];
+        let s1 = tr.evaluate_at(5_800, &working_screen);
+        assert_eq!(s1.phase, InteractiveTurnPhase::Working);
+        assert_eq!(s1.completed_seq, 0);
+
+        // 3. Turn finishes: "esc to interrupt" disappears, prompt ">" returns, quiet >= 1400ms -> Done!
+        let done_screen = vec![
+            "• 已完成修复并通过全部单元测试。".to_string(),
+            "────────────────────────────────────────".to_string(),
+            "> ".to_string(),
+            "Model demo | /tmp/repo | Context 12%".to_string(),
+        ];
+        tr.record_output_chunk(b"final summary line", 7_000);
+        // Too soon (only 500ms quiet) -> still Working
+        assert_eq!(tr.evaluate_at(7_500, &done_screen).phase, InteractiveTurnPhase::Working);
+        // After 1500ms quiet with idle prompt -> Done + completed_seq == 1 + clean summary!
+        let s2 = tr.evaluate_at(8_500, &done_screen);
+        assert_eq!(s2.phase, InteractiveTurnPhase::Done);
+        assert_eq!(s2.completed_seq, 1);
+        assert_eq!(s2.last_summary, "已完成修复并通过全部单元测试。");
+
+        // 4. Next turn interrupted via Esc -> Interrupted (must NOT increment completed_seq!).
+        tr.record_user_input(b"run slow task\r", 10_000);
+        tr.record_output_chunk(&vec![b'y'; 200], 10_600);
+        assert_eq!(
+            tr.evaluate_at(10_800, &working_screen).phase,
+            InteractiveTurnPhase::Working
+        );
+        tr.record_user_input(&[0x1b], 11_200);
+        let interrupted_screen = vec!["Interrupted by user".to_string(), "> ".to_string()];
+        let s3 = tr.evaluate_at(12_800, &interrupted_screen);
+        assert_eq!(s3.phase, InteractiveTurnPhase::Interrupted);
+        assert_eq!(s3.completed_seq, 1);
+
+        // 5. Approval prompt during turn -> WaitingApproval + attention_seq == 1.
+        tr.record_user_input(b"deploy script\r", 15_000);
+        tr.record_output_chunk(&vec![b'z'; 200], 15_600);
+        assert_eq!(
+            tr.evaluate_at(15_800, &working_screen).phase,
+            InteractiveTurnPhase::Working
+        );
+        let approval_screen = vec![
+            "Do you want to proceed with shell command?".to_string(),
+            "[Allow]  [Deny]".to_string(),
+        ];
+        let s4 = tr.evaluate_at(17_000, &approval_screen);
+        assert_eq!(s4.phase, InteractiveTurnPhase::WaitingApproval);
+        assert_eq!(s4.attention_seq, 1);
     }
 }
 

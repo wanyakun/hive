@@ -124,6 +124,7 @@ func newRootCmd() *cobra.Command {
 		newCockpitClickLinkCmd(),
 		newCockpitOpenPreviewCmd(),
 		newCockpitPreviewCmd(),
+		newCockpitPtyAttachCmd(),
 	)
 
 	return rootCmd

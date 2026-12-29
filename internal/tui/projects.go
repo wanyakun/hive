@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/wanyakun/hive/internal/config"
+	"github.com/wanyakun/hive/internal/ptyhost"
 	"github.com/wanyakun/hive/internal/store"
 	"github.com/wanyakun/hive/internal/worktree"
 )
@@ -127,6 +129,7 @@ const (
 	nodeSession
 	nodeMemberGroup
 	nodeMember
+	nodeStandaloneAgent
 	nodeAddMember
 	nodePlan
 	nodeNewSession
@@ -134,7 +137,7 @@ const (
 )
 
 // treeNode is a flattened row in the 3-level left sidebar tree:
-// Project Directory -> Hive Session -> Team Members (Normal / Abnormal group / Retired group) & Global Plan (PLAN).
+// Project Directory -> Hive Session -> Team Members (Normal / Standalone / Abnormal / Retired) & Global Plan (PLAN).
 type treeNode struct {
 	kind             treeNodeKind
 	repoRoot         string
@@ -147,6 +150,12 @@ type treeNode struct {
 	memberName       string
 	memberIdx        int
 	member           *store.Member
+	hasSharedTTY     bool
+	sharedPtyID      string
+	sharedDriver     string
+	sharedTitle      string
+	sharedWorkDir    string
+	sharedUpdatedAt  int64
 	leaseOwner       string
 	hasWriteLock     bool
 	multiLeaseTag    string
@@ -167,6 +176,8 @@ func (n treeNode) stableKey() string {
 		return "mgrp:" + n.sessionID + ":" + n.groupKind
 	case nodeMember:
 		return "mem:" + n.sessionID + ":" + n.memberName
+	case nodeStandaloneAgent:
+		return "spty:" + n.sessionID + ":" + n.sharedPtyID
 	case nodeAddMember:
 		return "addmem:" + n.sessionID
 	case nodePlan:
@@ -270,6 +281,18 @@ func BuildWorkspaceTreeNodes(
 		}
 		return strings.ToLower(groups[i].name) < strings.ToLower(groups[j].name)
 	})
+
+	sharedByAgentKey := make(map[string]ptyhost.SharedPtyRegistryEntry)
+	standaloneBySession := make(map[string][]ptyhost.SharedPtyRegistryEntry)
+	if paths, perr := config.ResolveHomePaths(); perr == nil {
+		for _, e := range ptyhost.LoadLiveSharedRegistry(paths.Root) {
+			if strings.HasPrefix(e.LogicalKey, "agent:") {
+				sharedByAgentKey[e.LogicalKey] = e
+			} else if strings.HasPrefix(e.LogicalKey, "standalone:") && strings.TrimSpace(e.SessionID) != "" {
+				standaloneBySession[e.SessionID] = append(standaloneBySession[e.SessionID], e)
+			}
+		}
+	}
 
 	var nodes []treeNode
 	for _, g := range groups {
@@ -376,6 +399,7 @@ func BuildWorkspaceTreeNodes(
 					if !isRetiredMember(memCopy) && latest > memCopy.LastReadSeq {
 						memUnread = latest - memCopy.LastReadSeq
 					}
+					_, sharedLive := sharedByAgentKey[ptyhost.AgentLogicalKey(sess.ID, memCopy.Name)]
 					nodes = append(nodes, treeNode{
 						kind:         nodeMember,
 						repoRoot:     g.repoRoot,
@@ -386,6 +410,7 @@ func BuildWorkspaceTreeNodes(
 						memberName:   memCopy.Name,
 						memberIdx:    im.idx,
 						member:       &memCopy,
+						hasSharedTTY: sharedLive,
 						leaseOwner:   leaseOwner,
 						hasWriteLock: memberHasAnyWriteLock(st, memCopy.Name),
 						unreadCount:  memUnread,
@@ -395,6 +420,34 @@ func BuildWorkspaceTreeNodes(
 				// 1. Normal active members
 				for _, im := range normalMems {
 					appendMemberNode(im, "")
+				}
+
+				// 1-b. Standalone shared Agent CLI tabs created under this Hive Session (e.g. from Desktop `+`)
+				for _, sp := range standaloneBySession[sess.ID] {
+					title := strings.TrimSpace(sp.Title)
+					if title == "" {
+						title = strings.TrimSpace(sp.Driver)
+					}
+					if title == "" {
+						title = "Agent"
+					}
+					wd := strings.TrimSpace(sp.WorkDir)
+					if wd == "" {
+						wd = sess.RepoRoot
+					}
+					nodes = append(nodes, treeNode{
+						kind:            nodeStandaloneAgent,
+						repoRoot:        g.repoRoot,
+						projectName:     g.name,
+						sessionID:       sess.ID,
+						session:         &sessCopy,
+						hasSharedTTY:    true,
+						sharedPtyID:     sp.PtyID,
+						sharedDriver:    sp.Driver,
+						sharedTitle:     title,
+						sharedWorkDir:   wd,
+						sharedUpdatedAt: sp.UpdatedAt,
+					})
 				}
 
 				// 2. Abnormal members group (default expanded unless collapsedAbnormal[sess.ID])

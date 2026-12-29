@@ -15,11 +15,59 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::agent_catalog::collect_all_cli_search_dirs;
 
 const REPLAY_RING_CAPACITY: usize = 512 * 1024;
+const PROTOCOL_VERSION_V2: u32 = 2;
 const FRAME_STDIN: u8 = 0x01;
 const FRAME_RESIZE: u8 = 0x02;
 const FRAME_KILL: u8 = 0x03;
+const FRAME_FOCUS: u8 = 0x04;
 const FRAME_STDOUT: u8 = 0x11;
 const FRAME_EXITED: u8 = 0x12;
+
+static REGISTRY_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let rc = unsafe { kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        // EPERM == 1 on macOS & Linux: process exists even if owned by another user.
+        std::io::Error::last_os_error().raw_os_error() == Some(1)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn send_sigwinch_to_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        const SIGWINCH: i32 = 28;
+        unsafe {
+            let _ = kill(pid as i32, SIGWINCH);
+        }
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
 
 const DEC_MODE_BRACKETED_PASTE: u32 = 1 << 0; // ?2004h/l
 const DEC_MODE_ALT_SCREEN: u32 = 1 << 1; // ?1049h/l, ?1047h/l, ?47h/l
@@ -106,8 +154,172 @@ pub fn pid_path(hive_home: &Path) -> PathBuf {
     hive_home.join("pty-host.pid")
 }
 
+pub fn registry_path(hive_home: &Path) -> PathBuf {
+    hive_home.join("pty-registry.json")
+}
+
 fn host_binary_path(hive_home: &Path) -> PathBuf {
     hive_home.join("bin").join("hive-pty-host")
+}
+
+pub fn agent_logical_key(session_id: &str, member_name: &str) -> String {
+    format!("agent:{}:{}", session_id.trim(), member_name.trim())
+}
+
+pub fn standalone_logical_key(session_id: &str, driver: &str, slot_key: &str) -> String {
+    let clean_slot: String = slot_key
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let slot = if clean_slot.is_empty() {
+        "default".to_string()
+    } else {
+        clean_slot
+    };
+    format!(
+        "standalone:{}:{}:{}",
+        session_id.trim(),
+        driver.trim().to_ascii_lowercase(),
+        slot
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SharedPtyRegistryEntry {
+    pub logical_key: String,
+    pub pty_id: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub member_name: String,
+    #[serde(default)]
+    pub driver: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub work_dir: String,
+    #[serde(default)]
+    pub child_pid: u32,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct SharedPtyRegistryFile {
+    #[serde(default = "default_registry_version")]
+    version: u32,
+    #[serde(default)]
+    entries: Vec<SharedPtyRegistryEntry>,
+}
+
+fn default_registry_version() -> u32 {
+    1
+}
+
+fn write_registry_locked(hive_home: &Path, entries: &[SharedPtyRegistryEntry]) {
+    let _ = std::fs::create_dir_all(hive_home);
+    let path = registry_path(hive_home);
+    let payload = SharedPtyRegistryFile {
+        version: 1,
+        entries: entries.to_vec(),
+    };
+    let Ok(bytes) = serde_json::to_vec_pretty(&payload) else {
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = hive_home.join(format!(
+        ".pty-registry.{}.{}.tmp",
+        std::process::id(),
+        nanos
+    ));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn read_registry_raw_locked(hive_home: &Path) -> Vec<SharedPtyRegistryEntry> {
+    let path = registry_path(hive_home);
+    let Ok(raw) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    if let Ok(parsed) = serde_json::from_slice::<SharedPtyRegistryFile>(&raw) {
+        return parsed.entries;
+    }
+    if let Ok(list) = serde_json::from_slice::<Vec<SharedPtyRegistryEntry>>(&raw) {
+        return list;
+    }
+    Vec::new()
+}
+
+pub fn load_live_registry(hive_home: &Path) -> Vec<SharedPtyRegistryEntry> {
+    let _guard = REGISTRY_FILE_LOCK.lock();
+    let raw = read_registry_raw_locked(hive_home);
+    if raw.is_empty() {
+        return raw;
+    }
+    let orig_len = raw.len();
+    let live: Vec<SharedPtyRegistryEntry> = raw
+        .into_iter()
+        .filter(|e| !e.pty_id.trim().is_empty() && (e.child_pid == 0 || is_pid_alive(e.child_pid)))
+        .collect();
+    if live.len() != orig_len {
+        write_registry_locked(hive_home, &live);
+    }
+    live
+}
+
+pub fn upsert_registry_entry(hive_home: &Path, mut entry: SharedPtyRegistryEntry) {
+    if entry.pty_id.trim().is_empty() || entry.logical_key.trim().is_empty() {
+        return;
+    }
+    if entry.updated_at <= 0 {
+        entry.updated_at = now_unix_secs();
+    }
+    let _guard = REGISTRY_FILE_LOCK.lock();
+    let mut entries: Vec<SharedPtyRegistryEntry> = read_registry_raw_locked(hive_home)
+        .into_iter()
+        .filter(|e| {
+            !e.pty_id.trim().is_empty()
+                && (e.child_pid == 0 || is_pid_alive(e.child_pid))
+                && e.pty_id != entry.pty_id
+                && e.logical_key != entry.logical_key
+        })
+        .collect();
+    entries.push(entry);
+    write_registry_locked(hive_home, &entries);
+}
+
+pub fn remove_registry_by_pty_id(hive_home: &Path, pty_id: &str) {
+    if pty_id.trim().is_empty() {
+        return;
+    }
+    let _guard = REGISTRY_FILE_LOCK.lock();
+    let mut entries = read_registry_raw_locked(hive_home);
+    let before = entries.len();
+    entries.retain(|e| e.pty_id != pty_id);
+    if entries.len() != before {
+        write_registry_locked(hive_home, &entries);
+    }
+}
+
+pub fn clear_registry(hive_home: &Path) {
+    let _guard = REGISTRY_FILE_LOCK.lock();
+    write_registry_locked(hive_home, &[]);
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -122,38 +334,64 @@ enum HostRequest {
         cols: u16,
         rows: u16,
     },
+    SpawnOrAttach {
+        logical_key: String,
+        #[serde(default)]
+        session_id: String,
+        #[serde(default)]
+        member_name: String,
+        #[serde(default)]
+        driver: String,
+        title: String,
+        work_dir: String,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cols: u16,
+        rows: u16,
+    },
     Attach {
         pty_id: String,
         cols: u16,
         rows: u16,
     },
+    List,
     Kill {
         pty_id: String,
     },
     KillAll,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Default)]
 struct HostResponse {
     ok: bool,
     #[serde(default)]
     error: String,
     #[serde(default)]
+    protocol_version: u32,
+    #[serde(default)]
     pty_id: String,
+    #[serde(default)]
+    logical_key: String,
     #[serde(default)]
     child_pid: u32,
     #[serde(default)]
     alive: bool,
     #[serde(default)]
+    attached_existing: bool,
+    #[serde(default)]
     replay_len: usize,
     #[serde(default)]
     count: usize,
+    #[serde(default)]
+    entries: Vec<SharedPtyRegistryEntry>,
 }
 
 pub struct HostedPtyConnection {
     pub pty_id: String,
+    pub logical_key: String,
     pub child_pid: u32,
     pub alive: bool,
+    pub attached_existing: bool,
     pub replay_bytes: Vec<u8>,
     pub reader_stream: UnixStream,
     pub writer_stream: UnixStream,
@@ -161,39 +399,67 @@ pub struct HostedPtyConnection {
 
 struct HostedPty {
     pty_id: String,
+    logical_key: String,
+    session_id: String,
+    member_name: String,
+    driver: String,
+    title: String,
+    work_dir: String,
     child_pid: u32,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     child: Mutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>,
     ring_buf: Mutex<VecDeque<u8>>,
     subscribers: Mutex<Vec<(u64, UnixStream)>>,
+    subscriber_sizes: Mutex<HashMap<u64, (u16, u16)>>,
+    active_sub_id: AtomicU64,
     alive: AtomicBool,
     dec_modes: AtomicU32,
     cols: AtomicU16,
     rows: AtomicU16,
+    updated_at: AtomicU64,
 }
 
 impl HostedPty {
+    fn to_registry_entry(&self) -> SharedPtyRegistryEntry {
+        SharedPtyRegistryEntry {
+            logical_key: self.logical_key.clone(),
+            pty_id: self.pty_id.clone(),
+            session_id: self.session_id.clone(),
+            member_name: self.member_name.clone(),
+            driver: self.driver.clone(),
+            title: self.title.clone(),
+            work_dir: self.work_dir.clone(),
+            child_pid: self.child_pid,
+            updated_at: self.updated_at.load(Ordering::Relaxed) as i64,
+        }
+    }
+
     fn kill_and_close(&self) {
         self.alive.store(false, Ordering::Release);
         let _ = self.writer.lock().take();
         let _ = self.master.lock().take();
         if let Some(mut child) = self.child.lock().take() {
             let _ = child.kill();
+            let _ = child.wait();
         }
         let subs = std::mem::take(&mut *self.subscribers.lock());
+        self.subscriber_sizes.lock().clear();
         for (_, mut s) in subs {
             let _ = write_frame(&mut s, FRAME_EXITED, &[]);
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
     }
 
-    fn resize(&self, cols: u16, rows: u16) {
+    fn apply_resize_now(&self, cols: u16, rows: u16, nudge_if_same: bool) {
         let cols = cols.clamp(20, 400);
         let rows = rows.clamp(6, 200);
-        if self.cols.swap(cols, Ordering::AcqRel) == cols
-            && self.rows.swap(rows, Ordering::AcqRel) == rows
-        {
+        let prev_cols = self.cols.swap(cols, Ordering::AcqRel);
+        let prev_rows = self.rows.swap(rows, Ordering::AcqRel);
+        if prev_cols == cols && prev_rows == rows {
+            if nudge_if_same && self.alive.load(Ordering::Acquire) {
+                send_sigwinch_to_pid(self.child_pid);
+            }
             return;
         }
         if let Some(master) = self.master.lock().as_ref() {
@@ -206,10 +472,38 @@ impl HostedPty {
         }
     }
 
-    fn write_stdin(&self, bytes: &[u8]) {
+    /// Implements `Latest-Active Client Wins`: tracks every client's viewport size while only
+    /// propagating `master.resize` when the sender is the active (focused / last-typing) client
+    /// or the sole subscriber, preventing multi-client SIGWINCH fighting.
+    fn resize_from_subscriber(&self, sub_id: u64, cols: u16, rows: u16, claim_focus: bool) {
+        let cols = cols.clamp(20, 400);
+        let rows = rows.clamp(6, 200);
+        self.subscriber_sizes.lock().insert(sub_id, (cols, rows));
+        if claim_focus {
+            self.active_sub_id.store(sub_id, Ordering::Release);
+        }
+        let active = self.active_sub_id.load(Ordering::Acquire);
+        let sub_count = self.subscribers.lock().len();
+        if claim_focus || active == 0 || active == sub_id || sub_count <= 1 {
+            if active == 0 {
+                self.active_sub_id.store(sub_id, Ordering::Release);
+            }
+            self.apply_resize_now(cols, rows, claim_focus);
+        }
+    }
+
+    fn write_stdin_from_subscriber(&self, sub_id: u64, bytes: &[u8]) {
         if bytes.is_empty() || !self.alive.load(Ordering::Acquire) {
             return;
         }
+        let prev_active = self.active_sub_id.swap(sub_id, Ordering::AcqRel);
+        if prev_active != sub_id {
+            if let Some(&(cols, rows)) = self.subscriber_sizes.lock().get(&sub_id) {
+                self.apply_resize_now(cols, rows, false);
+            }
+        }
+        self.updated_at
+            .store(now_unix_secs().max(0) as u64, Ordering::Relaxed);
         if let Some(writer) = self.writer.lock().as_mut() {
             let _ = writer.write_all(bytes);
             let _ = writer.flush();
@@ -217,23 +511,53 @@ impl HostedPty {
     }
 
     fn remove_subscriber(&self, sub_id: u64) {
-        self.subscribers.lock().retain(|(id, _)| *id != sub_id);
+        let remaining_next: Option<u64> = {
+            let mut subs = self.subscribers.lock();
+            subs.retain(|(id, _)| *id != sub_id);
+            subs.last().map(|(id, _)| *id)
+        };
+        self.subscriber_sizes.lock().remove(&sub_id);
+        if self.active_sub_id.load(Ordering::Acquire) == sub_id {
+            if let Some(next_id) = remaining_next {
+                self.active_sub_id.store(next_id, Ordering::Release);
+                if let Some(&(cols, rows)) = self.subscriber_sizes.lock().get(&next_id) {
+                    self.apply_resize_now(cols, rows, false);
+                }
+            } else {
+                self.active_sub_id.store(0, Ordering::Release);
+            }
+        }
     }
 }
 
 struct HostState {
+    hive_home: PathBuf,
     entries: Mutex<HashMap<String, Arc<HostedPty>>>,
+    key_index: Mutex<HashMap<String, String>>,
     next_sub_id: AtomicU64,
     shutdown: AtomicBool,
 }
 
 impl HostState {
-    fn new() -> Self {
+    fn new(hive_home: PathBuf) -> Self {
         Self {
+            hive_home,
             entries: Mutex::new(HashMap::new()),
+            key_index: Mutex::new(HashMap::new()),
             next_sub_id: AtomicU64::new(1),
             shutdown: AtomicBool::new(false),
         }
+    }
+
+    fn remove_entry_indexes(&self, pty_id: &str, logical_key: &str) {
+        self.entries.lock().remove(pty_id);
+        if !logical_key.is_empty() {
+            let mut kidx = self.key_index.lock();
+            if kidx.get(logical_key).map(String::as_str) == Some(pty_id) {
+                kidx.remove(logical_key);
+            }
+        }
+        remove_registry_by_pty_id(&self.hive_home, pty_id);
     }
 }
 
@@ -281,6 +605,13 @@ pub fn send_resize_frame(w: &mut UnixStream, cols: u16, rows: u16) -> std::io::R
     write_frame(w, FRAME_RESIZE, &payload)
 }
 
+pub fn send_focus_frame(w: &mut UnixStream, cols: u16, rows: u16) -> std::io::Result<()> {
+    let mut payload = [0u8; 4];
+    payload[0..2].copy_from_slice(&cols.to_le_bytes());
+    payload[2..4].copy_from_slice(&rows.to_le_bytes());
+    write_frame(w, FRAME_FOCUS, &payload)
+}
+
 pub fn send_kill_frame(w: &mut UnixStream) -> std::io::Result<()> {
     write_frame(w, FRAME_KILL, &[])
 }
@@ -300,8 +631,17 @@ fn send_json_line(stream: &mut UnixStream, resp: &HostResponse) -> std::io::Resu
     stream.flush()
 }
 
+struct SpawnMeta {
+    logical_key: String,
+    session_id: String,
+    member_name: String,
+    driver: String,
+    title: String,
+}
+
 fn spawn_hosted_entry(
     state: &Arc<HostState>,
+    meta: SpawnMeta,
     work_dir: &str,
     argv: &[String],
     extra_env: &[(String, String)],
@@ -374,21 +714,38 @@ fn spawn_hosted_entry(
 
     let entry = Arc::new(HostedPty {
         pty_id: pty_id.clone(),
+        logical_key: meta.logical_key.clone(),
+        session_id: meta.session_id,
+        member_name: meta.member_name,
+        driver: meta.driver,
+        title: meta.title,
+        work_dir: work_dir.to_string(),
         child_pid,
         master: Mutex::new(Some(pair.master)),
         writer: Mutex::new(Some(writer)),
         child: Mutex::new(Some(child)),
         ring_buf: Mutex::new(VecDeque::with_capacity(64 * 1024)),
         subscribers: Mutex::new(Vec::new()),
+        subscriber_sizes: Mutex::new(HashMap::new()),
+        active_sub_id: AtomicU64::new(0),
         alive: AtomicBool::new(true),
         dec_modes: AtomicU32::new(0),
         cols: AtomicU16::new(cols),
         rows: AtomicU16::new(rows),
+        updated_at: AtomicU64::new(now_unix_secs().max(0) as u64),
     });
 
     state.entries.lock().insert(pty_id.clone(), entry.clone());
+    if !meta.logical_key.is_empty() {
+        state
+            .key_index
+            .lock()
+            .insert(meta.logical_key.clone(), pty_id.clone());
+        upsert_registry_entry(&state.hive_home, entry.to_registry_entry());
+    }
 
     let entry_bg = entry.clone();
+    let state_bg = state.clone();
     std::thread::spawn(move || {
         let mut reader = reader;
         let mut buf = [0u8; 8192];
@@ -412,6 +769,9 @@ fn spawn_hosted_entry(
                             ring.extend(chunk.iter().copied());
                         }
                     }
+                    entry_bg
+                        .updated_at
+                        .store(now_unix_secs().max(0) as u64, Ordering::Relaxed);
                     let mut subs = entry_bg.subscribers.lock();
                     subs.retain_mut(|(_, stream)| write_frame(stream, FRAME_STDOUT, chunk).is_ok());
                 }
@@ -419,8 +779,14 @@ fn spawn_hosted_entry(
             }
         }
         entry_bg.alive.store(false, Ordering::Release);
+        // Reap exited child process immediately to prevent `<defunct>` zombie processes.
+        if let Some(mut child) = entry_bg.child.lock().take() {
+            let _ = child.wait();
+        }
         let mut subs = entry_bg.subscribers.lock();
         subs.retain_mut(|(_, stream)| write_frame(stream, FRAME_EXITED, &[]).is_ok());
+        drop(subs);
+        state_bg.remove_entry_indexes(&entry_bg.pty_id, &entry_bg.logical_key);
     });
 
     Ok(entry)
@@ -435,27 +801,97 @@ fn pump_client_control_frames(
     loop {
         match read_frame(reader) {
             Ok(Some((FRAME_STDIN, payload))) => {
-                entry.write_stdin(&payload);
+                entry.write_stdin_from_subscriber(sub_id, &payload);
             }
             Ok(Some((FRAME_RESIZE, payload))) => {
                 if payload.len() >= 4 {
                     let cols = u16::from_le_bytes([payload[0], payload[1]]);
                     let rows = u16::from_le_bytes([payload[2], payload[3]]);
-                    entry.resize(cols, rows);
+                    entry.resize_from_subscriber(sub_id, cols, rows, false);
+                }
+            }
+            Ok(Some((FRAME_FOCUS, payload))) => {
+                if payload.len() >= 4 {
+                    let cols = u16::from_le_bytes([payload[0], payload[1]]);
+                    let rows = u16::from_le_bytes([payload[2], payload[3]]);
+                    entry.resize_from_subscriber(sub_id, cols, rows, true);
+                } else {
+                    entry.active_sub_id.store(sub_id, Ordering::Release);
                 }
             }
             Ok(Some((FRAME_KILL, _))) => {
-                state.entries.lock().remove(&entry.pty_id);
+                state.remove_entry_indexes(&entry.pty_id, &entry.logical_key);
                 entry.kill_and_close();
                 return;
             }
             Ok(Some(_)) => {}
             Ok(None) | Err(_) => {
-                // Client disconnected (GUI exited or hot-restarting): detach only, keep PTY alive!
+                // Client disconnected (GUI exited, hot-restarting, or terminal detached):
+                // detach subscriber ONLY, keep the hosted PTY process alive!
                 entry.remove_subscriber(sub_id);
                 return;
             }
         }
+    }
+}
+
+fn attach_subscriber_to_entry(
+    state: &Arc<HostState>,
+    entry: Arc<HostedPty>,
+    cols: u16,
+    rows: u16,
+    attached_existing: bool,
+    write_stream: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+) {
+    let sub_id = state.next_sub_id.fetch_add(1, Ordering::Relaxed);
+    let Ok(sub_stream) = write_stream.try_clone() else {
+        return;
+    };
+    let alive = entry.alive.load(Ordering::Acquire);
+    let replay: Vec<u8> = {
+        let ring = entry.ring_buf.lock();
+        let mut subs = entry.subscribers.lock();
+        let preamble = if attached_existing {
+            build_dec_mode_preamble(entry.dec_modes.load(Ordering::Acquire))
+        } else {
+            Vec::new()
+        };
+        let mut snap = Vec::with_capacity(preamble.len() + ring.len());
+        snap.extend_from_slice(&preamble);
+        snap.extend(ring.iter().copied());
+        if alive {
+            subs.push((sub_id, sub_stream));
+        }
+        snap
+    };
+    let resp = HostResponse {
+        ok: true,
+        error: String::new(),
+        protocol_version: PROTOCOL_VERSION_V2,
+        pty_id: entry.pty_id.clone(),
+        logical_key: entry.logical_key.clone(),
+        child_pid: entry.child_pid,
+        alive,
+        attached_existing,
+        replay_len: replay.len(),
+        count: 0,
+        entries: Vec::new(),
+    };
+    if send_json_line(write_stream, &resp).is_err() {
+        entry.remove_subscriber(sub_id);
+        return;
+    }
+    if !replay.is_empty() && write_stream.write_all(&replay).is_err() {
+        entry.remove_subscriber(sub_id);
+        return;
+    }
+    let _ = write_stream.flush();
+    if alive {
+        entry.resize_from_subscriber(sub_id, cols, rows, true);
+        pump_client_control_frames(state, &entry, sub_id, reader);
+    } else {
+        state.remove_entry_indexes(&entry.pty_id, &entry.logical_key);
     }
 }
 
@@ -477,11 +913,8 @@ fn handle_client_connection(state: Arc<HostState>, stream: UnixStream) {
                 &HostResponse {
                     ok: false,
                     error: format!("invalid request: {e}"),
-                    pty_id: String::new(),
-                    child_pid: 0,
-                    alive: false,
-                    replay_len: 0,
-                    count: 0,
+                    protocol_version: PROTOCOL_VERSION_V2,
+                    ..HostResponse::default()
                 },
             );
             return;
@@ -495,34 +928,56 @@ fn handle_client_connection(state: Arc<HostState>, stream: UnixStream) {
                 &mut write_stream,
                 &HostResponse {
                     ok: true,
-                    error: String::new(),
-                    pty_id: String::new(),
-                    child_pid: 0,
+                    protocol_version: PROTOCOL_VERSION_V2,
                     alive: true,
-                    replay_len: 0,
                     count,
+                    ..HostResponse::default()
+                },
+            );
+        }
+        HostRequest::List => {
+            let entries: Vec<SharedPtyRegistryEntry> = state
+                .entries
+                .lock()
+                .values()
+                .filter(|e| e.alive.load(Ordering::Acquire))
+                .map(|e| e.to_registry_entry())
+                .collect();
+            let count = entries.len();
+            let _ = send_json_line(
+                &mut write_stream,
+                &HostResponse {
+                    ok: true,
+                    protocol_version: PROTOCOL_VERSION_V2,
+                    alive: true,
+                    count,
+                    entries,
+                    ..HostResponse::default()
                 },
             );
         }
         HostRequest::Kill { pty_id } => {
-            if let Some(entry) = state.entries.lock().remove(&pty_id) {
+            let entry_opt = state.entries.lock().remove(&pty_id);
+            if let Some(entry) = entry_opt {
+                state.remove_entry_indexes(&entry.pty_id, &entry.logical_key);
                 entry.kill_and_close();
+            } else {
+                remove_registry_by_pty_id(&state.hive_home, &pty_id);
             }
             let _ = send_json_line(
                 &mut write_stream,
                 &HostResponse {
                     ok: true,
-                    error: String::new(),
+                    protocol_version: PROTOCOL_VERSION_V2,
                     pty_id,
-                    child_pid: 0,
-                    alive: false,
-                    replay_len: 0,
-                    count: 0,
+                    ..HostResponse::default()
                 },
             );
         }
         HostRequest::KillAll => {
             let all: Vec<Arc<HostedPty>> = state.entries.lock().drain().map(|(_, v)| v).collect();
+            state.key_index.lock().clear();
+            clear_registry(&state.hive_home);
             for entry in all {
                 entry.kill_and_close();
             }
@@ -531,71 +986,122 @@ fn handle_client_connection(state: Arc<HostState>, stream: UnixStream) {
                 &mut write_stream,
                 &HostResponse {
                     ok: true,
-                    error: String::new(),
-                    pty_id: String::new(),
-                    child_pid: 0,
-                    alive: false,
-                    replay_len: 0,
-                    count: 0,
+                    protocol_version: PROTOCOL_VERSION_V2,
+                    ..HostResponse::default()
                 },
             );
         }
         HostRequest::Spawn {
-            title: _,
+            title,
             work_dir,
             argv,
             env,
             cols,
             rows,
-        } => match spawn_hosted_entry(&state, &work_dir, &argv, &env, cols, rows) {
-            Ok(entry) => {
-                let sub_id = state.next_sub_id.fetch_add(1, Ordering::Relaxed);
-                let Ok(sub_stream) = write_stream.try_clone() else {
-                    return;
-                };
-                // Snapshot any initial bytes produced before subscriber registration under locks.
-                let replay: Vec<u8> = {
-                    let ring = entry.ring_buf.lock();
-                    let mut subs = entry.subscribers.lock();
-                    let snap: Vec<u8> = ring.iter().copied().collect();
-                    subs.push((sub_id, sub_stream));
-                    snap
-                };
-                let resp = HostResponse {
-                    ok: true,
-                    error: String::new(),
-                    pty_id: entry.pty_id.clone(),
-                    child_pid: entry.child_pid,
-                    alive: entry.alive.load(Ordering::Acquire),
-                    replay_len: replay.len(),
-                    count: 0,
-                };
-                if send_json_line(&mut write_stream, &resp).is_err() {
-                    entry.remove_subscriber(sub_id);
-                    return;
+        } => {
+            let meta = SpawnMeta {
+                logical_key: String::new(),
+                session_id: String::new(),
+                member_name: String::new(),
+                driver: String::new(),
+                title,
+            };
+            match spawn_hosted_entry(&state, meta, &work_dir, &argv, &env, cols, rows) {
+                Ok(entry) => {
+                    attach_subscriber_to_entry(
+                        &state,
+                        entry,
+                        cols,
+                        rows,
+                        false,
+                        &mut write_stream,
+                        &mut reader,
+                    );
                 }
-                if !replay.is_empty() && write_stream.write_all(&replay).is_err() {
-                    entry.remove_subscriber(sub_id);
-                    return;
+                Err(e) => {
+                    let _ = send_json_line(
+                        &mut write_stream,
+                        &HostResponse {
+                            ok: false,
+                            error: format!("{e:#}"),
+                            protocol_version: PROTOCOL_VERSION_V2,
+                            ..HostResponse::default()
+                        },
+                    );
                 }
-                let _ = write_stream.flush();
-                pump_client_control_frames(&state, &entry, sub_id, &mut reader);
             }
-            Err(e) => {
-                let _ = send_json_line(
+        }
+        HostRequest::SpawnOrAttach {
+            logical_key,
+            session_id,
+            member_name,
+            driver,
+            title,
+            work_dir,
+            argv,
+            env,
+            cols,
+            rows,
+        } => {
+            let clean_key = logical_key.trim().to_string();
+            let existing = if !clean_key.is_empty() {
+                let pty_id_opt = state.key_index.lock().get(&clean_key).cloned();
+                pty_id_opt.and_then(|pid| {
+                    let guard = state.entries.lock();
+                    guard
+                        .get(&pid)
+                        .filter(|e| e.alive.load(Ordering::Acquire))
+                        .cloned()
+                })
+            } else {
+                None
+            };
+
+            if let Some(entry) = existing {
+                attach_subscriber_to_entry(
+                    &state,
+                    entry,
+                    cols,
+                    rows,
+                    true,
                     &mut write_stream,
-                    &HostResponse {
-                        ok: false,
-                        error: format!("{e:#}"),
-                        pty_id: String::new(),
-                        child_pid: 0,
-                        alive: false,
-                        replay_len: 0,
-                        count: 0,
-                    },
+                    &mut reader,
                 );
+                return;
             }
-        },
+
+            let meta = SpawnMeta {
+                logical_key: clean_key,
+                session_id,
+                member_name,
+                driver,
+                title,
+            };
+            match spawn_hosted_entry(&state, meta, &work_dir, &argv, &env, cols, rows) {
+                Ok(entry) => {
+                    attach_subscriber_to_entry(
+                        &state,
+                        entry,
+                        cols,
+                        rows,
+                        false,
+                        &mut write_stream,
+                        &mut reader,
+                    );
+                }
+                Err(e) => {
+                    let _ = send_json_line(
+                        &mut write_stream,
+                        &HostResponse {
+                            ok: false,
+                            error: format!("{e:#}"),
+                            protocol_version: PROTOCOL_VERSION_V2,
+                            ..HostResponse::default()
+                        },
+                    );
+                }
+            }
+        }
         HostRequest::Attach { pty_id, cols, rows } => {
             let entry_opt = state.entries.lock().get(&pty_id).cloned();
             let Some(entry) = entry_opt else {
@@ -604,57 +1110,22 @@ fn handle_client_connection(state: Arc<HostState>, stream: UnixStream) {
                     &HostResponse {
                         ok: false,
                         error: "not_found".to_string(),
+                        protocol_version: PROTOCOL_VERSION_V2,
                         pty_id,
-                        child_pid: 0,
-                        alive: false,
-                        replay_len: 0,
-                        count: 0,
+                        ..HostResponse::default()
                     },
                 );
                 return;
             };
-            let sub_id = state.next_sub_id.fetch_add(1, Ordering::Relaxed);
-            let Ok(sub_stream) = write_stream.try_clone() else {
-                return;
-            };
-            let alive = entry.alive.load(Ordering::Acquire);
-            let replay: Vec<u8> = {
-                let ring = entry.ring_buf.lock();
-                let mut subs = entry.subscribers.lock();
-                let preamble = build_dec_mode_preamble(entry.dec_modes.load(Ordering::Acquire));
-                let mut snap = Vec::with_capacity(preamble.len() + ring.len());
-                snap.extend_from_slice(&preamble);
-                snap.extend(ring.iter().copied());
-                if alive {
-                    subs.push((sub_id, sub_stream));
-                }
-                snap
-            };
-            let resp = HostResponse {
-                ok: true,
-                error: String::new(),
-                pty_id: entry.pty_id.clone(),
-                child_pid: entry.child_pid,
-                alive,
-                replay_len: replay.len(),
-                count: 0,
-            };
-            if send_json_line(&mut write_stream, &resp).is_err() {
-                entry.remove_subscriber(sub_id);
-                return;
-            }
-            if !replay.is_empty() && write_stream.write_all(&replay).is_err() {
-                entry.remove_subscriber(sub_id);
-                return;
-            }
-            let _ = write_stream.flush();
-            if alive {
-                entry.resize(cols, rows);
-                pump_client_control_frames(&state, &entry, sub_id, &mut reader);
-            } else {
-                // Reaped dead entry once replayed.
-                state.entries.lock().remove(&entry.pty_id);
-            }
+            attach_subscriber_to_entry(
+                &state,
+                entry,
+                cols,
+                rows,
+                true,
+                &mut write_stream,
+                &mut reader,
+            );
         }
     }
 }
@@ -680,7 +1151,7 @@ pub fn run_pty_host_server(hive_home: &Path) -> Result<()> {
     let _ = std::fs::write(pid_path(hive_home), format!("{}\n", std::process::id()));
     let _ = listener.set_nonblocking(true);
 
-    let state = Arc::new(HostState::new());
+    let state = Arc::new(HostState::new(hive_home.to_path_buf()));
     while !state.shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -724,6 +1195,8 @@ pub fn ping_pty_host(hive_home: &Path) -> Result<usize> {
 
 /// Ensures `hive-pty-host` is running from an isolated binary copy under `~/.hive/bin/hive-pty-host`
 /// (outside `Hive.app` so replacing `Hive.app` during hot updates never touches the running host image).
+/// When an existing host daemon is already running (even an older v1 host), NEVER kill or replace
+/// the running process so active user terminals remain 100% uninterrupted.
 pub fn ensure_pty_host_running(hive_home: &Path) -> Result<PathBuf> {
     if ping_pty_host(hive_home).is_ok() {
         return Ok(socket_path(hive_home));
@@ -735,12 +1208,9 @@ pub fn ensure_pty_host_running(hive_home: &Path) -> Result<PathBuf> {
         let _ = std::fs::create_dir_all(parent);
     }
 
-    // Install a fresh inode copy outside the .app bundle (prevents macOS arm64 vnode cs_blob conflicts
-    // and keeps the host binary independent when Hive.app is replaced during updates).
     let need_copy = match (std::fs::metadata(&exe), std::fs::metadata(&host_bin)) {
         (Ok(src), Ok(dst)) => {
-            src.len() != dst.len()
-                || src.modified().ok() != dst.modified().ok()
+            src.len() != dst.len() || src.modified().ok() != dst.modified().ok()
         }
         _ => true,
     };
@@ -824,8 +1294,10 @@ fn handshake_stream(sock: &Path, req: &HostRequest) -> Result<HostedPtyConnectio
 
     Ok(HostedPtyConnection {
         pty_id: resp.pty_id,
+        logical_key: resp.logical_key,
         child_pid: resp.child_pid,
         alive: resp.alive,
+        attached_existing: resp.attached_existing,
         replay_bytes,
         reader_stream: raw_stream,
         writer_stream,
@@ -853,6 +1325,130 @@ pub fn spawn_via_host(
     handshake_stream(&sock, &req)
 }
 
+/// Spawns or transparently attaches to an existing shared PTY identified by `meta.logical_key`.
+/// Seamlessly supports both v2 `hive-pty-host` (`spawn_or_attach`) and an already-running v1
+/// `hive-pty-host` (falling back via `~/.hive/pty-registry.json` + v1 `attach`/`spawn`) so
+/// active user sessions survive hot-upgrades with zero interruption.
+pub fn spawn_or_attach_via_host(
+    hive_home: &Path,
+    meta: &SharedPtyRegistryEntry,
+    argv: &[String],
+    env: &[(String, String)],
+    cols: usize,
+    rows: usize,
+) -> Result<HostedPtyConnection> {
+    let sock = ensure_pty_host_running(hive_home)?;
+    let cols_u16 = cols.clamp(20, 400) as u16;
+    let rows_u16 = rows.clamp(6, 200) as u16;
+    let v2_req = HostRequest::SpawnOrAttach {
+        logical_key: meta.logical_key.clone(),
+        session_id: meta.session_id.clone(),
+        member_name: meta.member_name.clone(),
+        driver: meta.driver.clone(),
+        title: meta.title.clone(),
+        work_dir: meta.work_dir.clone(),
+        argv: argv.to_vec(),
+        env: env.to_vec(),
+        cols: cols_u16,
+        rows: rows_u16,
+    };
+    match handshake_stream(&sock, &v2_req) {
+        Ok(mut conn) => {
+            if conn.logical_key.is_empty() {
+                conn.logical_key = meta.logical_key.clone();
+            }
+            let mut reg = meta.clone();
+            reg.pty_id = conn.pty_id.clone();
+            reg.child_pid = conn.child_pid;
+            reg.updated_at = now_unix_secs();
+            upsert_registry_entry(hive_home, reg);
+            Ok(conn)
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            let is_v1_host = msg.contains("unknown variant") || msg.contains("invalid request");
+            if !is_v1_host {
+                return Err(err);
+            }
+            // V1 host fallback: check shared registry first and reuse live PTY via native v1 Attach.
+            if !meta.logical_key.trim().is_empty() {
+                let live_entries = load_live_registry(hive_home);
+                if let Some(found) = live_entries
+                    .iter()
+                    .find(|e| e.logical_key == meta.logical_key)
+                {
+                    if let Ok(mut conn) = attach_via_host(hive_home, &found.pty_id, cols, rows) {
+                        if conn.alive {
+                            conn.logical_key = meta.logical_key.clone();
+                            conn.attached_existing = true;
+                            let mut reg = found.clone();
+                            reg.child_pid = conn.child_pid;
+                            reg.updated_at = now_unix_secs();
+                            upsert_registry_entry(hive_home, reg);
+                            return Ok(conn);
+                        }
+                    }
+                    remove_registry_by_pty_id(hive_home, &found.pty_id);
+                }
+            }
+            let mut conn = spawn_via_host(
+                hive_home,
+                &meta.title,
+                &meta.work_dir,
+                argv,
+                env,
+                cols,
+                rows,
+            )?;
+            conn.logical_key = meta.logical_key.clone();
+            conn.attached_existing = false;
+            let mut reg = meta.clone();
+            reg.pty_id = conn.pty_id.clone();
+            reg.child_pid = conn.child_pid;
+            reg.updated_at = now_unix_secs();
+            upsert_registry_entry(hive_home, reg);
+            Ok(conn)
+        }
+    }
+}
+
+pub fn list_shared_ptys(hive_home: &Path) -> Vec<SharedPtyRegistryEntry> {
+    let mut by_pty: HashMap<String, SharedPtyRegistryEntry> = HashMap::new();
+    for entry in load_live_registry(hive_home) {
+        by_pty.insert(entry.pty_id.clone(), entry);
+    }
+
+    let sock = socket_path(hive_home);
+    if let Ok(mut stream) = UnixStream::connect(&sock) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+        if let Ok(mut req) = serde_json::to_string(&HostRequest::List) {
+            req.push('\n');
+            if stream.write_all(req.as_bytes()).is_ok() && stream.flush().is_ok() {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() {
+                    if let Ok(resp) = serde_json::from_str::<HostResponse>(line.trim()) {
+                        if resp.ok {
+                            for e in resp.entries {
+                                if !e.pty_id.trim().is_empty()
+                                    && (e.child_pid == 0 || is_pid_alive(e.child_pid))
+                                {
+                                    by_pty.insert(e.pty_id.clone(), e);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<SharedPtyRegistryEntry> = by_pty.into_values().collect();
+    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.pty_id.cmp(&b.pty_id)));
+    out
+}
+
 pub fn attach_via_host(
     hive_home: &Path,
     pty_id: &str,
@@ -872,6 +1468,7 @@ pub fn attach_via_host(
 }
 
 pub fn kill_hosted_pty(hive_home: &Path, pty_id: &str) {
+    remove_registry_by_pty_id(hive_home, pty_id);
     let sock = socket_path(hive_home);
     let Ok(mut stream) = UnixStream::connect(&sock) else {
         return;
@@ -891,6 +1488,7 @@ pub fn kill_hosted_pty(hive_home: &Path, pty_id: &str) {
 }
 
 pub fn kill_all_hosted_ptys(hive_home: &Path) {
+    clear_registry(hive_home);
     let sock = socket_path(hive_home);
     let Ok(mut stream) = UnixStream::connect(&sock) else {
         return;
@@ -931,5 +1529,137 @@ mod tests {
         assert_eq!(after & DEC_MODE_BRACKETED_PASTE, 0);
         assert_eq!(after & DEC_MODE_MOUSE_1000, 0);
         assert_ne!(after & DEC_MODE_ALT_SCREEN, 0);
+    }
+
+    #[test]
+    fn test_shared_registry_upsert_and_dead_pid_pruning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live_pid = std::process::id();
+        upsert_registry_entry(
+            tmp.path(),
+            SharedPtyRegistryEntry {
+                logical_key: agent_logical_key("s1", "coord"),
+                pty_id: "pty_live_1".to_string(),
+                session_id: "s1".to_string(),
+                member_name: "coord".to_string(),
+                driver: "agy".to_string(),
+                title: "@coord".to_string(),
+                work_dir: "/tmp".to_string(),
+                child_pid: live_pid,
+                updated_at: 100,
+            },
+        );
+        upsert_registry_entry(
+            tmp.path(),
+            SharedPtyRegistryEntry {
+                logical_key: agent_logical_key("s1", "dead_worker"),
+                pty_id: "pty_dead_2".to_string(),
+                session_id: "s1".to_string(),
+                member_name: "dead_worker".to_string(),
+                driver: "codex".to_string(),
+                title: "@dead_worker".to_string(),
+                work_dir: "/tmp".to_string(),
+                child_pid: 999_999,
+                updated_at: 101,
+            },
+        );
+        let loaded = load_live_registry(tmp.path());
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].pty_id, "pty_live_1");
+        assert_eq!(loaded[0].logical_key, "agent:s1:coord");
+
+        remove_registry_by_pty_id(tmp.path(), "pty_live_1");
+        assert!(load_live_registry(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn test_multi_client_spawn_or_attach_fanout_and_disconnect_survival() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let server_home = home.clone();
+        let server_handle = std::thread::spawn(move || {
+            let _ = run_pty_host_server(&server_home);
+        });
+
+        let mut ready = false;
+        for _ in 0..40 {
+            if ping_pty_host(&home).is_ok() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(ready, "in-process pty-host server failed to start");
+
+        let meta = SharedPtyRegistryEntry {
+            logical_key: agent_logical_key("sess_demo", "coord"),
+            pty_id: String::new(),
+            session_id: "sess_demo".to_string(),
+            member_name: "coord".to_string(),
+            driver: "shell".to_string(),
+            title: "@coord".to_string(),
+            work_dir: "/tmp".to_string(),
+            child_pid: 0,
+            updated_at: 0,
+        };
+        let argv = vec!["/bin/sh".to_string()];
+
+        let mut conn_a =
+            spawn_or_attach_via_host(&home, &meta, &argv, &[], 100, 30).expect("client A spawn");
+        assert!(!conn_a.attached_existing);
+        assert!(conn_a.alive);
+        assert_eq!(conn_a.logical_key, "agent:sess_demo:coord");
+
+        let mut conn_b =
+            spawn_or_attach_via_host(&home, &meta, &argv, &[], 80, 24).expect("client B attach");
+        assert!(conn_b.attached_existing, "client B must reuse existing PTY");
+        assert_eq!(conn_b.pty_id, conn_a.pty_id);
+        assert_eq!(conn_b.child_pid, conn_a.child_pid);
+
+        // Both clients verify listing sees the shared entry
+        let listed = list_shared_ptys(&home);
+        assert!(listed.iter().any(|e| e.pty_id == conn_a.pty_id));
+
+        // Client A sends a command -> both A and B receive stdout broadcast
+        let _ = conn_a
+            .reader_stream
+            .set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = conn_b
+            .reader_stream
+            .set_read_timeout(Some(Duration::from_secs(3)));
+        send_focus_frame(&mut conn_a.writer_stream, 110, 32).expect("focus A");
+        send_stdin_frame(&mut conn_a.writer_stream, b"echo SHARED_TOKEN_1\n").expect("stdin A");
+
+        let read_until = |stream: &mut UnixStream, needle: &str| -> String {
+            let mut acc = String::new();
+            for _ in 0..40 {
+                match read_frame(stream) {
+                    Ok(Some((tag, data))) if is_stdout_frame(tag) => {
+                        acc.push_str(&String::from_utf8_lossy(&data));
+                        if acc.contains(needle) {
+                            return acc;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            acc
+        };
+        let out_a = read_until(&mut conn_a.reader_stream, "SHARED_TOKEN_1");
+        let out_b = read_until(&mut conn_b.reader_stream, "SHARED_TOKEN_1");
+        assert!(out_a.contains("SHARED_TOKEN_1"), "client A missed output: {out_a}");
+        assert!(out_b.contains("SHARED_TOKEN_1"), "client B missed output: {out_b}");
+
+        // Client A disconnects (simulating GUI restart / terminal detach): PTY stays alive for B!
+        drop(conn_a);
+        send_stdin_frame(&mut conn_b.writer_stream, b"echo AFTER_A_DETACH\n").expect("stdin B");
+        let out_b2 = read_until(&mut conn_b.reader_stream, "AFTER_A_DETACH");
+        assert!(
+            out_b2.contains("AFTER_A_DETACH"),
+            "client B did not survive client A detach: {out_b2}"
+        );
+
+        kill_all_hosted_ptys(&home);
+        let _ = server_handle.join();
     }
 }

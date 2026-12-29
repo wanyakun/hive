@@ -236,6 +236,57 @@ func newOpenCmd() *cobra.Command {
 						bridgeCtx, bridgeCancel := context.WithCancel(ctx)
 						defer bridgeCancel()
 
+						// Prefer shared out-of-process `hive-pty-host` so Desktop & Terminal share
+						// the exact same native Agent CLI PTY seamlessly when both are open.
+						if _, herr := ptyhost.EnsureSharedHostRunning(paths.Root); herr == nil {
+							err = ptyhost.RunSharedInteractive(ctx, ptyhost.SpawnOrAttachOptions{
+								HiveHome:   paths.Root,
+								LogicalKey: ptyhost.AgentLogicalKey(sess.ID, target.Name),
+								SessionID:  sess.ID,
+								MemberName: target.Name,
+								Driver:     target.Driver,
+								Title:      "@" + target.Name,
+								WorkDir:    workDir,
+								Argv:       argv,
+								ExtraEnv:   extraEnv,
+							}, "", func(sharedSess *ptyhost.SharedSession) {
+								var wakeMu sync.Mutex
+								lastSeq := 0
+								go daemon.RunTerminalWakeBridge(bridgeCtx, paths, daemon.TerminalBridgeParams{
+									SessionID:  sess.ID,
+									MemberName: target.Name,
+									Source:     "hive-open",
+									PID:        sharedSess.PID(),
+								}, func(ev daemon.TerminalWakeEvent) {
+									wakeMu.Lock()
+									if ev.TriggerSeq > 0 && ev.TriggerSeq <= lastSeq {
+										wakeMu.Unlock()
+										return
+									}
+									if ev.TriggerSeq > lastSeq {
+										lastSeq = ev.TriggerSeq
+									}
+									wakeMu.Unlock()
+									go func(prompt string) {
+										_ = sharedSess.InjectWakePrompt(bridgeCtx, prompt, 10*time.Second)
+									}(ev.Prompt)
+								})
+								if needRestoreWaiting {
+									go restoreWorkerWaitingAfterBridge(
+										bridgeCtx,
+										client,
+										sess.ID,
+										target.Name,
+										baseLiveTerminals,
+										4*time.Second,
+										40*time.Millisecond,
+									)
+								}
+							})
+							bridgeCancel()
+							return err
+						}
+
 						err = ptyhost.RunTransparentInteractive(ctx, ptyhost.SpawnOptions{
 							SessionID:  sess.ID,
 							MemberName: target.Name,
@@ -537,7 +588,30 @@ func launchCoordSession(ctx context.Context, explicitSelector string, withSplit 
 		setCurrentTmuxPaneCrashed(false)
 		fmt.Fprintf(os.Stderr, "\033[36m── HIVE @coord │ 会话: %s (%s) │ 驱动: %s │ 切回看板: F1 / Alt+← (tmux) / ⌘[ (Ghostty) ──\033[0m\n",
 			st.Session.Name, sess.ID, coord.Driver)
-		runErr := bootstrap.RunInteractiveWithEnv(coordArgv, workDir, extraEnv)
+		var runErr error
+		if ptyhost.IsInteractiveTerminal() {
+			if paths, perr := config.ResolveHomePaths(); perr == nil {
+				if _, herr := ptyhost.EnsureSharedHostRunning(paths.Root); herr == nil {
+					runErr = ptyhost.RunSharedInteractive(ctx, ptyhost.SpawnOrAttachOptions{
+						HiveHome:   paths.Root,
+						LogicalKey: ptyhost.AgentLogicalKey(sess.ID, "coord"),
+						SessionID:  sess.ID,
+						MemberName: "coord",
+						Driver:     coord.Driver,
+						Title:      "@coord",
+						WorkDir:    workDir,
+						Argv:       coordArgv,
+						ExtraEnv:   extraEnv,
+					}, "", nil)
+				} else {
+					runErr = bootstrap.RunInteractiveWithEnv(coordArgv, workDir, extraEnv)
+				}
+			} else {
+				runErr = bootstrap.RunInteractiveWithEnv(coordArgv, workDir, extraEnv)
+			}
+		} else {
+			runErr = bootstrap.RunInteractiveWithEnv(coordArgv, workDir, extraEnv)
+		}
 		if runErr == nil {
 			setCurrentTmuxPaneCrashed(false)
 			return nil

@@ -47,10 +47,13 @@ use crate::models::{
     WorktreeRepoRow, WriteLease, add_diff_line_comment, format_diff_review_markdown,
     group_diff_comments_by_file, remove_diff_line_comment, sort_members_for_display,
 };
+use crate::terminal::pty_host::{
+    self, SharedPtyRegistryEntry, agent_logical_key, standalone_logical_key,
+};
 use crate::terminal::{
-    TerminalAttachment, TerminalAttachmentKind, TerminalLinkTarget, TerminalSession, TerminalView,
-    TerminalViewEvent, cleanup_pasted_images_cache, copy_attachment_to_system_clipboard,
-    is_managed_pasted_image_path,
+    InteractiveTurnPhase, TerminalAttachment, TerminalAttachmentKind, TerminalLinkTarget,
+    TerminalSession, TerminalView, TerminalViewEvent, cleanup_pasted_images_cache,
+    copy_attachment_to_system_clipboard, is_managed_pasted_image_path,
 };
 use crate::workspace::resource_monitor::{
     OpenTerminalProbe, ProjectScopeSpec, ResourceAndPortSnapshot, ResourcePopoverTab,
@@ -1019,6 +1022,14 @@ pub struct WorkspaceApp {
     pub last_pty_alive: HashMap<(String, String), bool>,
     pub last_notified_post_seq: HashMap<String, i32>,
     pub member_states_seeded: bool,
+    pub window_is_active: bool,
+    pub spinner_frame: usize,
+    pub last_seen_pty_turn_seq: HashMap<u64, u64>,
+    pub last_seen_pty_attention_seq: HashMap<u64, u64>,
+    pub last_turn_notified_member_ts: HashMap<(String, String), i64>,
+    pub unread_tab_ids: HashSet<u64>,
+    pub unread_members: HashSet<(String, String)>,
+    pub shared_live_ptys: HashMap<String, SharedPtyRegistryEntry>,
 
     // Right inspector: Agent History & LLM Quotas
     pub agent_history: Vec<AgentHistoryEntry>,
@@ -1337,38 +1348,44 @@ impl WorkspaceApp {
                 let is_identity_tick = ticks % 60 == 0; // Every 15s bind newly created native session IDs & persist snapshots
                 let is_quota_tick = ticks % 720 == 0; // Every 180s background LLM quota refresh
 
-                if has_events || is_periodic || is_identity_tick || is_quota_tick {
-                    let keep_going = this.update(cx, |app, cx| {
-                        if has_events {
-                            app.handle_stream_events(drained, cx);
-                        }
-                        if is_periodic {
-                            if !app.daemon_online && is_daemon_heal_tick {
-                                app.refresh_all(cx);
-                            } else {
-                                app.refresh_active_data(false, cx);
-                            }
-                            app.sweep_idle_terminals(cx);
-                            if app.resource_popover_open
-                                || app.ports_popover_open
-                                || is_daemon_heal_tick
-                            {
-                                app.refresh_resource_and_ports_async(cx);
-                            }
-                        }
-                        if is_identity_tick {
-                            app.persist_live_tab_snapshots(cx);
-                            if app.has_unbound_live_agent_tabs(cx) {
-                                app.refresh_agent_history_async(cx);
-                            }
-                        }
-                        if is_quota_tick {
-                            app.refresh_llm_quotas_async(cx);
-                        }
-                    });
-                    if keep_going.is_err() {
-                        break;
+                let keep_going = this.update(cx, |app, cx| {
+                    // Fast 250ms interactive Agent CLI turn-state polling & completion notifications
+                    // + on-demand 8-frame clockwise spinner animation (0 redraws when idle).
+                    app.poll_interactive_agent_turns(cx);
+                    if app.has_any_working_agent(cx) {
+                        app.spinner_frame = (app.spinner_frame + 1) % 8;
+                        cx.notify();
                     }
+                    if has_events {
+                        app.handle_stream_events(drained, cx);
+                    }
+                    if is_periodic {
+                        if !app.daemon_online && is_daemon_heal_tick {
+                            app.refresh_all(cx);
+                        } else {
+                            app.refresh_active_data(false, cx);
+                        }
+                        app.sync_shared_ptys_from_host(cx);
+                        app.sweep_idle_terminals(cx);
+                        if app.resource_popover_open
+                            || app.ports_popover_open
+                            || is_daemon_heal_tick
+                        {
+                            app.refresh_resource_and_ports_async(cx);
+                        }
+                    }
+                    if is_identity_tick {
+                        app.persist_live_tab_snapshots(cx);
+                        if app.has_unbound_live_agent_tabs(cx) {
+                            app.refresh_agent_history_async(cx);
+                        }
+                    }
+                    if is_quota_tick {
+                        app.refresh_llm_quotas_async(cx);
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
                 }
             }
         });
@@ -1461,6 +1478,14 @@ impl WorkspaceApp {
             last_pty_alive: HashMap::new(),
             last_notified_post_seq: HashMap::new(),
             member_states_seeded: false,
+            window_is_active: true,
+            spinner_frame: 0,
+            last_seen_pty_turn_seq: HashMap::new(),
+            last_seen_pty_attention_seq: HashMap::new(),
+            last_turn_notified_member_ts: HashMap::new(),
+            unread_tab_ids: HashSet::new(),
+            unread_members: HashSet::new(),
+            shared_live_ptys: HashMap::new(),
             agent_history: Vec::new(),
             agent_history_loading: false,
             history_scope: HistoryScope::Session,
@@ -1543,6 +1568,7 @@ impl WorkspaceApp {
         };
 
         app.refresh_all(cx);
+        app.sync_shared_ptys_from_host(cx);
         app.refresh_llm_quotas_async(cx);
         app.refresh_agent_history_async(cx);
         app.refresh_resource_and_ports_async(cx);
@@ -2159,6 +2185,16 @@ impl WorkspaceApp {
                     item,
                 );
                 notified_members_this_tick.insert(m.name.clone());
+                self.last_turn_notified_member_ts
+                    .insert((sid.clone(), m.name.clone()), now_ts);
+                let is_viewing = self.window_is_active
+                    && !self.settings_open
+                    && self.active_session_id == sid
+                    && !self.plan_focused
+                    && self.active_member_name == m.name;
+                if !is_viewing {
+                    self.unread_members.insert((sid.clone(), m.name.clone()));
+                }
                 if self.prefs.enable_os_notifications {
                     send_macos_notification(
                         "Hive · 智能体会话完成",
@@ -2199,6 +2235,16 @@ impl WorkspaceApp {
                     item,
                 );
                 notified_members_this_tick.insert(m.name.clone());
+                self.last_turn_notified_member_ts
+                    .insert((sid.clone(), m.name.clone()), now_ts);
+                let is_viewing = self.window_is_active
+                    && !self.settings_open
+                    && self.active_session_id == sid
+                    && !self.plan_focused
+                    && self.active_member_name == m.name;
+                if !is_viewing {
+                    self.unread_members.insert((sid.clone(), m.name.clone()));
+                }
                 if self.prefs.enable_os_notifications {
                     send_macos_notification(
                         "Hive · 待处理提醒",
@@ -2346,11 +2392,538 @@ impl WorkspaceApp {
             .sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     }
 
+    pub fn has_any_working_agent(&self, cx: &Context<Self>) -> bool {
+        if let Some(st) = &self.session_status {
+            if st.members.iter().any(|m| {
+                !m.is_retired()
+                    && matches!(
+                        m.state.trim().to_ascii_lowercase().as_str(),
+                        "working" | "running"
+                    )
+            }) {
+                return true;
+            }
+        }
+        for set in self.session_tabs.values() {
+            for tab in &set.tabs {
+                if self.hibernated_tabs.contains(&tab.id) {
+                    continue;
+                }
+                let tv_opt = match &tab.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    } => Some(tv),
+                    TabKind::Shell {
+                        terminal: tv,
+                        agent_driver: Some(_),
+                        ..
+                    } => Some(tv),
+                    _ => None,
+                };
+                if let Some(tv) = tv_opt {
+                    let sess = tv.read(cx).session();
+                    if sess.is_alive()
+                        && sess.poll_agent_turn_snapshot().phase == InteractiveTurnPhase::Working
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn is_tab_currently_visible_in_foreground(&self, session_id: &str, tab_id: u64) -> bool {
+        if !self.window_is_active || self.settings_open || self.active_session_id != session_id {
+            return false;
+        }
+        let Some(set) = self.session_tabs.get(session_id) else {
+            return false;
+        };
+        let in_primary = set
+            .resolved_primary_index()
+            .and_then(|i| set.tabs.get(i))
+            .is_some_and(|t| t.id == tab_id);
+        let in_secondary = set
+            .resolved_split_right_index()
+            .and_then(|i| set.tabs.get(i))
+            .is_some_and(|t| t.id == tab_id);
+        in_primary || in_secondary
+    }
+
+    /// Evaluates every live interactive Agent CLI tab (`AgentCli` and mounted standalone Agent tabs)
+    /// at 250ms cadence to detect real-time turn completion & approval prompts, update unread/read
+    /// status indicators, push Inbox activity entries, and fire macOS native notifications.
+    pub fn poll_interactive_agent_turns(&mut self, cx: &mut Context<Self>) {
+        struct PendingTurnNotice {
+            session_id: String,
+            tab_id: u64,
+            member_name: Option<String>,
+            driver: String,
+            label: String,
+            is_attention: bool,
+            seq: u64,
+            summary: String,
+        }
+
+        let mut notices: Vec<PendingTurnNotice> = Vec::new();
+        let mut updates_turn_seq: Vec<(u64, u64)> = Vec::new();
+        let mut updates_attn_seq: Vec<(u64, u64)> = Vec::new();
+        let mut any_phase_active = false;
+
+        for (tab_sid, set) in &self.session_tabs {
+            for tab in &set.tabs {
+                if self.hibernated_tabs.contains(&tab.id) {
+                    continue;
+                }
+                let (tv, member_name, driver, label) = match &tab.kind {
+                    TabKind::AgentCli {
+                        member_name,
+                        terminal: Some(tv),
+                        ..
+                    } => {
+                        let drv = self
+                            .cached_session_members
+                            .get(tab_sid)
+                            .and_then(|ms| ms.iter().find(|m| &m.name == member_name))
+                            .or_else(|| {
+                                self.session_status.as_ref().and_then(|st| {
+                                    st.members.iter().find(|m| &m.name == member_name)
+                                })
+                            })
+                            .map(|m| m.driver.clone())
+                            .unwrap_or_else(|| "agy".to_string());
+                        (
+                            tv,
+                            Some(member_name.clone()),
+                            drv,
+                            format!("@{member_name}"),
+                        )
+                    }
+                    TabKind::Shell {
+                        terminal: tv,
+                        agent_driver: Some(drv),
+                        ..
+                    } => (tv, None, drv.clone(), tab.title.clone()),
+                    _ => continue,
+                };
+
+                let sess = tv.read(cx).session().clone();
+                if !sess.is_alive() {
+                    continue;
+                }
+                let snap = sess.poll_agent_turn_snapshot();
+                if matches!(
+                    snap.phase,
+                    InteractiveTurnPhase::Working | InteractiveTurnPhase::WaitingApproval
+                ) {
+                    any_phase_active = true;
+                }
+
+                let prev_done = self
+                    .last_seen_pty_turn_seq
+                    .get(&tab.id)
+                    .copied()
+                    .unwrap_or(0);
+                if snap.completed_seq > prev_done {
+                    updates_turn_seq.push((tab.id, snap.completed_seq));
+                    notices.push(PendingTurnNotice {
+                        session_id: tab_sid.clone(),
+                        tab_id: tab.id,
+                        member_name: member_name.clone(),
+                        driver: driver.clone(),
+                        label: label.clone(),
+                        is_attention: false,
+                        seq: snap.completed_seq,
+                        summary: snap.last_summary.clone(),
+                    });
+                }
+
+                let prev_attn = self
+                    .last_seen_pty_attention_seq
+                    .get(&tab.id)
+                    .copied()
+                    .unwrap_or(0);
+                if snap.attention_seq > prev_attn {
+                    updates_attn_seq.push((tab.id, snap.attention_seq));
+                    notices.push(PendingTurnNotice {
+                        session_id: tab_sid.clone(),
+                        tab_id: tab.id,
+                        member_name,
+                        driver,
+                        label,
+                        is_attention: true,
+                        seq: snap.attention_seq,
+                        summary: snap.last_summary,
+                    });
+                }
+            }
+        }
+
+        for (tid, seq) in updates_turn_seq {
+            self.last_seen_pty_turn_seq.insert(tid, seq);
+        }
+        for (tid, seq) in updates_attn_seq {
+            self.last_seen_pty_attention_seq.insert(tid, seq);
+        }
+
+        if notices.is_empty() {
+            if any_phase_active {
+                cx.notify();
+            }
+            return;
+        }
+
+        let now_ts = chrono::Utc::now().timestamp();
+        for n in notices {
+            // Deduplicate against daemon headless completion notifications fired within 3s for same member.
+            if let Some(ref mname) = n.member_name {
+                let key = (n.session_id.clone(), mname.clone());
+                if !n.is_attention {
+                    if let Some(&prev_ts) = self.last_turn_notified_member_ts.get(&key) {
+                        if now_ts.saturating_sub(prev_ts) <= 3 {
+                            continue;
+                        }
+                    }
+                    self.last_turn_notified_member_ts.insert(key, now_ts);
+                }
+            }
+
+            let is_viewing = self.is_tab_currently_visible_in_foreground(&n.session_id, n.tab_id);
+            if !is_viewing {
+                self.unread_tab_ids.insert(n.tab_id);
+                if let Some(ref mname) = n.member_name {
+                    self.unread_members
+                        .insert((n.session_id.clone(), mname.clone()));
+                }
+            }
+
+            let (session_name, project_name) = self
+                .sessions
+                .iter()
+                .find(|s| s.id == n.session_id)
+                .map(|s| {
+                    let sname = if s.name.trim().is_empty() {
+                        s.id.clone()
+                    } else {
+                        s.name.clone()
+                    };
+                    let pname = self.project_display_name(&s.repo_root);
+                    (sname, pname)
+                })
+                .unwrap_or_else(|| (n.session_id.clone(), "Hive".to_string()));
+
+            let summary = if n.summary.trim().is_empty() {
+                if n.is_attention {
+                    "智能体正在等待你的确认或输入".to_string()
+                } else {
+                    "已完成当前对话轮次，点击查看结果".to_string()
+                }
+            } else {
+                n.summary.clone()
+            };
+
+            let item_id = if n.is_attention {
+                format!("pty-attn:{}:{}:{}", n.session_id, n.tab_id, n.seq)
+            } else {
+                format!("pty-turn:{}:{}:{}", n.session_id, n.tab_id, n.seq)
+            };
+            if !self.dismissed_activity_ids.contains(&item_id) {
+                let item = ActivityItem {
+                    id: item_id,
+                    category: if n.is_attention {
+                        ActivityCategory::NeedsAttention
+                    } else {
+                        ActivityCategory::SessionCompleted
+                    },
+                    session_id: n.session_id.clone(),
+                    session_name,
+                    project_name: project_name.clone(),
+                    member_name: n
+                        .member_name
+                        .clone()
+                        .unwrap_or_else(|| n.label.clone()),
+                    driver: n.driver.clone(),
+                    status_badge: if n.is_attention {
+                        "等待确认".to_string()
+                    } else {
+                        "回合完成".to_string()
+                    },
+                    title: if n.is_attention {
+                        format!("{} 等待你的确认或输入", n.label)
+                    } else {
+                        format!("{} 完成了一轮会话", n.label)
+                    },
+                    summary: summary.clone(),
+                    timestamp: now_ts,
+                    unread: !is_viewing,
+                };
+                self.activity_items.insert(0, item);
+                if self.activity_items.len() > 120 {
+                    self.activity_items.truncate(120);
+                }
+            }
+
+            if self.prefs.enable_os_notifications {
+                let notif_title = if n.is_attention {
+                    "Hive · 智能体等待确认"
+                } else {
+                    "Hive · 智能体会话完成"
+                };
+                send_macos_notification(
+                    notif_title,
+                    &format!("{} · {}", n.label, project_name),
+                    &summary,
+                    self.prefs.enable_notification_sound,
+                );
+            }
+        }
+        self.activity_items
+            .sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        cx.notify();
+    }
+
+    pub fn mark_agent_tab_read(
+        &mut self,
+        session_id: &str,
+        tab_id: Option<u64>,
+        member_name: Option<&str>,
+    ) -> bool {
+        let mut changed = false;
+        if let Some(tid) = tab_id {
+            if self.unread_tab_ids.remove(&tid) {
+                changed = true;
+            }
+        }
+        if let Some(mname) = member_name {
+            if self
+                .unread_members
+                .remove(&(session_id.to_string(), mname.to_string()))
+            {
+                changed = true;
+            }
+            if let Some(set) = self.session_tabs.get(session_id) {
+                for t in &set.tabs {
+                    if matches!(&t.kind, TabKind::AgentCli { member_name: m, .. } if m == mname)
+                        && self.unread_tab_ids.remove(&t.id)
+                    {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for item in &mut self.activity_items {
+            if item.unread && item.session_id == session_id {
+                let matches_member = member_name.is_some_and(|m| item.member_name == m);
+                let matches_tab = tab_id.is_some_and(|tid| {
+                    item.id.contains(&format!(":{tid}:"))
+                });
+                if matches_member || matches_tab {
+                    item.unread = false;
+                    self.read_activity_ids.insert(item.id.clone());
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn mark_visible_active_tabs_read(&mut self) {
+        let sid = self.active_session_id.clone();
+        if sid.is_empty() {
+            return;
+        }
+        let mut visible: Vec<(u64, Option<String>)> = Vec::new();
+        if let Some(set) = self.session_tabs.get(&sid) {
+            for idx_opt in [set.resolved_primary_index(), set.resolved_split_right_index()] {
+                if let Some(idx) = idx_opt {
+                    if let Some(tab) = set.tabs.get(idx) {
+                        let m = match &tab.kind {
+                            TabKind::AgentCli { member_name, .. } => Some(member_name.clone()),
+                            _ => None,
+                        };
+                        visible.push((tab.id, m));
+                    }
+                }
+            }
+        }
+        for (tid, m) in visible {
+            self.mark_agent_tab_read(&sid, Some(tid), m.as_deref());
+        }
+    }
+
+    /// Synchronizes live shared PTYs from `hive-pty-host` / `~/.hive/pty-registry.json`:
+    /// - Keeps `shared_live_ptys` fresh so left sidebar dots reflect Terminal-launched CLI sessions.
+    /// - Auto-attaches any Terminal-launched Agent PTY belonging to the currently active Hive Session
+    ///   as a live synced tab without stealing keyboard focus.
+    pub fn sync_shared_ptys_from_host(&mut self, cx: &mut Context<Self>) {
+        let entries = pty_host::list_shared_ptys(self.daemon.hive_home());
+        let mut next_map: HashMap<String, SharedPtyRegistryEntry> = HashMap::new();
+        for e in &entries {
+            if !e.logical_key.trim().is_empty() {
+                next_map.insert(e.logical_key.clone(), e.clone());
+            }
+        }
+        let changed_map = next_map != self.shared_live_ptys;
+        self.shared_live_ptys = next_map;
+
+        let active_sid = self.active_session_id.clone();
+        if active_sid.is_empty() {
+            if changed_map {
+                cx.notify();
+            }
+            return;
+        }
+
+        let mut attached_any = false;
+        let now_ts = chrono::Utc::now().timestamp();
+        for entry in entries {
+            if entry.session_id != active_sid || entry.pty_id.trim().is_empty() {
+                continue;
+            }
+            // Skip if this exact pty_id is already live-attached in the active session's tabs.
+            let already_mounted = self
+                .session_tabs
+                .get(&active_sid)
+                .map(|set| {
+                    set.tabs.iter().any(|t| {
+                        let pty_match = self
+                            .tab_pty_ids
+                            .get(&t.id)
+                            .is_some_and(|p| p == &entry.pty_id);
+                        if !pty_match {
+                            return false;
+                        }
+                        match &t.kind {
+                            TabKind::AgentCli {
+                                terminal: Some(tv), ..
+                            }
+                            | TabKind::Shell { terminal: tv, .. } => {
+                                tv.read(cx).session().is_alive()
+                            }
+                            _ => false,
+                        }
+                    })
+                })
+                .unwrap_or(false);
+            if already_mounted {
+                continue;
+            }
+
+            if !entry.member_name.trim().is_empty() {
+                let mname = entry.member_name.clone();
+                let title = format!("@{mname}");
+                let work_dir = if entry.work_dir.trim().is_empty() {
+                    self.current_work_dir()
+                } else {
+                    entry.work_dir.clone()
+                };
+                if let Ok(sess) = TerminalSession::try_attach_hosted(
+                    self.daemon.hive_home(),
+                    &entry.pty_id,
+                    title.clone(),
+                    &work_dir,
+                    100,
+                    30,
+                    true,
+                    Some(mname.clone()),
+                    None,
+                ) {
+                    let tv = self.create_terminal_view(sess, cx);
+                    let alloc_id = self.alloc_tab_id();
+                    let mounted_tid = {
+                        let set = self.session_tabs.entry(active_sid.clone()).or_default();
+                        if let Some(existing) = set.tabs.iter_mut().find(|t| {
+                            matches!(&t.kind, TabKind::AgentCli { member_name, .. } if member_name == &mname)
+                        }) {
+                            if let TabKind::AgentCli {
+                                terminal,
+                                started_at,
+                                ..
+                            } = &mut existing.kind
+                            {
+                                *terminal = Some(tv);
+                                *started_at = now_ts;
+                            }
+                            existing.id
+                        } else {
+                            set.tabs.push(WorkspaceTab {
+                                id: alloc_id,
+                                title,
+                                kind: TabKind::AgentCli {
+                                    member_name: mname,
+                                    terminal: Some(tv),
+                                    native_session_id: None,
+                                    started_at: now_ts,
+                                },
+                            });
+                            alloc_id
+                        }
+                    };
+                    self.hibernated_tabs.remove(&mounted_tid);
+                    self.tab_pty_ids.insert(mounted_tid, entry.pty_id.clone());
+                    self.touch_tab_activity(mounted_tid);
+                    attached_any = true;
+                }
+            } else if entry.logical_key.starts_with("standalone:") && !entry.driver.trim().is_empty()
+            {
+                let title = if entry.title.trim().is_empty() {
+                    agent_display_name(&entry.driver)
+                } else {
+                    entry.title.clone()
+                };
+                let work_dir = if entry.work_dir.trim().is_empty() {
+                    self.current_work_dir()
+                } else {
+                    entry.work_dir.clone()
+                };
+                if let Ok(sess) = TerminalSession::try_attach_hosted(
+                    self.daemon.hive_home(),
+                    &entry.pty_id,
+                    title.clone(),
+                    &work_dir,
+                    100,
+                    30,
+                    true,
+                    None,
+                    None,
+                ) {
+                    let tv = self.create_terminal_view(sess, cx);
+                    let id = self.alloc_tab_id();
+                    let set = self.session_tabs.entry(active_sid.clone()).or_default();
+                    set.tabs.push(WorkspaceTab {
+                        id,
+                        title,
+                        kind: TabKind::Shell {
+                            work_dir,
+                            terminal: tv,
+                            agent_driver: Some(entry.driver.clone()),
+                            native_session_id: None,
+                            started_at: now_ts,
+                        },
+                    });
+                    self.tab_pty_ids.insert(id, entry.pty_id.clone());
+                    self.touch_tab_activity(id);
+                    attached_any = true;
+                }
+            }
+        }
+
+        if attached_any {
+            self.save_prefs();
+            cx.notify();
+        } else if changed_map {
+            cx.notify();
+        }
+    }
+
     pub fn mark_all_activities_read(&mut self, cx: &mut Context<Self>) {
         for item in &mut self.activity_items {
             item.unread = false;
             self.read_activity_ids.insert(item.id.clone());
         }
+        self.unread_tab_ids.clear();
+        self.unread_members.clear();
         cx.notify();
     }
 
@@ -2611,6 +3184,7 @@ impl WorkspaceApp {
                 }
                 if let Some(tid) = activated_tid {
                     self.touch_tab_activity(tid);
+                    self.mark_agent_tab_read(&key, Some(tid), Some(&member_name));
                 }
                 if self.find_bar_open {
                     self.find_match_index = 0;
@@ -2645,8 +3219,10 @@ impl WorkspaceApp {
         if let Some(tv) = self.find_live_agent_terminal(&key, &member_name, cx) {
             self.focus_or_open_agent_tab(&key, &member_name, cx);
             tv.read(cx).session().touch_activity();
+            tv.read(cx).session().notify_client_focused();
             let fh = tv.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
+            self.mark_agent_tab_read(&key, None, Some(&member_name));
             self.save_prefs();
             cx.notify();
             return;
@@ -3309,6 +3885,7 @@ impl WorkspaceApp {
                         dismissed = true;
                     }
                     if let Some(tid) = source_term_tab_id {
+                        let mut focused_member: Option<String> = None;
                         if let Some(set) = this.session_tabs.get_mut(&active_key) {
                             let is_sec = set.secondary_tab_ids.contains(&tid);
                             set.focused_pane_is_secondary = is_sec;
@@ -3319,7 +3896,17 @@ impl WorkspaceApp {
                             }
                             if let Some(pos) = set.tabs.iter().position(|t| t.id == tid) {
                                 set.active_index = pos;
+                                if let TabKind::AgentCli { member_name, .. } = &set.tabs[pos].kind {
+                                    focused_member = Some(member_name.clone());
+                                }
                             }
+                        }
+                        if this.mark_agent_tab_read(
+                            &active_key,
+                            Some(tid),
+                            focused_member.as_deref(),
+                        ) {
+                            dismissed = true;
                         }
                     }
                     if dismissed {
@@ -5246,6 +5833,25 @@ impl WorkspaceApp {
                                     if let Some(sess) = reattached {
                                         if let Some(pid) = sess.pty_id() {
                                             self.tab_pty_ids.insert(id, pid.to_string());
+                                            // Backfill `~/.hive/pty-registry.json` on hot-restart so existing v1
+                                            // host PTYs immediately become discoverable & attachable from Terminal!
+                                            pty_host::upsert_registry_entry(
+                                                self.daemon.hive_home(),
+                                                SharedPtyRegistryEntry {
+                                                    logical_key: agent_logical_key(
+                                                        &sess_meta.id,
+                                                        &mem.name,
+                                                    ),
+                                                    pty_id: pid.to_string(),
+                                                    session_id: sess_meta.id.clone(),
+                                                    member_name: mem.name.clone(),
+                                                    driver: mem.driver.clone(),
+                                                    title: format!("@{}", mem.name),
+                                                    work_dir: work_dir.clone(),
+                                                    child_pid: sess.child_pid(),
+                                                    updated_at: chrono::Utc::now().timestamp(),
+                                                },
+                                            );
                                         }
                                         let tv = self.create_terminal_view(sess, cx);
                                         self.touch_tab_activity(id);
@@ -5436,6 +6042,27 @@ impl WorkspaceApp {
                                 self.tab_pty_ids.insert(id, pid.to_string());
                                 if !was_reattached {
                                     needs_persist_after_restore = true;
+                                } else if let Some(ref drv) = agent_driver {
+                                    let slot_seed = resolved_nid
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or(&title);
+                                    pty_host::upsert_registry_entry(
+                                        self.daemon.hive_home(),
+                                        SharedPtyRegistryEntry {
+                                            logical_key: standalone_logical_key(
+                                                &sid, drv, slot_seed,
+                                            ),
+                                            pty_id: pid.to_string(),
+                                            session_id: sid.clone(),
+                                            member_name: String::new(),
+                                            driver: drv.clone(),
+                                            title: title.clone(),
+                                            work_dir: work_dir.clone(),
+                                            child_pid: sess.child_pid(),
+                                            updated_at: chrono::Utc::now().timestamp(),
+                                        },
+                                    );
                                 }
                             }
                             if !was_reattached {
@@ -5601,7 +6228,11 @@ impl WorkspaceApp {
                 {
                     if m == member_name {
                         if let Some(prev) = terminal.take() {
-                            prev.read(cx).session().close();
+                            if prev.read(cx).session().pty_id() != hosted_pty_id.as_deref() {
+                                prev.read(cx).session().close();
+                            } else {
+                                prev.read(cx).session().detach();
+                            }
                         }
                         *terminal = Some(tv.clone());
                         if member_nid.is_some() {
@@ -7501,6 +8132,9 @@ impl WorkspaceApp {
             self.hibernated_snapshots.remove(&rid);
             self.last_tab_activity.remove(&rid);
             self.terminal_attachments.remove(&rid);
+            self.last_seen_pty_turn_seq.remove(&rid);
+            self.last_seen_pty_attention_seq.remove(&rid);
+            self.unread_tab_ids.remove(&rid);
             if self.attachments_popover_tab == Some(rid) {
                 self.attachments_popover_tab = None;
             }
@@ -7591,12 +8225,14 @@ impl WorkspaceApp {
                             agent_tab_member = Some(member_name.clone());
                             if let Some(tv) = terminal {
                                 tv.read(cx).session().touch_activity();
+                                tv.read(cx).session().notify_client_focused();
                                 let fh = tv.read(cx).focus_handle(cx);
                                 window.focus(&fh, cx);
                             }
                         }
                         TabKind::Shell { terminal: tv, .. } => {
                             tv.read(cx).session().touch_activity();
+                            tv.read(cx).session().notify_client_focused();
                             let fh = tv.read(cx).focus_handle(cx);
                             window.focus(&fh, cx);
                         }
@@ -7613,6 +8249,7 @@ impl WorkspaceApp {
         }
         if let Some(tid) = activated_tid {
             self.touch_tab_activity(tid);
+            self.mark_agent_tab_read(&key, Some(tid), agent_tab_member.as_deref());
         }
 
         if let Some(member_name) = agent_tab_member {
@@ -10723,6 +11360,12 @@ impl WorkspaceApp {
 
 impl Render for WorkspaceApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now_window_active = window.is_window_active();
+        let became_active = now_window_active && !self.window_is_active;
+        self.window_is_active = now_window_active;
+        if became_active && !self.settings_open {
+            self.mark_visible_active_tabs_read();
+        }
         if let Some((sid, mname)) = self.pending_auto_launch.take() {
             self.open_or_launch_member_terminal(sid, mname, window, cx);
         }

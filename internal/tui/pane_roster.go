@@ -54,7 +54,7 @@ func renderRosterBox(m *BoardModel, width, height int) string {
 		isRetired := tier == tierRetired
 		isAbnormal := tier == tierAbnormal
 		hasLiveTTY := !isRetired && (mem.LiveTerminals > 0 || strings.EqualFold(strings.TrimSpace(mem.State), "attached"))
-		statusStyled, statusPlain := memberRowStatusDot(mem, hasLiveTTY, m.pulsePhase)
+		statusStyled, statusPlain := memberRowStatusDot(mem, hasLiveTTY, false, m.pulsePhase)
 		brand := agentBrandGlyph(mem.Driver)
 		lockMark := ""
 		if !isRetired && memberHasAnyWriteLock(m.status, mem.Name) {
