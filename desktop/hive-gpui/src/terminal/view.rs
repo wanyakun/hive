@@ -40,6 +40,8 @@ pub struct TerminalAttachment {
     pub ext: String,
     pub kind: TerminalAttachmentKind,
     pub size_bytes: u64,
+    pub attached_at_hm: String,
+    pub is_managed_paste: bool,
 }
 
 impl TerminalAttachment {
@@ -48,6 +50,14 @@ impl TerminalAttachment {
             ext.to_ascii_lowercase().as_str(),
             "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "ico" | "tiff" | "tif"
         )
+    }
+
+    pub fn display_title(&self) -> String {
+        if self.is_managed_paste {
+            "粘贴的图片".to_string()
+        } else {
+            self.name.clone()
+        }
     }
 
     pub fn from_path(path: &std::path::Path) -> Option<Self> {
@@ -72,13 +82,308 @@ impl TerminalAttachment {
         } else {
             TerminalAttachmentKind::File
         };
+        let mtime = meta.modified().unwrap_or_else(|_| std::time::SystemTime::now());
+        let attached_at_hm = chrono::DateTime::<chrono::Local>::from(mtime)
+            .format("%H:%M")
+            .to_string();
+        let is_managed_paste = is_managed_pasted_image_path(&canon);
         Some(Self {
             path: path_str,
             name,
             ext,
             kind,
             size_bytes: meta.len(),
+            attached_at_hm,
+            is_managed_paste,
         })
+    }
+}
+
+/// Strictly verifies whether `path` is a Hive-managed temporary pasted screenshot
+/// (`<hive_home>/pasted-images/paste_*.<img_ext>`), rejecting symlinks and user-owned external files
+/// so physical deletion can never touch arbitrary user files.
+pub fn is_managed_pasted_image_path(path: &std::path::Path) -> bool {
+    let Ok(sym_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return false;
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !file_name.starts_with("paste_") {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    if !TerminalAttachment::is_image_ext(ext) {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if parent.file_name().and_then(|n| n.to_str()) != Some("pasted-images") {
+        return false;
+    }
+    let Some(grandparent) = parent.parent() else {
+        return false;
+    };
+    if grandparent.file_name().and_then(|n| n.to_str()) == Some(".hive") {
+        return true;
+    }
+    if let Ok(hive_home) = std::env::var("HIVE_HOME") {
+        let trimmed = hive_home.trim();
+        if !trimmed.is_empty() {
+            let hh = std::fs::canonicalize(trimmed).unwrap_or_else(|_| std::path::PathBuf::from(trimmed));
+            let gp = std::fs::canonicalize(grandparent).unwrap_or_else(|_| grandparent.to_path_buf());
+            if hh == gp {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Inspects `<hive_home>/pasted-images` and returns `(file_count, total_bytes)`.
+pub fn inspect_pasted_images_cache(hive_home: &std::path::Path) -> (usize, u64) {
+    let dir = hive_home.join("pasted-images");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return (0, 0);
+    };
+    let mut count = 0usize;
+    let mut total_bytes = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if is_managed_pasted_image_path(&p) {
+            if let Ok(meta) = entry.metadata() {
+                count += 1;
+                total_bytes = total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    (count, total_bytes)
+}
+
+/// Cleans eligible Hive-managed pasted screenshots in `<hive_home>/pasted-images`:
+/// - Never deletes files whose canonical or raw path is listed in `protected_paths`.
+/// - When `max_age` is `Some(dur)`, deletes only files older than `dur` (used for startup GC).
+/// - When `max_age` is `None`, deletes all unprotected cached paste screenshots immediately.
+pub fn cleanup_pasted_images_cache(
+    hive_home: &std::path::Path,
+    max_age: Option<Duration>,
+    protected_paths: &std::collections::HashSet<String>,
+) -> (usize, u64) {
+    let dir = hive_home.join("pasted-images");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return (0, 0);
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !is_managed_pasted_image_path(&p) {
+            continue;
+        }
+        let raw_s = p.to_string_lossy().to_string();
+        let canon_s = std::fs::canonicalize(&p)
+            .map(|c| c.to_string_lossy().to_string())
+            .unwrap_or_else(|_| raw_s.clone());
+        if protected_paths.contains(&raw_s) || protected_paths.contains(&canon_s) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if let Some(limit) = max_age {
+            let age = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .unwrap_or(Duration::ZERO);
+            if age < limit {
+                continue;
+            }
+        }
+        let sz = meta.len();
+        if std::fs::remove_file(&p).is_ok() {
+            removed += 1;
+            freed = freed.saturating_add(sz);
+        }
+    }
+    (removed, freed)
+}
+
+/// Copies an image attachment as actual PNG image data (for inline paste into chat/editors/browsers)
+/// or a regular file attachment as Finder file URL + UTF-8 path onto the macOS system clipboard.
+pub fn copy_attachment_to_system_clipboard(
+    path: &std::path::Path,
+    kind: TerminalAttachmentKind,
+) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{CString, c_char, c_void};
+
+        if !path.is_file() {
+            return false;
+        }
+        let Some(path_str) = path.to_str() else {
+            return false;
+        };
+        let Ok(c_path) = CString::new(path_str) else {
+            return false;
+        };
+
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+            fn objc_autoreleasePoolPush() -> *mut c_void;
+            fn objc_autoreleasePoolPop(pool: *mut c_void);
+        }
+
+        let image_bytes = if kind == TerminalAttachmentKind::Image {
+            let Ok(meta) = std::fs::metadata(path) else {
+                return false;
+            };
+            if meta.len() == 0 || meta.len() > 40 * 1024 * 1024 {
+                return false;
+            }
+            std::fs::read(path).ok()
+        } else {
+            None
+        };
+        let is_png = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg0_isize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg1: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg2_bool: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+            ) -> i8 = std::mem::transmute(objc_msgSend as *const ());
+            let msg_cstr: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *const c_char,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+            let msg_bytes_len: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *const u8,
+                usize,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+            let msg_rep: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                usize,
+                *mut c_void,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+
+            let ns_string_cls = objc_getClass(c"NSString".as_ptr());
+            let ns_data_cls = objc_getClass(c"NSData".as_ptr());
+            let ns_array_cls = objc_getClass(c"NSArray".as_ptr());
+            let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+            let rep_cls = objc_getClass(c"NSBitmapImageRep".as_ptr());
+            let mut ok = false;
+
+            if !ns_string_cls.is_null() && !pb_cls.is_null() {
+                let sel_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
+                let sel_general = sel_registerName(c"generalPasteboard".as_ptr());
+                let sel_clear = sel_registerName(c"clearContents".as_ptr());
+                let sel_set_data = sel_registerName(c"setData:forType:".as_ptr());
+                let sel_set_string = sel_registerName(c"setString:forType:".as_ptr());
+                let sel_set_plist = sel_registerName(c"setPropertyList:forType:".as_ptr());
+
+                let pb = msg0(pb_cls, sel_general);
+                if !pb.is_null() {
+                    if let Some(bytes) = image_bytes {
+                        if !ns_data_cls.is_null() {
+                            let sel_data_with_bytes =
+                                sel_registerName(c"dataWithBytes:length:".as_ptr());
+                            let raw_ns_data = msg_bytes_len(
+                                ns_data_cls,
+                                sel_data_with_bytes,
+                                bytes.as_ptr(),
+                                bytes.len(),
+                            );
+                            let mut png_ns_data = if is_png {
+                                raw_ns_data
+                            } else {
+                                std::ptr::null_mut()
+                            };
+                            if png_ns_data.is_null() && !raw_ns_data.is_null() && !rep_cls.is_null() {
+                                let rep = msg1(
+                                    rep_cls,
+                                    sel_registerName(c"imageRepWithData:".as_ptr()),
+                                    raw_ns_data,
+                                );
+                                if !rep.is_null() {
+                                    // NSBitmapImageFileTypePNG == 4
+                                    png_ns_data = msg_rep(
+                                        rep,
+                                        sel_registerName(
+                                            c"representationUsingType:properties:".as_ptr(),
+                                        ),
+                                        4,
+                                        std::ptr::null_mut(),
+                                    );
+                                }
+                            }
+                            if !png_ns_data.is_null() {
+                                let _ = msg0_isize(pb, sel_clear);
+                                let png_type =
+                                    msg_cstr(ns_string_cls, sel_utf8, c"public.png".as_ptr());
+                                ok = msg2_bool(pb, sel_set_data, png_ns_data, png_type) != 0;
+                            }
+                        }
+                    } else if !ns_array_cls.is_null() {
+                        let ns_path = msg_cstr(ns_string_cls, sel_utf8, c_path.as_ptr());
+                        if !ns_path.is_null() {
+                            let _ = msg0_isize(pb, sel_clear);
+                            let arr = msg1(
+                                ns_array_cls,
+                                sel_registerName(c"arrayWithObject:".as_ptr()),
+                                ns_path,
+                            );
+                            let ftype = msg_cstr(
+                                ns_string_cls,
+                                sel_utf8,
+                                c"NSFilenamesPboardType".as_ptr(),
+                            );
+                            let ttype = msg_cstr(
+                                ns_string_cls,
+                                sel_utf8,
+                                c"public.utf8-plain-text".as_ptr(),
+                            );
+                            let ok_file = !arr.is_null() && msg2_bool(pb, sel_set_plist, arr, ftype) != 0;
+                            let ok_str = msg2_bool(pb, sel_set_string, ns_path, ttype) != 0;
+                            ok = ok_file || ok_str;
+                        }
+                    }
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+            ok
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, kind);
+        false
     }
 }
 
@@ -1995,5 +2300,67 @@ mod tests {
 
         assert!(extract_pasted_attachment_path("plain text message").is_none());
         assert!(extract_pasted_attachment_path("line1\nline2").is_none());
+    }
+
+    #[test]
+    fn test_is_managed_pasted_image_path_strict_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let managed_dir = tmp.path().join(".hive").join("pasted-images");
+        std::fs::create_dir_all(&managed_dir).unwrap();
+        let managed_img = managed_dir.join("paste_1798521859064_1.png");
+        std::fs::write(&managed_img, b"png").unwrap();
+        let non_paste_img = managed_dir.join("user_photo.png");
+        std::fs::write(&non_paste_img, b"png").unwrap();
+        let non_img = managed_dir.join("paste_notes.txt");
+        std::fs::write(&non_img, b"txt").unwrap();
+
+        let user_dir = tmp.path().join("Desktop");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let external_img = user_dir.join("paste_123.png");
+        std::fs::write(&external_img, b"png").unwrap();
+
+        assert!(is_managed_pasted_image_path(&managed_img));
+        assert!(!is_managed_pasted_image_path(&non_paste_img));
+        assert!(!is_managed_pasted_image_path(&non_img));
+        assert!(!is_managed_pasted_image_path(&external_img));
+
+        let att = TerminalAttachment::from_path(&managed_img).expect("managed att");
+        assert!(att.is_managed_paste);
+        assert_eq!(att.display_title(), "粘贴的图片");
+        assert_eq!(att.attached_at_hm.len(), 5);
+
+        let ext_att = TerminalAttachment::from_path(&external_img).expect("external att");
+        assert!(!ext_att.is_managed_paste);
+        assert_eq!(ext_att.display_title(), "paste_123.png");
+
+        #[cfg(unix)]
+        {
+            let link_path = managed_dir.join("paste_999.png");
+            std::os::unix::fs::symlink(&external_img, &link_path).unwrap();
+            assert!(!is_managed_pasted_image_path(&link_path));
+        }
+
+        let hive_home = tmp.path().join(".hive");
+        let (cnt, bytes) = inspect_pasted_images_cache(&hive_home);
+        assert_eq!(cnt, 1);
+        assert_eq!(bytes, 3);
+
+        let mut protected = std::collections::HashSet::new();
+        protected.insert(
+            std::fs::canonicalize(&managed_img)
+                .unwrap()
+                .to_string_lossy()
+                .to_string(),
+        );
+        let (rm_prot, _) = cleanup_pasted_images_cache(&hive_home, None, &protected);
+        assert_eq!(rm_prot, 0);
+        assert!(managed_img.exists());
+
+        let (rm_all, freed) =
+            cleanup_pasted_images_cache(&hive_home, None, &std::collections::HashSet::new());
+        assert_eq!(rm_all, 1);
+        assert_eq!(freed, 3);
+        assert!(!managed_img.exists());
+        assert!(external_img.exists());
     }
 }

@@ -70,6 +70,8 @@ pub enum PaletteAction {
     ToggleSplitPane,
     ToggleFindBar,
     ToggleStatusBar,
+    ToggleResourcePopover,
+    TogglePortsPopover,
     SwitchRightTab(RightInspectorTab),
 }
 
@@ -299,10 +301,16 @@ impl WorkspaceApp {
                 action: PaletteAction::SwitchRightTab(RightInspectorTab::BoardPlan),
             });
             items.push(PaletteItem {
-                category: "检视器",
-                label: "右栏切至本地端口与动态 (⇧⌘5)".into(),
-                detail: "Ports & Live".into(),
-                action: PaletteAction::SwitchRightTab(RightInspectorTab::PortsLive),
+                category: "监控",
+                label: "打开资源管理器 (CPU / 内存 / PTY / 清理)".into(),
+                detail: "Resource Manager".into(),
+                action: PaletteAction::ToggleResourcePopover,
+            });
+            items.push(PaletteItem {
+                category: "监控",
+                label: "查看工作区与智能体监听端口 (⇧⌘5)".into(),
+                detail: "Workspace Ports".into(),
+                action: PaletteAction::TogglePortsPopover,
             });
 
             items.push(PaletteItem {
@@ -424,6 +432,8 @@ impl WorkspaceApp {
             PaletteAction::ToggleSplitPane => self.toggle_split_pane(cx),
             PaletteAction::ToggleFindBar => self.toggle_find_bar(window, cx),
             PaletteAction::ToggleStatusBar => self.toggle_statusbar(cx),
+            PaletteAction::ToggleResourcePopover => self.toggle_resource_popover(cx),
+            PaletteAction::TogglePortsPopover => self.toggle_ports_popover(cx),
             PaletteAction::SwitchRightTab(tab) => {
                 self.right_collapsed = false;
                 self.right_tab = tab;

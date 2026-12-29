@@ -5,5 +5,6 @@ pub mod view;
 pub use pty_session::{TerminalLinkTarget, TerminalSession};
 pub use view::{
     TerminalAttachment, TerminalAttachmentKind, TerminalView, TerminalViewEvent,
-    read_clipboard_text_robust, shell_escape_path_for_terminal,
+    cleanup_pasted_images_cache, copy_attachment_to_system_clipboard, inspect_pasted_images_cache,
+    is_managed_pasted_image_path, read_clipboard_text_robust, shell_escape_path_for_terminal,
 };

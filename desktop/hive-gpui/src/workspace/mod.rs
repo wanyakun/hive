@@ -2,6 +2,7 @@ pub mod app_rail;
 pub mod center_stage;
 pub mod left_sidebar;
 pub mod modals;
+pub mod resource_monitor;
 pub mod right_inspector;
 pub mod settings_view;
 pub mod statusbar;
@@ -16,9 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Render, RenderImage,
-    ScrollHandle, SharedString, Window, div, point, prelude::*, px,
+    App, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable, IntoElement,
+    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Render,
+    RenderImage, ScrollHandle, SharedString, Window, div, point, prelude::*, px,
 };
 
 use crate::agent_catalog::{agent_display_name, discover_all_agents, drivers_match};
@@ -47,7 +48,12 @@ use crate::models::{
 };
 use crate::terminal::{
     TerminalAttachment, TerminalAttachmentKind, TerminalLinkTarget, TerminalSession, TerminalView,
-    TerminalViewEvent,
+    TerminalViewEvent, cleanup_pasted_images_cache, copy_attachment_to_system_clipboard,
+    is_managed_pasted_image_path,
+};
+use crate::workspace::resource_monitor::{
+    OpenTerminalProbe, ProjectScopeSpec, ResourceAndPortSnapshot, ResourcePopoverTab,
+    ResourceProbeInput, collect_resource_and_port_snapshot, format_mem_human,
 };
 use crate::text_input::{TextField, TextFieldEvent};
 use crate::theme::{DesktopPrefs, MarkdownContentWidth, ThemeId, ThemePalette};
@@ -940,8 +946,17 @@ pub struct WorkspaceApp {
     pub terminal_link_popover: Option<TerminalLinkPopoverState>,
     pub terminal_attachments: HashMap<u64, Vec<TerminalAttachment>>,
     pub attachments_popover_tab: Option<u64>,
+    pub hovered_attachment_card: Option<(u64, String)>,
+    pub attachment_hover_seq: u64,
     pub attachment_thumb_cache: RefCell<HashMap<String, Option<(Arc<RenderImage>, u32, u32)>>>,
     pub creating_projects: HashMap<String, CreatingWorktreeProject>,
+    pub resource_snapshot: ResourceAndPortSnapshot,
+    pub resource_popover_open: bool,
+    pub resource_popover_tab: ResourcePopoverTab,
+    pub resource_collapsed_nodes: HashSet<String>,
+    pub resource_hive_self_expanded: bool,
+    pub ports_popover_open: bool,
+    pub ports_show_external: bool,
 
     // Daemon & collaboration state
     pub daemon_online: bool,
@@ -1246,6 +1261,12 @@ impl WorkspaceApp {
                                 app.refresh_active_data(false, cx);
                             }
                             app.sweep_idle_terminals(cx);
+                            if app.resource_popover_open
+                                || app.ports_popover_open
+                                || is_daemon_heal_tick
+                            {
+                                app.refresh_resource_and_ports_async(cx);
+                            }
                         }
                         if is_identity_tick {
                             app.persist_live_tab_snapshots(cx);
@@ -1295,8 +1316,17 @@ impl WorkspaceApp {
             terminal_link_popover: None,
             terminal_attachments: HashMap::new(),
             attachments_popover_tab: None,
+            hovered_attachment_card: None,
+            attachment_hover_seq: 0,
             attachment_thumb_cache: RefCell::new(HashMap::new()),
             creating_projects: HashMap::new(),
+            resource_snapshot: ResourceAndPortSnapshot::default(),
+            resource_popover_open: false,
+            resource_popover_tab: ResourcePopoverTab::Resources,
+            resource_collapsed_nodes: HashSet::new(),
+            resource_hive_self_expanded: false,
+            ports_popover_open: false,
+            ports_show_external: false,
             daemon_online: false,
             sessions: Vec::new(),
             collapsed_home_group: false,
@@ -1408,6 +1438,18 @@ impl WorkspaceApp {
         app.refresh_all(cx);
         app.refresh_llm_quotas_async(cx);
         app.refresh_agent_history_async(cx);
+        app.refresh_resource_and_ports_async(cx);
+        // Silently prune orphan pasted screenshots older than 7 days in background.
+        {
+            let hive_home_gc = app.daemon.hive_home().to_path_buf();
+            std::thread::spawn(move || {
+                let _ = cleanup_pasted_images_cache(
+                    &hive_home_gc,
+                    Some(Duration::from_secs(7 * 24 * 3600)),
+                    &HashSet::new(),
+                );
+            });
+        }
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(4)).await;
             let _ = this.update(cx, |app, cx| {
@@ -3111,6 +3153,17 @@ impl WorkspaceApp {
                     if this.attachments_popover_tab.take().is_some() {
                         dismissed = true;
                     }
+                    if this.hovered_attachment_card.take().is_some() {
+                        dismissed = true;
+                    }
+                    if this.resource_popover_open {
+                        this.resource_popover_open = false;
+                        dismissed = true;
+                    }
+                    if this.ports_popover_open {
+                        this.ports_popover_open = false;
+                        dismissed = true;
+                    }
                     if this.new_tab_menu_open {
                         this.new_tab_menu_open = false;
                         dismissed = true;
@@ -3146,6 +3199,7 @@ impl WorkspaceApp {
                     this.project_add_menu_open = false;
                     this.context_menu = None;
                     this.attachments_popover_tab = None;
+                    this.hovered_attachment_card = None;
                     this.terminal_link_popover = Some(TerminalLinkPopoverState {
                         source_term_tab_id,
                         work_dir: work_dir.clone(),
@@ -4801,6 +4855,9 @@ impl WorkspaceApp {
         self.project_add_menu_open = false;
         self.context_menu = None;
         self.quota_popover_open = false;
+        self.resource_popover_open = false;
+        self.ports_popover_open = false;
+        self.hovered_attachment_card = None;
         self.webview_host.borrow_mut().hide();
         #[cfg(target_os = "macos")]
         {
@@ -6219,6 +6276,7 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         self.attachments_popover_tab = None;
+        self.hovered_attachment_card = None;
         let path_obj = Path::new(abs_path);
         if !path_obj.exists() {
             self.set_toast("附件文件已不存在于磁盘", true, cx);
@@ -6239,12 +6297,140 @@ impl WorkspaceApp {
         }
     }
 
-    pub fn remove_terminal_attachment(
+    pub fn on_attachment_hover_enter(
+        &mut self,
+        tab_id: u64,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.attachment_hover_seq = self.attachment_hover_seq.wrapping_add(1);
+        if self.attachments_popover_tab.is_some() {
+            return;
+        }
+        let next = Some((tab_id, path));
+        if self.hovered_attachment_card != next {
+            self.hovered_attachment_card = next;
+            cx.notify();
+        }
+    }
+
+    pub fn on_attachment_hover_leave(
+        &mut self,
+        tab_id: u64,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.attachment_hover_seq = self.attachment_hover_seq.wrapping_add(1);
+        let seq = self.attachment_hover_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.attachment_hover_seq == seq
+                    && app.hovered_attachment_card.as_ref() == Some(&(tab_id, path))
+                {
+                    app.hovered_attachment_card = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn copy_terminal_attachment(
+        &mut self,
+        abs_path: &str,
+        kind: TerminalAttachmentKind,
+        cx: &mut Context<Self>,
+    ) {
+        let ok = copy_attachment_to_system_clipboard(Path::new(abs_path), kind);
+        if !ok {
+            cx.write_to_clipboard(ClipboardItem::new_string(abs_path.to_string()));
+        }
+        let msg = if kind == TerminalAttachmentKind::Image && ok {
+            "已复制图片到剪贴板"
+        } else if kind == TerminalAttachmentKind::File && ok {
+            "已复制文件与路径到剪贴板"
+        } else {
+            "已复制附件路径"
+        };
+        self.set_toast(msg, false, cx);
+    }
+
+    fn find_terminal_session_by_tab_id(
+        &self,
+        tab_id: u64,
+        cx: &Context<Self>,
+    ) -> Option<Arc<TerminalSession>> {
+        for set in self.session_tabs.values() {
+            if let Some(tab) = set.tabs.iter().find(|t| t.id == tab_id) {
+                return match &tab.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    }
+                    | TabKind::Shell { terminal: tv, .. } => Some(tv.read(cx).session().clone()),
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+
+    fn close_preview_tabs_matching_path(&mut self, abs_path: &str, cx: &mut Context<Self>) {
+        let target_canon = std::fs::canonicalize(abs_path)
+            .unwrap_or_else(|_| PathBuf::from(abs_path));
+        let key = self.active_tab_key();
+        let to_close: Vec<usize> = self
+            .session_tabs
+            .get(&key)
+            .map(|set| {
+                set.tabs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| match &t.kind {
+                        TabKind::FilePreview {
+                            root_dir, rel_path, ..
+                        } => {
+                            let full = Path::new(root_dir).join(rel_path);
+                            let full_canon = std::fs::canonicalize(&full).unwrap_or_else(|_| full.clone());
+                            if full_canon == target_canon || full.to_string_lossy() == abs_path {
+                                Some(i)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for idx in to_close.into_iter().rev() {
+            self.close_tab_at(idx, cx);
+        }
+    }
+
+    pub fn delete_terminal_attachment(
         &mut self,
         tab_id: u64,
         abs_path: &str,
         cx: &mut Context<Self>,
     ) {
+        let retracted = self
+            .find_terminal_session_by_tab_id(tab_id, cx)
+            .is_some_and(|sess| sess.try_retract_unsubmitted_attachment(abs_path));
+
+        let path_obj = Path::new(abs_path);
+        let is_managed = is_managed_pasted_image_path(path_obj);
+        let mut deleted_disk = false;
+        if is_managed {
+            self.close_preview_tabs_matching_path(abs_path, cx);
+            if std::fs::remove_file(path_obj).is_ok() {
+                deleted_disk = true;
+            }
+            self.attachment_thumb_cache.borrow_mut().remove(abs_path);
+        }
+
         let mut empty_now = false;
         if let Some(list) = self.terminal_attachments.get_mut(&tab_id) {
             list.retain(|a| a.path != abs_path);
@@ -6256,7 +6442,408 @@ impl WorkspaceApp {
                 self.attachments_popover_tab = None;
             }
         }
+        if self
+            .hovered_attachment_card
+            .as_ref()
+            .is_some_and(|(tid, pth)| *tid == tab_id && pth == abs_path)
+        {
+            self.hovered_attachment_card = None;
+        }
+
+        let msg = match (is_managed, deleted_disk, retracted) {
+            (true, true, true) => "已从当前输入移除并彻底删除粘贴截图",
+            (true, true, false) => "已彻底删除本地粘贴截图文件",
+            (true, false, true) => "已从当前输入与附件栏移除粘贴截图",
+            (true, false, false) => "已移除粘贴截图记录",
+            (false, _, true) => "已从当前输入与附件栏移除（原文件已安全保留）",
+            (false, _, false) => "已从附件栏移除记录（原文件已安全保留）",
+        };
+        self.set_toast(msg, false, cx);
         cx.notify();
+    }
+
+    pub fn clear_all_terminal_attachments_for_tab(
+        &mut self,
+        tab_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let items = self
+            .terminal_attachments
+            .remove(&tab_id)
+            .unwrap_or_default();
+        if self.attachments_popover_tab == Some(tab_id) {
+            self.attachments_popover_tab = None;
+        }
+        if self
+            .hovered_attachment_card
+            .as_ref()
+            .is_some_and(|(tid, _)| *tid == tab_id)
+        {
+            self.hovered_attachment_card = None;
+        }
+        let sess_opt = self.find_terminal_session_by_tab_id(tab_id, cx);
+        let mut deleted_managed = 0usize;
+        let mut retracted_cnt = 0usize;
+        for att in &items {
+            if let Some(ref sess) = sess_opt {
+                if sess.try_retract_unsubmitted_attachment(&att.path) {
+                    retracted_cnt += 1;
+                }
+            }
+            if is_managed_pasted_image_path(Path::new(&att.path)) {
+                self.close_preview_tabs_matching_path(&att.path, cx);
+                if std::fs::remove_file(&att.path).is_ok() {
+                    deleted_managed += 1;
+                }
+                self.attachment_thumb_cache.borrow_mut().remove(&att.path);
+            }
+        }
+        let msg = if deleted_managed > 0 && retracted_cnt > 0 {
+            format!("已清理 {} 项附件（撤回 {retracted_cnt} 项未提交输入，删除 {deleted_managed} 张临时截图）", items.len())
+        } else if deleted_managed > 0 {
+            format!("已清理 {} 项附件并删除 {deleted_managed} 张临时粘贴截图", items.len())
+        } else {
+            format!("已清空 {} 项附件记录（外部原文件已保留）", items.len())
+        };
+        self.set_toast(msg, false, cx);
+        cx.notify();
+    }
+
+    pub fn total_live_pty_count(&self, cx: &Context<Self>) -> usize {
+        let mut count = 0usize;
+        for set in self.session_tabs.values() {
+            for tab in &set.tabs {
+                if self.hibernated_tabs.contains(&tab.id) {
+                    continue;
+                }
+                match &tab.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    }
+                    | TabKind::Shell { terminal: tv, .. } => {
+                        if tv.read(cx).session().is_alive() {
+                            count += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        count
+    }
+
+    pub fn toggle_resource_popover(&mut self, cx: &mut Context<Self>) {
+        self.resource_popover_open = !self.resource_popover_open;
+        if self.resource_popover_open {
+            self.ports_popover_open = false;
+            self.quota_popover_open = false;
+            self.new_tab_menu_open = false;
+            self.project_add_menu_open = false;
+            self.context_menu = None;
+            self.hovered_attachment_card = None;
+            self.webview_host.borrow_mut().hide();
+            self.refresh_resource_and_ports_async(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_ports_popover(&mut self, cx: &mut Context<Self>) {
+        self.ports_popover_open = !self.ports_popover_open;
+        if self.ports_popover_open {
+            self.resource_popover_open = false;
+            self.quota_popover_open = false;
+            self.new_tab_menu_open = false;
+            self.project_add_menu_open = false;
+            self.context_menu = None;
+            self.hovered_attachment_card = None;
+            self.webview_host.borrow_mut().hide();
+            self.refresh_resource_and_ports_async(cx);
+        }
+        cx.notify();
+    }
+
+    fn build_resource_probe_input(&self, cx: &Context<Self>) -> ResourceProbeInput {
+        let mut project_specs: Vec<ProjectScopeSpec> = Vec::new();
+        let mut seen_roots: HashSet<String> = HashSet::new();
+
+        let mut register_proj = |root: &str, extras: Vec<String>| {
+            let trimmed = root.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let norm = std::fs::canonicalize(trimmed)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| trimmed.to_string());
+            if seen_roots.insert(norm) {
+                let name = Path::new(trimmed)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| trimmed.to_string());
+                project_specs.push(ProjectScopeSpec {
+                    root: trimmed.to_string(),
+                    name,
+                    extra_dirs: extras,
+                });
+            }
+        };
+
+        for s in &self.sessions {
+            let extras: Vec<String> = s.sub_repos.iter().map(|sr| sr.path.clone()).collect();
+            register_proj(&s.repo_root, extras);
+        }
+        for root in &self.prefs.pinned_projects {
+            register_proj(root, Vec::new());
+        }
+        if !self.selected_project_root.trim().is_empty() {
+            register_proj(&self.selected_project_root, Vec::new());
+        }
+
+        let mut terminals: Vec<OpenTerminalProbe> = Vec::new();
+        for (sess_key, set) in &self.session_tabs {
+            let sess_opt = self.sessions.iter().find(|s| &s.id == sess_key);
+            let (proj_root, sess_label, sid) = if let Some(s) = sess_opt {
+                (s.repo_root.clone(), s.name.clone(), s.id.clone())
+            } else if let Some(p_root) = sess_key.strip_prefix("proj:") {
+                let nm = Path::new(p_root)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| p_root.to_string());
+                (p_root.to_string(), nm, String::new())
+            } else {
+                let fallback = self.current_work_dir();
+                let nm = Path::new(&fallback)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "工作区".to_string());
+                (fallback, nm, String::new())
+            };
+            let proj_name = Path::new(&proj_root)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| proj_root.clone());
+
+            for (idx, tab) in set.tabs.iter().enumerate() {
+                let is_hib = self.hibernated_tabs.contains(&tab.id);
+                match &tab.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    } => {
+                        let sess = tv.read(cx).session();
+                        terminals.push(OpenTerminalProbe {
+                            session_key: sess_key.clone(),
+                            session_id: sid.clone(),
+                            session_label: sess_label.clone(),
+                            project_root: proj_root.clone(),
+                            project_name: proj_name.clone(),
+                            tab_id: tab.id,
+                            tab_index: idx,
+                            title: tab.title.clone(),
+                            is_agent: true,
+                            is_hibernated: is_hib,
+                            driver: None,
+                            work_dir: sess.work_dir.clone(),
+                            child_pid: sess.child_pid(),
+                            alive: sess.is_alive(),
+                        });
+                    }
+                    TabKind::Shell {
+                        terminal: tv,
+                        work_dir,
+                        agent_driver,
+                        ..
+                    } => {
+                        let sess = tv.read(cx).session();
+                        let is_ag = agent_driver.is_some() || sess.is_agent;
+                        terminals.push(OpenTerminalProbe {
+                            session_key: sess_key.clone(),
+                            session_id: sid.clone(),
+                            session_label: sess_label.clone(),
+                            project_root: proj_root.clone(),
+                            project_name: proj_name.clone(),
+                            tab_id: tab.id,
+                            tab_index: idx,
+                            title: tab.title.clone(),
+                            is_agent: is_ag,
+                            is_hibernated: is_hib,
+                            driver: agent_driver.clone(),
+                            work_dir: work_dir.clone(),
+                            child_pid: sess.child_pid(),
+                            alive: sess.is_alive(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        ResourceProbeInput {
+            hive_pid: std::process::id(),
+            hive_home: self.daemon.hive_home().to_path_buf(),
+            projects: project_specs,
+            terminals,
+        }
+    }
+
+    pub fn refresh_resource_and_ports_async(&mut self, cx: &mut Context<Self>) {
+        let input = self.build_resource_probe_input(cx);
+        cx.spawn(async move |this, cx| {
+            let snap = cx
+                .background_executor()
+                .spawn(async move { collect_resource_and_port_snapshot(input) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.resource_snapshot = snap;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn jump_to_resource_terminal(
+        &mut self,
+        session_id: &str,
+        project_root: &str,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.resource_popover_open = false;
+        if !session_id.trim().is_empty() && session_id != self.active_session_id {
+            self.select_session(session_id.to_string(), cx);
+        } else if !project_root.trim().is_empty() && session_id.trim().is_empty() {
+            self.select_project_root(project_root.to_string(), cx);
+        }
+        let key = self.active_tab_key();
+        let pos = self
+            .session_tabs
+            .get(&key)
+            .and_then(|set| set.tabs.iter().position(|t| t.id == tab_id));
+        if let Some(idx) = pos {
+            if self.hibernated_tabs.contains(&tab_id) {
+                self.activate_tab(idx, window, cx);
+                self.wake_hibernated_tab(tab_id, window, cx);
+            } else {
+                self.activate_tab(idx, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn close_terminal_tab_across_sessions(
+        &mut self,
+        session_key: &str,
+        tab_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let active_key = self.active_tab_key();
+        if session_key == active_key {
+            self.close_tab_by_id(tab_id, cx);
+            self.refresh_resource_and_ports_async(cx);
+            return;
+        }
+        let mut closed = false;
+        if let Some(set) = self.session_tabs.get_mut(session_key) {
+            if let Some(pos) = set.tabs.iter().position(|t| t.id == tab_id) {
+                let removed = set.tabs.remove(pos);
+                if let Some(pty_id) = self.tab_pty_ids.remove(&removed.id) {
+                    crate::terminal::pty_host::kill_hosted_pty(self.daemon.hive_home(), &pty_id);
+                }
+                match &removed.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    }
+                    | TabKind::Shell { terminal: tv, .. } => {
+                        tv.read(cx).session().close();
+                    }
+                    _ => {}
+                }
+                set.rebalance_pane_groups();
+                self.pinned_tab_ids.remove(&removed.id);
+                self.hibernated_tabs.remove(&removed.id);
+                self.hibernated_snapshots.remove(&removed.id);
+                self.last_tab_activity.remove(&removed.id);
+                self.terminal_attachments.remove(&removed.id);
+                closed = true;
+            }
+        }
+        if closed {
+            self.save_prefs();
+            self.refresh_resource_and_ports_async(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn hibernate_background_shells_now(&mut self, cx: &mut Context<Self>) {
+        let active_key = self.active_tab_key();
+        let mut protected_tab_ids: HashSet<u64> = HashSet::new();
+        if let Some(set) = self.session_tabs.get(&active_key) {
+            if let Some(t) = set.active_tab() {
+                protected_tab_ids.insert(t.id);
+            }
+            if let Some(sec_idx) = set.resolved_split_right_index() {
+                if let Some(t) = set.tabs.get(sec_idx) {
+                    protected_tab_ids.insert(t.id);
+                }
+            }
+        }
+        let mut hibernated = 0usize;
+        for set in self.session_tabs.values_mut() {
+            for tab in &mut set.tabs {
+                if self.hibernated_tabs.contains(&tab.id) || protected_tab_ids.contains(&tab.id) {
+                    continue;
+                }
+                if let TabKind::Shell {
+                    terminal,
+                    agent_driver: None,
+                    ..
+                } = &mut tab.kind
+                {
+                    let sess = terminal.read(cx).session().clone();
+                    if sess.is_alive() && !sess.is_agent {
+                        let snap = sess.export_plain_snapshot(180);
+                        if !snap.is_empty() {
+                            self.hibernated_snapshots.insert(tab.id, snap);
+                        }
+                        sess.close();
+                        self.hibernated_tabs.insert(tab.id);
+                        hibernated += 1;
+                    }
+                }
+            }
+        }
+        if hibernated > 0 {
+            self.set_toast(format!("已休眠 {hibernated} 个后台 Shell 终端释放内存"), false, cx);
+            self.refresh_resource_and_ports_async(cx);
+        } else {
+            self.set_toast("暂无可休眠的后台普通 Shell 终端", false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn cleanup_unused_pasted_images_now(&mut self, cx: &mut Context<Self>) {
+        let mut protected: HashSet<String> = HashSet::new();
+        for atts in self.terminal_attachments.values() {
+            for a in atts {
+                protected.insert(a.path.clone());
+                if let Ok(canon) = std::fs::canonicalize(&a.path) {
+                    protected.insert(canon.to_string_lossy().to_string());
+                }
+            }
+        }
+        let (removed, freed) =
+            cleanup_pasted_images_cache(self.daemon.hive_home(), None, &protected);
+        if removed > 0 {
+            self.set_toast(
+                format!("已清理 {removed} 张历史粘贴截图，释放 {}", format_mem_human(freed)),
+                false,
+                cx,
+            );
+            self.refresh_resource_and_ports_async(cx);
+        } else {
+            self.set_toast("没有可清理的未使用粘贴截图缓存", false, cx);
+        }
     }
 
     /// Inserts an already-recorded image or file path back into the specified terminal tab.
@@ -6779,6 +7366,13 @@ impl WorkspaceApp {
             self.terminal_attachments.remove(&rid);
             if self.attachments_popover_tab == Some(rid) {
                 self.attachments_popover_tab = None;
+            }
+            if self
+                .hovered_attachment_card
+                .as_ref()
+                .is_some_and(|(tid, _)| *tid == rid)
+            {
+                self.hovered_attachment_card = None;
             }
         }
         // Destroy wry Child WebView immediately if zero Web/PDF tabs remain across all sessions!
@@ -9022,11 +9616,21 @@ impl WorkspaceApp {
         } else if ks.key == "escape"
             && (self.terminal_link_popover.is_some()
                 || self.new_tab_menu_open
-                || self.context_menu.is_some())
+                || self.context_menu.is_some()
+                || self.resource_popover_open
+                || self.ports_popover_open
+                || self.quota_popover_open
+                || self.hovered_attachment_card.is_some()
+                || self.attachments_popover_tab.is_some())
         {
             self.terminal_link_popover = None;
             self.new_tab_menu_open = false;
             self.context_menu = None;
+            self.resource_popover_open = false;
+            self.ports_popover_open = false;
+            self.quota_popover_open = false;
+            self.hovered_attachment_card = None;
+            self.attachments_popover_tab = None;
             self.focus_active_center_pane(window, cx);
             cx.notify();
             cx.stop_propagation();
@@ -9136,24 +9740,25 @@ impl WorkspaceApp {
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
                     if let Ok(n) = ks.key.parse::<usize>() {
                         if shift && n <= 5 {
-                            let tab = match n {
-                                1 => RightInspectorTab::Explorer,
-                                2 => RightInspectorTab::SourceControl,
-                                3 => RightInspectorTab::AgentHistory,
-                                4 => RightInspectorTab::BoardPlan,
-                                _ => RightInspectorTab::PortsLive,
-                            };
-                            self.right_collapsed = false;
-                            self.right_tab = tab;
-                            if tab == RightInspectorTab::PortsLive {
-                                self.refresh_listening_ports(cx);
-                            } else if tab == RightInspectorTab::AgentHistory {
-                                self.refresh_agent_history_async(cx);
-                            } else if tab == RightInspectorTab::SourceControl {
-                                self.refresh_git_context_now(cx);
+                            if n == 5 {
+                                self.toggle_ports_popover(cx);
+                            } else {
+                                let tab = match n {
+                                    1 => RightInspectorTab::Explorer,
+                                    2 => RightInspectorTab::SourceControl,
+                                    3 => RightInspectorTab::AgentHistory,
+                                    _ => RightInspectorTab::BoardPlan,
+                                };
+                                self.right_collapsed = false;
+                                self.right_tab = tab;
+                                if tab == RightInspectorTab::AgentHistory {
+                                    self.refresh_agent_history_async(cx);
+                                } else if tab == RightInspectorTab::SourceControl {
+                                    self.refresh_git_context_now(cx);
+                                }
+                                self.save_prefs();
+                                cx.notify();
                             }
-                            self.save_prefs();
-                            cx.notify();
                         } else if !shift {
                             self.activate_tab(n - 1, window, cx);
                         }
@@ -9515,8 +10120,11 @@ impl Render for WorkspaceApp {
             || self.context_menu.is_some()
             || self.terminal_link_popover.is_some()
             || self.attachments_popover_tab.is_some()
+            || self.hovered_attachment_card.is_some()
             || self.find_bar_open
             || self.quota_popover_open
+            || self.resource_popover_open
+            || self.ports_popover_open
             || self.history_filter_dropdown_open;
         if !has_any_web {
             self.webview_host.borrow_mut().destroy();
@@ -9730,6 +10338,12 @@ impl Render for WorkspaceApp {
                 this.child(self.render_statusbar(window, cx))
             });
 
+        if self.resource_popover_open {
+            root = root.child(self.render_resource_popover(cx));
+        }
+        if self.ports_popover_open {
+            root = root.child(self.render_ports_popover(cx));
+        }
         if self.quota_popover_open {
             root = root.child(self.render_quota_popover(cx));
         }

@@ -877,6 +877,7 @@ pub struct GitContext {
 }
 
 impl GitContext {
+    #[allow(dead_code)]
     pub fn has_any_git(&self) -> bool {
         self.is_git || !self.sub_repos.is_empty()
     }

@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyView, App, ClipboardItem, Context, CursorStyle, Focusable, FontStyle, FontWeight,
-    HighlightStyle, IntoElement, MouseButton, Render, RenderImage, SharedString,
-    StrikethroughStyle, StyledText, UnderlineStyle, Window, anchored, canvas, deferred, div, img,
-    point, prelude::*, px, relative,
+    ClipboardItem, Context, CursorStyle, Focusable, FontStyle, FontWeight, HighlightStyle,
+    IntoElement, MouseButton, RenderImage, SharedString, StrikethroughStyle, StyledText,
+    UnderlineStyle, Window, anchored, canvas, deferred, div, img, point, prelude::*, px, relative,
 };
 
 use crate::code_editor::{CodeEditorView, MarkdownFormatAction};
@@ -61,7 +60,7 @@ fn read_file_text_snippet(path: &str) -> Option<Vec<String>> {
     let text = String::from_utf8_lossy(&buf);
     let lines: Vec<String> = text
         .lines()
-        .take(8)
+        .take(6)
         .map(|l| {
             let trimmed: String = l.chars().take(64).collect();
             if l.chars().count() > 64 {
@@ -72,196 +71,6 @@ fn read_file_text_snippet(path: &str) -> Option<Vec<String>> {
         })
         .collect();
     if lines.is_empty() { None } else { Some(lines) }
-}
-
-struct AttachmentHoverPreview {
-    att: TerminalAttachment,
-    thumb: Option<(Arc<RenderImage>, u32, u32)>,
-    text_snippet: Option<Vec<String>>,
-    palette: ThemePalette,
-}
-
-impl Render for AttachmentHoverPreview {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
-        let size_str = format_bytes_compact(self.att.size_bytes);
-        let compact_path = crate::workspace::statusbar::compact_home_path(&self.att.path);
-
-        let mut card = div()
-            .w(px(276.0))
-            .p_2()
-            .rounded(px(8.0))
-            .bg(p.bg_elevated)
-            .border_1()
-            .border_color(p.border_strong)
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .gap_1p5();
-
-        if self.att.kind == TerminalAttachmentKind::Image {
-            if let Some((ref render_img, orig_w, orig_h)) = self.thumb {
-                let (box_w, box_h) = if orig_w > 0 && orig_h > 0 {
-                    let scale = (256.0 / orig_w as f32).min(168.0 / orig_h as f32).min(1.0);
-                    (
-                        (orig_w as f32 * scale).max(48.0),
-                        (orig_h as f32 * scale).max(36.0),
-                    )
-                } else {
-                    (240.0, 140.0)
-                };
-                card = card.child(
-                    div()
-                        .w_full()
-                        .min_h(px(72.0))
-                        .max_h(px(176.0))
-                        .rounded(px(6.0))
-                        .bg(p.bg_canvas)
-                        .border_1()
-                        .border_color(p.border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .overflow_hidden()
-                        .p_1()
-                        .child(
-                            img(render_img.clone())
-                                .w(px(box_w))
-                                .h(px(box_h))
-                                .rounded(px(4.0)),
-                        ),
-                );
-                card = card.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(crate::theme::ui_px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .truncate()
-                                .child(self.att.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(crate::theme::ui_px(9.5))
-                                .text_color(p.text_muted)
-                                .flex_shrink_0()
-                                .child(format!("{orig_w}×{orig_h} · {size_str}")),
-                        ),
-                );
-            } else {
-                card = card.child(
-                    div()
-                        .text_size(crate::theme::ui_px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_primary)
-                        .truncate()
-                        .child(self.att.name.clone()),
-                );
-            }
-        } else {
-            card = card
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .min_w_0()
-                                .flex_1()
-                                .child(ui_icon(
-                                    attachment_file_icon(&self.att.ext, self.att.kind),
-                                    13.0,
-                                    p.accent,
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(crate::theme::ui_px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .truncate()
-                                        .child(self.att.name.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(crate::theme::ui_px(9.5))
-                                .text_color(p.text_muted)
-                                .flex_shrink_0()
-                                .child(size_str),
-                        ),
-                )
-                .child(
-                    div()
-                        .font_family(SharedString::from("Menlo"))
-                        .text_size(crate::theme::ui_px(9.5))
-                        .text_color(p.text_muted)
-                        .truncate()
-                        .child(compact_path),
-                );
-            if let Some(ref lines) = self.text_snippet {
-                let mut code_box = div()
-                    .p_1p5()
-                    .rounded(px(5.0))
-                    .bg(p.bg_canvas)
-                    .border_1()
-                    .border_color(p.border)
-                    .flex()
-                    .flex_col()
-                    .gap_0p5();
-                for l in lines {
-                    code_box = code_box.child(
-                        div()
-                            .font_family(SharedString::from("Menlo"))
-                            .text_size(crate::theme::ui_px(9.5))
-                            .text_color(p.text_secondary)
-                            .truncate()
-                            .child(l.clone()),
-                    );
-                }
-                card = card.child(code_box);
-            }
-        }
-
-        card.child(
-            div()
-                .text_size(crate::theme::ui_px(9.5))
-                .text_color(p.accent)
-                .child("点击在右侧分屏打开预览"),
-        )
-    }
-}
-
-fn attachment_hover_tooltip(
-    att: TerminalAttachment,
-    thumb: Option<(Arc<RenderImage>, u32, u32)>,
-    palette: ThemePalette,
-) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    move |_window, cx| {
-        let a = att.clone();
-        let t = thumb.clone();
-        let snippet = if a.kind == TerminalAttachmentKind::File {
-            read_file_text_snippet(&a.path)
-        } else {
-            None
-        };
-        cx.new(move |_| AttachmentHoverPreview {
-            att: a,
-            thumb: t,
-            text_snippet: snippet,
-            palette,
-        })
-        .into()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1241,6 +1050,357 @@ impl WorkspaceApp {
             )
     }
 
+    /// Interactive hover preview card for a pasted image or attached file.
+    /// Wrapped with a zero-gap transparent top hover bridge (`pt(px(4.0))`) and its own `on_hover`
+    /// handler so moving the cursor from the top-right pill into the preview card NEVER dismisses it.
+    fn render_attachment_hover_card(
+        &self,
+        tab_id: u64,
+        att: &TerminalAttachment,
+        thumb: Option<(Arc<RenderImage>, u32, u32)>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let p = self.palette;
+        let size_str = format_bytes_compact(att.size_bytes);
+        let ext_upper = if att.ext.trim().is_empty() {
+            if att.kind == TerminalAttachmentKind::Image {
+                "IMG".to_string()
+            } else {
+                "FILE".to_string()
+            }
+        } else {
+            att.ext.to_ascii_uppercase()
+        };
+        let title_str = att.display_title();
+        let meta_line = match (&att.kind, &thumb) {
+            (TerminalAttachmentKind::Image, Some((_, orig_w, orig_h)))
+                if *orig_w > 0 && *orig_h > 0 =>
+            {
+                if att.attached_at_hm.is_empty() {
+                    format!("{ext_upper} · {orig_w} × {orig_h} · {size_str}")
+                } else {
+                    format!(
+                        "{ext_upper} · {orig_w} × {orig_h} · {size_str} · {}",
+                        att.attached_at_hm
+                    )
+                }
+            }
+            _ => {
+                if att.attached_at_hm.is_empty() {
+                    format!("{ext_upper} · {size_str}")
+                } else {
+                    format!("{ext_upper} · {size_str} · {}", att.attached_at_hm)
+                }
+            }
+        };
+
+        let path_hover = att.path.clone();
+        let path_open_img = att.path.clone();
+        let path_open_btn = att.path.clone();
+        let path_copy = att.path.clone();
+        let path_finder = att.path.clone();
+        let path_del = att.path.clone();
+        let att_kind = att.kind;
+        let is_managed = att.is_managed_paste;
+
+        let preview_box: gpui::AnyElement = if att.kind == TerminalAttachmentKind::Image {
+            if let Some((ref render_img, orig_w, orig_h)) = thumb {
+                let (box_w, box_h) = if orig_w > 0 && orig_h > 0 {
+                    let scale = (260.0 / orig_w as f32).min(150.0 / orig_h as f32).min(1.0);
+                    (
+                        (orig_w as f32 * scale).max(48.0),
+                        (orig_h as f32 * scale).max(36.0),
+                    )
+                } else {
+                    (256.0, 148.0)
+                };
+                div()
+                    .id(SharedString::from(format!("att-card-img-{tab_id}")))
+                    .w_full()
+                    .h(px(156.0))
+                    .rounded(px(7.0))
+                    .bg(p.bg_canvas)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .p_1()
+                    .cursor(CursorStyle::PointingHand)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |app, _, _, cx| {
+                            app.hovered_attachment_card = None;
+                            app.open_terminal_attachment_on_right(tab_id, &path_open_img, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        img(render_img.clone())
+                            .w(px(box_w))
+                            .h(px(box_h))
+                            .rounded(px(4.0)),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .h(px(96.0))
+                    .rounded(px(7.0))
+                    .bg(p.bg_canvas)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(ui_icon(UiIcon::Image, 26.0, p.text_muted))
+                    .into_any_element()
+            }
+        } else {
+            let snippet = read_file_text_snippet(&att.path);
+            let compact_p = crate::workspace::statusbar::compact_home_path(&att.path);
+            let mut box_div = div()
+                .id(SharedString::from(format!("att-card-file-{tab_id}")))
+                .w_full()
+                .max_h(px(140.0))
+                .rounded(px(7.0))
+                .bg(p.bg_canvas)
+                .border_1()
+                .border_color(p.border)
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .overflow_hidden()
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, _, _, cx| {
+                        app.hovered_attachment_card = None;
+                        app.open_terminal_attachment_on_right(tab_id, &path_open_img, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .font_family(SharedString::from("Menlo"))
+                        .text_size(crate::theme::ui_px(9.5))
+                        .text_color(p.text_muted)
+                        .truncate()
+                        .child(compact_p),
+                );
+            if let Some(lines) = snippet {
+                for l in lines {
+                    box_div = box_div.child(
+                        div()
+                            .font_family(SharedString::from("Menlo"))
+                            .text_size(crate::theme::ui_px(9.5))
+                            .text_color(p.text_secondary)
+                            .truncate()
+                            .child(l),
+                    );
+                }
+            }
+            box_div.into_any_element()
+        };
+
+        let copy_tip = if att_kind == TerminalAttachmentKind::Image {
+            "复制图片到剪贴板"
+        } else {
+            "复制文件到剪贴板"
+        };
+        let del_tip = if is_managed {
+            "删除粘贴截图并从当前输入移除"
+        } else {
+            "从当前输入与附件栏移除（保留原文件）"
+        };
+
+        div()
+            .id(SharedString::from(format!(
+                "att-hover-bridge-{tab_id}-{}",
+                att.name
+            )))
+            .pt(px(4.0))
+            .on_hover(cx.listener(move |app, &hovered, _, cx| {
+                if hovered {
+                    app.on_attachment_hover_enter(tab_id, path_hover.clone(), cx);
+                } else {
+                    app.on_attachment_hover_leave(tab_id, path_hover.clone(), cx);
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|app, _, _, cx| {
+                if app.hovered_attachment_card.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .w(px(284.0))
+                    .p_2p5()
+                    .rounded(px(10.0))
+                    .bg(p.bg_elevated)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .occlude()
+                    .child(preview_box)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .px_0p5()
+                            .child(
+                                div()
+                                    .text_size(crate::theme::ui_px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .truncate()
+                                    .child(title_str),
+                            )
+                            .child(
+                                div()
+                                    .text_size(crate::theme::ui_px(10.5))
+                                    .text_color(p.text_muted)
+                                    .truncate()
+                                    .child(meta_line),
+                            ),
+                    )
+                    .child(div().w_full().h(px(1.0)).bg(p.border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("att-card-open-{tab_id}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .h(px(26.0))
+                                    .px_2p5()
+                                    .rounded(px(6.0))
+                                    .bg(p.bg_canvas)
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.hovered_attachment_card = None;
+                                            app.open_terminal_attachment_on_right(
+                                                tab_id,
+                                                &path_open_btn,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(ui_icon(UiIcon::Maximize2, 12.0, p.text_primary))
+                                    .child(
+                                        div()
+                                            .text_size(crate::theme::ui_px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .child("打开预览"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "att-card-copy-{tab_id}"
+                                            )))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded(px(6.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .tooltip(ui_tooltip(copy_tip, "", p))
+                                            .hover(move |s| s.bg(p.bg_hover))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |app, _, _, cx| {
+                                                    app.copy_terminal_attachment(
+                                                        &path_copy,
+                                                        att_kind,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(ui_icon(UiIcon::Copy, 13.5, p.text_secondary)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "att-card-finder-{tab_id}"
+                                            )))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded(px(6.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .tooltip(ui_tooltip("在 Finder 中显示", "", p))
+                                            .hover(move |s| s.bg(p.bg_hover))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |app, _, _, cx| {
+                                                    app.hovered_attachment_card = None;
+                                                    app.reveal_in_finder(&path_finder, cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(ui_icon(UiIcon::Folder, 13.5, p.text_secondary)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "att-card-del-{tab_id}"
+                                            )))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded(px(6.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .tooltip(ui_tooltip(del_tip, "", p))
+                                            .hover(move |s| s.bg(p.danger_bg))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |app, _, _, cx| {
+                                                    app.delete_terminal_attachment(
+                                                        tab_id,
+                                                        &path_del,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(ui_icon(UiIcon::Trash, 13.0, p.text_muted)),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
     fn render_terminal_attachments_popover(
         &self,
         tab_id: u64,
@@ -1260,15 +1420,29 @@ impl WorkspaceApp {
             let path_preview = att.path.clone();
             let path_insert = att.path.clone();
             let path_copy = att.path.clone();
+            let path_finder = att.path.clone();
             let path_remove = att.path.clone();
+            let att_kind = att.kind;
+            let is_managed = att.is_managed_paste;
             let thumb = if att.kind == TerminalAttachmentKind::Image {
                 self.get_or_load_attachment_thumb(&att.path)
             } else {
                 None
             };
-            let thumb_for_tip = thumb.clone();
-            let att_for_tip = att.clone();
             let size_label = format_bytes_compact(att.size_bytes);
+            let title_label = att.display_title();
+            let sub_meta = if let Some((_, ow, oh)) = thumb {
+                if ow > 0 && oh > 0 {
+                    format!("{ow}×{oh} · {size_label} · {}", att.attached_at_hm)
+                } else {
+                    format!("{size_label} · {}", att.attached_at_hm)
+                }
+            } else {
+                format!(
+                    "{size_label} · {}",
+                    crate::workspace::statusbar::compact_home_path(&att.path)
+                )
+            };
 
             let leading: gpui::AnyElement = if let Some((ref rimg, _, _)) = thumb {
                 img(rimg.clone())
@@ -1319,7 +1493,7 @@ impl WorkspaceApp {
                             .flex_1()
                             .min_w_0()
                             .cursor(CursorStyle::PointingHand)
-                            .tooltip(attachment_hover_tooltip(att_for_tip, thumb_for_tip, p))
+                            .tooltip(ui_tooltip("点击在右侧分屏打开预览", "", p))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |app, _, _, cx| {
@@ -1343,19 +1517,14 @@ impl WorkspaceApp {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text_primary)
                                             .truncate()
-                                            .child(att.name.clone()),
+                                            .child(title_label),
                                     )
                                     .child(
                                         div()
                                             .text_size(crate::theme::ui_px(9.5))
                                             .text_color(p.text_muted)
                                             .truncate()
-                                            .child(format!(
-                                                "{size_label} · {}",
-                                                crate::workspace::statusbar::compact_home_path(
-                                                    &att.path
-                                                )
-                                            )),
+                                            .child(sub_meta),
                                     ),
                             ),
                     )
@@ -1363,7 +1532,7 @@ impl WorkspaceApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_0p5()
                             .flex_shrink_0()
                             .child(
                                 div()
@@ -1402,19 +1571,46 @@ impl WorkspaceApp {
                                     .h(px(20.0))
                                     .rounded(px(4.0))
                                     .cursor(CursorStyle::PointingHand)
-                                    .tooltip(ui_tooltip("复制完整路径", "", p))
+                                    .tooltip(ui_tooltip(
+                                        if att_kind == TerminalAttachmentKind::Image {
+                                            "复制图片到剪贴板"
+                                        } else {
+                                            "复制文件到剪贴板"
+                                        },
+                                        "",
+                                        p,
+                                    ))
                                     .hover(move |s| s.bg(p.bg_hover))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |app, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                path_copy.clone(),
-                                            ));
-                                            app.set_toast("已复制附件路径", false, cx);
+                                            app.copy_terminal_attachment(&path_copy, att_kind, cx);
                                             cx.stop_propagation();
                                         }),
                                     )
                                     .child(ui_icon(UiIcon::Copy, 11.0, p.text_muted)),
+                            )
+                            .child(
+                                div()
+                                    .id(("term-att-finder", idx))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .tooltip(ui_tooltip("在 Finder 中显示", "", p))
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.attachments_popover_tab = None;
+                                            app.reveal_in_finder(&path_finder, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(ui_icon(UiIcon::Folder, 11.0, p.text_muted)),
                             )
                             .child(
                                 div()
@@ -1426,12 +1622,20 @@ impl WorkspaceApp {
                                     .h(px(20.0))
                                     .rounded(px(4.0))
                                     .cursor(CursorStyle::PointingHand)
-                                    .tooltip(ui_tooltip("从附件栏移除记录（不删磁盘文件）", "", p))
+                                    .tooltip(ui_tooltip(
+                                        if is_managed {
+                                            "彻底删除粘贴截图并从当前输入移除"
+                                        } else {
+                                            "从当前输入与列表移除（保留原文件）"
+                                        },
+                                        "",
+                                        p,
+                                    ))
                                     .hover(move |s| s.bg(p.danger_bg))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |app, _, _, cx| {
-                                            app.remove_terminal_attachment(
+                                            app.delete_terminal_attachment(
                                                 tab_id,
                                                 &path_remove,
                                                 cx,
@@ -1439,7 +1643,7 @@ impl WorkspaceApp {
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child(ui_icon(UiIcon::X, 10.0, p.text_muted)),
+                                    .child(ui_icon(UiIcon::Trash, 10.5, p.text_muted)),
                             ),
                     ),
             );
@@ -1447,7 +1651,7 @@ impl WorkspaceApp {
 
         div()
             .id(SharedString::from(format!("term-att-popover-{tab_id}")))
-            .w(px(330.0))
+            .w(px(348.0))
             .p_2()
             .rounded(px(8.0))
             .bg(p.bg_elevated)
@@ -1479,9 +1683,27 @@ impl WorkspaceApp {
                     )
                     .child(
                         div()
+                            .id(SharedString::from(format!("term-att-clear-all-{tab_id}")))
+                            .px_1p5()
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .tooltip(ui_tooltip(
+                                "清空本标签页全部附件并删除临时粘贴截图文件",
+                                "",
+                                p,
+                            ))
                             .text_size(crate::theme::ui_px(10.0))
-                            .text_color(p.text_muted)
-                            .child("悬停预览 · 点击右侧打开"),
+                            .text_color(p.danger)
+                            .hover(move |s| s.bg(p.danger_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |app, _, _, cx| {
+                                    app.clear_all_terminal_attachments_for_tab(tab_id, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("清空全部"),
                     ),
             )
             .child(list)
@@ -1826,6 +2048,8 @@ impl WorkspaceApp {
                 let attachments_strip: Option<gpui::Div> = if att_count == 0 {
                     None
                 } else {
+                    let managed_total = attachments.iter().filter(|a| a.is_managed_paste).count();
+                    let mut managed_seen = 0usize;
                     let mut strip = div().relative().flex().items_center().gap_1().mr_1();
                     for (ai, att) in attachments.iter().take(2).enumerate() {
                         let thumb = if att.kind == TerminalAttachmentKind::Image {
@@ -1834,56 +2058,75 @@ impl WorkspaceApp {
                             None
                         };
                         let open_path = att.path.clone();
-                        let att_tip = att.clone();
-                        let thumb_tip = thumb.clone();
-                        let chip_label = if att.kind == TerminalAttachmentKind::Image {
-                            if att.name.starts_with("paste_") {
-                                format!("截图 {}", ai + 1)
+                        let hover_path = att.path.clone();
+                        let is_card_open = !popover_open
+                            && self.hovered_attachment_card.as_ref()
+                                == Some(&(tab_id, att.path.clone()));
+                        let chip_label = if att.is_managed_paste {
+                            managed_seen += 1;
+                            if managed_total <= 1 || managed_seen == 1 {
+                                "粘贴的图片".to_string()
                             } else {
-                                att.name.clone()
+                                format!("粘贴的图片 {managed_seen}")
                             }
                         } else {
                             att.name.clone()
                         };
 
-                        let icon_or_thumb: gpui::AnyElement =
-                            if let Some((ref rimg, _, _)) = thumb {
-                                img(rimg.clone())
-                                    .w(px(14.0))
-                                    .h(px(14.0))
-                                    .rounded(px(2.5))
-                                    .flex_shrink_0()
-                                    .into_any_element()
+                        let chip_icon = ui_icon(
+                            attachment_file_icon(&att.ext, att.kind),
+                            12.0,
+                            if is_card_open {
+                                p.text_primary
                             } else {
-                                ui_icon(
-                                    attachment_file_icon(&att.ext, att.kind),
-                                    11.5,
-                                    p.accent,
-                                )
-                                .into_any_element()
-                            };
+                                p.text_secondary
+                            },
+                        );
 
-                        strip = strip.child(
+                        let mut chip_wrap = div().relative().flex().items_center().child(
                             div()
                                 .id(SharedString::from(format!(
                                     "pane-att-chip-{pane_tag}-{tab_id}-{ai}"
                                 )))
                                 .flex()
                                 .items_center()
-                                .gap_1()
-                                .h(px(20.0))
-                                .max_w(px(116.0))
-                                .px_1p5()
-                                .rounded(px(4.0))
-                                .bg(p.bg_elevated)
+                                .gap_1p5()
+                                .h(px(22.0))
+                                .max_w(px(136.0))
+                                .px_2()
+                                .rounded(px(6.0))
+                                .bg(if is_card_open {
+                                    p.bg_hover
+                                } else {
+                                    p.bg_elevated
+                                })
                                 .border_1()
-                                .border_color(p.border_strong)
+                                .border_color(if is_card_open {
+                                    p.border_strong
+                                } else {
+                                    p.border
+                                })
                                 .cursor(CursorStyle::PointingHand)
-                                .tooltip(attachment_hover_tooltip(att_tip, thumb_tip, p))
-                                .hover(move |s| s.bg(p.bg_hover).border_color(p.accent))
+                                .hover(move |s| s.bg(p.bg_hover).border_color(p.border_strong))
+                                .on_hover(cx.listener(move |app, &hovered, _, cx| {
+                                    if hovered {
+                                        app.on_attachment_hover_enter(
+                                            tab_id,
+                                            hover_path.clone(),
+                                            cx,
+                                        );
+                                    } else {
+                                        app.on_attachment_hover_leave(
+                                            tab_id,
+                                            hover_path.clone(),
+                                            cx,
+                                        );
+                                    }
+                                }))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |app, _, _, cx| {
+                                        app.hovered_attachment_card = None;
                                         app.open_terminal_attachment_on_right(
                                             tab_id,
                                             &open_path,
@@ -1892,15 +2135,34 @@ impl WorkspaceApp {
                                         cx.stop_propagation();
                                     }),
                                 )
-                                .child(icon_or_thumb)
+                                .child(chip_icon)
                                 .child(
                                     div()
-                                        .text_size(crate::theme::ui_px(10.0))
+                                        .text_size(crate::theme::ui_px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.text_primary)
                                         .truncate()
                                         .child(chip_label),
                                 ),
                         );
+
+                        if is_card_open {
+                            chip_wrap = chip_wrap.child(
+                                deferred(
+                                    anchored()
+                                        .snap_to_window()
+                                        .offset(point(px(-148.0), px(22.0)))
+                                        .child(self.render_attachment_hover_card(
+                                            tab_id,
+                                            att,
+                                            thumb,
+                                            cx,
+                                        )),
+                                )
+                                .with_priority(38),
+                            );
+                        }
+                        strip = strip.child(chip_wrap);
                     }
 
                     // Compact overflow/manage button (shows `+N` when >2 attachments, or `▾` for actions).
@@ -1912,13 +2174,13 @@ impl WorkspaceApp {
                             .flex()
                             .items_center()
                             .gap_0p5()
-                            .h(px(20.0))
+                            .h(px(22.0))
                             .px_1()
-                            .rounded(px(4.0))
+                            .rounded(px(5.0))
                             .cursor(CursorStyle::PointingHand)
                             .tooltip(ui_tooltip(
                                 "管理全部终端附件",
-                                format!("共 {att_count} 项 · 悬停预览 / 点击右侧打开"),
+                                format!("共 {att_count} 项 · 查看历史 / 批量清理"),
                                 p,
                             ))
                             .bg(if popover_open {
@@ -1935,6 +2197,7 @@ impl WorkspaceApp {
                                     app.new_tab_menu_open = false;
                                     app.context_menu = None;
                                     app.terminal_link_popover = None;
+                                    app.hovered_attachment_card = None;
                                     if app.attachments_popover_tab == Some(tab_id) {
                                         app.attachments_popover_tab = None;
                                     } else {
@@ -1970,14 +2233,14 @@ impl WorkspaceApp {
                             deferred(
                                 anchored()
                                     .snap_to_window()
-                                    .offset(point(px(-260.0), px(24.0)))
+                                    .offset(point(px(-270.0), px(25.0)))
                                     .child(self.render_terminal_attachments_popover(
                                         tab_id,
                                         &attachments,
                                         cx,
                                     )),
                             )
-                            .with_priority(35),
+                            .with_priority(36),
                         );
                     }
                     Some(strip)
@@ -4880,8 +5143,11 @@ impl WorkspaceApp {
             || self.context_menu.is_some()
             || self.terminal_link_popover.is_some()
             || self.attachments_popover_tab.is_some()
+            || self.hovered_attachment_card.is_some()
             || self.find_bar_open
             || self.quota_popover_open
+            || self.resource_popover_open
+            || self.ports_popover_open
             || self.history_filter_dropdown_open;
         let last_err = host_rc.borrow().last_error().map(|s| s.to_string());
 

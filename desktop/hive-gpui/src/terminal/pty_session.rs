@@ -94,6 +94,7 @@ pub struct TerminalSession {
     pub work_dir: String,
     pub is_agent: bool,
     pub member_name: Option<String>,
+    pub child_pid: u32,
     pty_id: Option<String>,
     host_hive_home: Option<PathBuf>,
     kill_on_drop: AtomicBool,
@@ -109,6 +110,7 @@ pub struct TerminalSession {
     last_activity_ms: Arc<AtomicU64>,
     inject_lock: Arc<Mutex<()>>,
     last_size: Mutex<(usize, usize)>,
+    pending_unsubmitted_pastes: Mutex<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +216,10 @@ fn now_millis() -> u64 {
 impl TerminalSession {
     pub fn pty_id(&self) -> Option<&str> {
         self.pty_id.as_deref()
+    }
+
+    pub fn child_pid(&self) -> u32 {
+        self.child_pid
     }
 
     pub fn spawn_shell_hosted(
@@ -427,6 +433,7 @@ impl TerminalSession {
             work_dir: work_dir.to_string(),
             is_agent,
             member_name,
+            child_pid: conn.child_pid,
             pty_id: Some(conn.pty_id),
             host_hive_home: Some(hive_home),
             kill_on_drop: AtomicBool::new(false),
@@ -442,6 +449,7 @@ impl TerminalSession {
             last_activity_ms: last_activity_ms.clone(),
             inject_lock,
             last_size: Mutex::new((cols, rows)),
+            pending_unsubmitted_pastes: Mutex::new(Vec::new()),
         });
 
         // Reader thread pumping live binary frames from `hive-pty-host` into `alacritty_terminal`.
@@ -647,6 +655,7 @@ impl TerminalSession {
             work_dir: work_dir.to_string(),
             is_agent,
             member_name,
+            child_pid,
             pty_id: None,
             host_hive_home: None,
             kill_on_drop: AtomicBool::new(true),
@@ -662,6 +671,7 @@ impl TerminalSession {
             last_activity_ms: last_activity_ms.clone(),
             inject_lock: inject_lock.clone(),
             last_size: Mutex::new((cols, rows)),
+            pending_unsubmitted_pastes: Mutex::new(Vec::new()),
         });
 
         // Reader thread feeding PTY bytes into alacritty_terminal VTE state machine.
@@ -757,6 +767,9 @@ impl TerminalSession {
         if bytes.is_empty() {
             return;
         }
+        if bytes.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0x03 | 0x04)) {
+            self.pending_unsubmitted_pastes.lock().clear();
+        }
         let now = now_millis();
         self.last_user_input_ms.store(now, Ordering::Relaxed);
         self.last_activity_ms.store(now, Ordering::Relaxed);
@@ -839,6 +852,112 @@ impl TerminalSession {
                 .collect();
             self.paste_text(&format!("{} ", escaped.join(" ")));
         }
+        let mut pending = self.pending_unsubmitted_pastes.lock();
+        for p in valid {
+            let p_str = p.to_string();
+            if !pending.contains(&p_str) {
+                pending.push(p_str);
+            }
+            if let Ok(canon) = std::fs::canonicalize(p) {
+                let c_str = canon.to_string_lossy().to_string();
+                if !pending.contains(&c_str) {
+                    pending.push(c_str);
+                }
+            }
+        }
+        if pending.len() > 32 {
+            let drop_n = pending.len() - 32;
+            pending.drain(..drop_n);
+        }
+    }
+
+    /// Attempts to surgically erase an unsubmitted attachment path from the live CLI input line
+    /// when the user deletes an attachment before pressing Enter.
+    /// Returns `true` only when the path was still pending (unsubmitted) and was found and retracted
+    /// from the current cursor logical line without affecting surrounding user text.
+    pub fn try_retract_unsubmitted_attachment(&self, target_path: &str) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
+        let canon = std::fs::canonicalize(target_path)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| target_path.to_string());
+        {
+            let mut pending = self.pending_unsubmitted_pastes.lock();
+            let before_len = pending.len();
+            pending.retain(|p| p != target_path && p != &canon);
+            if pending.len() == before_len {
+                return false;
+            }
+        }
+
+        let (before_cursor, mode) = {
+            let term = self.term.lock();
+            let mode = *term.mode();
+            let grid = term.grid();
+            let cols = grid.columns();
+            let cur = grid.cursor.point;
+            let mut start_line = cur.line;
+            for _ in 0..6 {
+                let prev = Line(start_line.0 - 1);
+                if prev.0 < -(grid.history_size() as i32) {
+                    break;
+                }
+                let prev_row = &grid[prev];
+                if cols > 0 && prev_row[Column(cols - 1)].flags.contains(CellFlags::WRAPLINE) {
+                    start_line = prev;
+                } else {
+                    break;
+                }
+            }
+            let mut line_text = String::new();
+            let mut ln = start_line;
+            while ln.0 <= cur.line.0 {
+                let row = &grid[ln];
+                let col_limit = if ln == cur.line {
+                    cur.column.0.min(cols)
+                } else {
+                    cols
+                };
+                for c in 0..col_limit {
+                    let cell = &row[Column(c)];
+                    if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                        continue;
+                    }
+                    line_text.push(cell.c);
+                }
+                ln = Line(ln.0 + 1);
+            }
+            (line_text, mode)
+        };
+
+        let Some((after_chars, del_chars)) =
+            compute_attachment_retraction_plan(&before_cursor, target_path)
+                .or_else(|| compute_attachment_retraction_plan(&before_cursor, &canon))
+        else {
+            return false;
+        };
+
+        if del_chars == 0 || after_chars > 240 {
+            return false;
+        }
+        let left_seq = encode_special_key("left", Modifiers::default(), mode)
+            .unwrap_or_else(|| b"\x1b[D".to_vec());
+        let right_seq = encode_special_key("right", Modifiers::default(), mode)
+            .unwrap_or_else(|| b"\x1b[C".to_vec());
+        let mut buf = Vec::with_capacity(
+            after_chars * (left_seq.len() + right_seq.len()) + del_chars,
+        );
+        for _ in 0..after_chars {
+            buf.extend_from_slice(&left_seq);
+        }
+        buf.resize(buf.len() + del_chars, 0x7f);
+        for _ in 0..after_chars {
+            buf.extend_from_slice(&right_seq);
+        }
+        self.write_bytes(&buf);
+        self.mark_dirty();
+        true
     }
 
     pub fn send_command_line(&self, cmd: &str) {
@@ -2591,4 +2710,76 @@ mod tests {
         pty_host::kill_all_hosted_ptys(&home);
         let _ = srv_handle.join();
     }
+
+    #[test]
+    fn test_compute_attachment_retraction_plan_trailing_and_cjk_middle() {
+        let p = "/Users/demo/.hive/pasted-images/paste_1798521859064_1.png";
+        // Trailing pasted path right before cursor.
+        let line1 = format!("> {p} ");
+        let plan1 = compute_attachment_retraction_plan(&line1, p).expect("trailing match");
+        assert_eq!(plan1, (0, p.chars().count() + 1));
+
+        // Pasted path followed by 4 CJK characters before cursor.
+        let line2 = format!("> {p} 适龄提示");
+        let plan2 = compute_attachment_retraction_plan(&line2, p).expect("middle match");
+        assert_eq!(plan2, (4, p.chars().count() + 1));
+
+        // Escaped path with space.
+        let spaced = "/tmp/my shot.png";
+        let line3 = "cat '/tmp/my shot.png' -n";
+        let plan3 = compute_attachment_retraction_plan(line3, spaced).expect("escaped match");
+        assert_eq!(plan3, (2, "'/tmp/my shot.png' ".chars().count()));
+
+        // Unrelated prompt returns None.
+        assert!(compute_attachment_retraction_plan("> hello world", p).is_none());
+    }
+}
+
+/// Computes `(after_chars, del_chars)` in Unicode character steps to erase `target_path` from
+/// `before_cursor` without disturbing any surrounding text typed before or after it.
+pub fn compute_attachment_retraction_plan(
+    before_cursor: &str,
+    target_path: &str,
+) -> Option<(usize, usize)> {
+    let raw = target_path.trim();
+    if raw.is_empty() || before_cursor.is_empty() {
+        return None;
+    }
+    let escaped = crate::terminal::shell_escape_path_for_terminal(raw);
+    let mut candidates: Vec<String> = Vec::with_capacity(8);
+    let mut push_pair = |tok: String| {
+        if !tok.is_empty() {
+            let with_space = format!("{tok} ");
+            if !candidates.contains(&with_space) {
+                candidates.push(with_space);
+            }
+            if !candidates.contains(&tok) {
+                candidates.push(tok);
+            }
+        }
+    };
+    push_pair(escaped);
+    push_pair(raw.to_string());
+    if let Ok(home) = std::env::var("HOME") {
+        let h = home.trim_end_matches('/');
+        if !h.is_empty() {
+            if let Some(rest) = raw.strip_prefix(h) {
+                if rest.starts_with('/') {
+                    let tilde = format!("~{rest}");
+                    push_pair(crate::terminal::shell_escape_path_for_terminal(&tilde));
+                    push_pair(tilde);
+                }
+            }
+        }
+    }
+
+    for needle in candidates {
+        if let Some(byte_idx) = before_cursor.rfind(&needle) {
+            let end_byte = byte_idx + needle.len();
+            let after_chars = before_cursor[end_byte..].chars().count();
+            let del_chars = needle.chars().count();
+            return Some((after_chars, del_chars));
+        }
+    }
+    None
 }

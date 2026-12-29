@@ -85,6 +85,8 @@ pub enum UiIcon {
     Link,
     Table,
     Minus,
+    Maximize2,
+    Activity,
     // Official monochrome agent brand vector icons
     AgentAntigravity,
     AgentCodex,
@@ -278,6 +280,8 @@ impl UiIcon {
         Self::Link,
         Self::Table,
         Self::Minus,
+        Self::Maximize2,
+        Self::Activity,
         Self::AgentAntigravity,
         Self::AgentCodex,
         Self::AgentClaude,
@@ -501,6 +505,12 @@ impl UiIcon {
                 r#"<path d="M12 3v18"/><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/>"#
             ),
             Self::Minus => lucide_svg!(r#"<path d="M5 12h14"/>"#),
+            Self::Maximize2 => lucide_svg!(
+                r#"<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/>"#
+            ),
+            Self::Activity => lucide_svg!(
+                r#"<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/>"#
+            ),
             // Official Antigravity levitating apex mark
             Self::AgentAntigravity => mono_fill_svg!(
                 r#"<path d="M12 2.4c1.25 0 2.38.74 2.9 1.94l6.25 14.35c.54 1.24-.42 2.58-1.76 2.47-1.48-.12-2.75-.9-3.65-2.06-1.08-1.4-2.32-2.22-3.74-2.22s-2.66.82-3.74 2.22c-.9 1.16-2.17 1.94-3.65 2.06-1.34.11-2.3-1.23-1.76-2.47L9.1 4.34C9.62 3.14 10.75 2.4 12 2.4zm0 4.35-3.25 7.72c1.02-.52 2.1-.8 3.25-.8s2.23.28 3.25.8L12 6.75z"/>"#

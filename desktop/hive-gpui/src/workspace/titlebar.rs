@@ -577,7 +577,7 @@ impl WorkspaceApp {
     }
 
     /// Right column 36px top header (starts at y = 0, directly above right inspector):
-    /// 5 monochrome vector inspector icons (Explorer / Git / AgentHistory / Board / Ports) +
+    /// 4 monochrome vector inspector icons (Explorer / Git / AgentHistory / Board) +
     /// draggable zoom spacer + collapse-right button.
     pub fn render_right_column_header(
         &mut self,
@@ -655,19 +655,6 @@ impl WorkspaceApp {
                         p,
                         cx.listener(|app, _, _, cx| {
                             app.set_right_inspector_tab(RightInspectorTab::BoardPlan, cx);
-                            cx.stop_propagation();
-                        }),
-                    ))
-                    .child(titlebar_icon_btn(
-                        "tb-ri-ports",
-                        UiIcon::Plug,
-                        "本地监听端口与实时动态",
-                        "⇧⌘5",
-                        right_tab == RightInspectorTab::PortsLive,
-                        !self.listening_ports.is_empty(),
-                        p,
-                        cx.listener(|app, _, _, cx| {
-                            app.set_right_inspector_tab(RightInspectorTab::PortsLive, cx);
                             cx.stop_propagation();
                         }),
                     )),

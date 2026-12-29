@@ -12,9 +12,9 @@ use crate::workspace::{
 
 impl WorkspaceApp {
     /// Bottom 24px high-density global status bar:
-    /// Left: `● hived` connection state + active/working member summary + write lock holder
+    /// Left: `● hived` connection state + active/working member summary + Resource Manager `[📈 N]` + Workspace Ports `[🔌 M]`
     /// Center: Active Tab / member `Model · Worktree Path · Git Branch · Session ID`
-    /// Right: Git change counters (`+~?`) + listening ports + live terminals + LLM used quota indicator.
+    /// Right: LLM used quota indicator only (`已用 A xx%  xx%  * xx%  ↻`).
     pub fn render_statusbar(
         &mut self,
         _window: &mut Window,
@@ -136,29 +136,11 @@ impl WorkspaceApp {
             "{model_label}  ·  {display_path}  ·  Git {git_branch}  ·  {session_label}"
         );
 
-        // Right segment stats
-        let (staged, modified, untracked, ahead, behind) = self.git_context.aggregated_counts();
-        let port_count = self.listening_ports.len();
-        let term_count = self
-            .session_tabs
-            .get(&active_tab_key)
-            .map(|set| {
-                set.tabs
-                    .iter()
-                    .filter(|t| {
-                        matches!(
-                            &t.kind,
-                            TabKind::Shell { .. }
-                                | TabKind::AgentCli {
-                                    terminal: Some(_),
-                                    ..
-                                }
-                        )
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
-        let hibernated_count = self.hibernated_tabs.len();
+        // Left resource & workspace port badges
+        let ws_port_count = self.resource_snapshot.workspace_port_count;
+        let total_live_ptys = self.total_live_pty_count(cx);
+        let res_open = self.resource_popover_open;
+        let ports_open = self.ports_popover_open;
 
         // Always display the 3 core models with official brand icons + used percentage:
         // Antigravity, Codex, Claude Code
@@ -288,7 +270,100 @@ impl WorkspaceApp {
                                 .child(ui_icon(UiIcon::Lock, 11.5, p.text_muted))
                                 .child(format!("@{owner}")),
                         )
-                    }),
+                    })
+                    .child(div().w(px(1.0)).h(px(12.0)).bg(p.border_strong))
+                    .child(
+                        div()
+                            .id("sb-resource-mgr")
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .tooltip(ui_tooltip(
+                                "资源管理器（CPU / 内存 / PTY / 清理）",
+                                format!("活跃终端 {total_live_ptys}"),
+                                p,
+                            ))
+                            .bg(if res_open {
+                                p.bg_active
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .border_1()
+                            .border_color(if res_open {
+                                p.border_strong
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .text_color(if res_open {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            })
+                            .hover(move |s| s.bg(p.bg_hover).text_color(p.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|app, _, _, cx| {
+                                    app.toggle_resource_popover(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(ui_icon(
+                                UiIcon::Activity,
+                                12.0,
+                                if res_open { p.text_primary } else { p.text_muted },
+                            ))
+                            .child(format!("{total_live_ptys}")),
+                    )
+                    .child(
+                        div()
+                            .id("sb-ports-popover")
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .tooltip(ui_tooltip(
+                                "查看工作区与智能体监听端口",
+                                "⇧⌘5",
+                                p,
+                            ))
+                            .bg(if ports_open {
+                                p.bg_active
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .border_1()
+                            .border_color(if ports_open {
+                                p.border_strong
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .text_color(if ports_open || ws_port_count > 0 {
+                                p.text_primary
+                            } else {
+                                p.text_muted
+                            })
+                            .hover(move |s| s.bg(p.bg_hover).text_color(p.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|app, _, _, cx| {
+                                    app.toggle_ports_popover(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(ui_icon(
+                                UiIcon::Plug,
+                                12.0,
+                                if ports_open { p.text_primary } else { p.text_muted },
+                            ))
+                            .child(format!("{ws_port_count}")),
+                    ),
             )
             // Center: Model · Worktree Path · Git Branch · Session ID
             .child(
@@ -307,139 +382,13 @@ impl WorkspaceApp {
                             .child(center_summary),
                     ),
             )
-            // Right: Git changes (+~?) + Ports N + Terminals N + LLM Quota
+            // Right: LLM Quota only
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
                     .flex_shrink_0()
-                    .when(self.git_context.has_any_git(), |this| {
-                        this.child(
-                            div()
-                                .id("sb-git-jump")
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .px_1()
-                                .rounded(px(3.0))
-                                .cursor(CursorStyle::PointingHand)
-                                .tooltip(ui_tooltip("源码控制变更与同步状态", "⇧⌘2", p))
-                                .hover(move |s| s.bg(p.bg_hover))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|app, _, _, cx| {
-                                        app.right_collapsed = false;
-                                        app.right_tab = RightInspectorTab::SourceControl;
-                                        app.refresh_git_context_now(cx);
-                                        app.save_prefs();
-                                        cx.notify();
-                                    }),
-                                )
-                                .when(ahead > 0, |this| {
-                                    this.child(
-                                        div()
-                                            .text_color(p.accent)
-                                            .child(format!("↑{ahead}")),
-                                    )
-                                })
-                                .when(behind > 0, |this| {
-                                    this.child(
-                                        div()
-                                            .text_color(p.warning)
-                                            .child(format!("↓{behind}")),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .text_color(if staged > 0 { p.success } else { p.text_muted })
-                                        .child(format!("+{staged}")),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(if modified > 0 {
-                                            p.warning
-                                        } else {
-                                            p.text_muted
-                                        })
-                                        .child(format!("~{modified}")),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(if untracked > 0 {
-                                            p.info
-                                        } else {
-                                            p.text_muted
-                                        })
-                                        .child(format!("?{untracked}")),
-                                ),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("sb-ports-jump")
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .px_1()
-                            .rounded(px(3.0))
-                            .cursor(CursorStyle::PointingHand)
-                            .tooltip(ui_tooltip("查看本机监听端口与实时动态", "⇧⌘5", p))
-                            .text_color(if port_count > 0 {
-                                p.text_secondary
-                            } else {
-                                p.text_muted
-                            })
-                            .hover(move |s| s.bg(p.bg_hover).text_color(p.text_primary))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|app, _, _, cx| {
-                                    app.right_collapsed = false;
-                                    app.right_tab = RightInspectorTab::PortsLive;
-                                    app.refresh_listening_ports(cx);
-                                    app.save_prefs();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(ui_icon(UiIcon::Plug, 12.0, p.text_muted))
-                            .child(format!("{port_count}")),
-                    )
-                    .child(
-                        div()
-                            .id("sb-terms-jump")
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .px_1()
-                            .rounded(px(3.0))
-                            .cursor(CursorStyle::PointingHand)
-                            .tooltip(ui_tooltip("打开或聚焦 Shell 终端", "⌘T", p))
-                            .text_color(p.text_secondary)
-                            .hover(move |s| s.bg(p.bg_hover).text_color(p.text_primary))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|app, _, window, cx| {
-                                    let key = app.active_tab_key();
-                                    let existing_shell = app.session_tabs.get(&key).and_then(|s| {
-                                        s.tabs
-                                            .iter()
-                                            .position(|t| matches!(t.kind, TabKind::Shell { .. }))
-                                    });
-                                    if let Some(idx) = existing_shell {
-                                        app.activate_tab(idx, window, cx);
-                                    } else {
-                                        app.open_shell_tab(None, None, window, cx);
-                                    }
-                                }),
-                            )
-                            .child(ui_icon(UiIcon::Terminal, 12.0, p.text_muted))
-                            .child(format!("{term_count}"))
-                            .when(hibernated_count > 0, |this| {
-                                this.child(ui_icon(UiIcon::Moon, 11.0, p.text_muted))
-                                    .child(format!("{hibernated_count}"))
-                            }),
-                    )
-                    .child(div().w(px(1.0)).h(px(12.0)).bg(p.border_strong))
                     // LLM used quota indicator: Antigravity / Codex / Claude Code official icons + %
                     .child(
                         div()
@@ -468,6 +417,8 @@ impl WorkspaceApp {
                                         cx.listener(|app, _, _, cx| {
                                             app.quota_popover_open = !app.quota_popover_open;
                                             if app.quota_popover_open {
+                                                app.resource_popover_open = false;
+                                                app.ports_popover_open = false;
                                                 app.webview_host.borrow_mut().hide();
                                                 if app.llm_quota.providers.is_empty() {
                                                     app.refresh_llm_quotas_async(cx);
