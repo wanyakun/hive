@@ -149,6 +149,24 @@ pub struct CreateWorktreeProjectResult {
     pub sub_repos: Vec<SubRepoSpec>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorktreeProgressEvent {
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub repo_index: i32,
+    #[serde(default)]
+    pub total_repos: i32,
+    #[serde(default)]
+    pub repo_name: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CreateProjectTabMode {
     #[default]

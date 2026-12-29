@@ -771,17 +771,9 @@ impl TerminalSession {
         self.mark_dirty();
     }
 
-    pub fn paste_text(&self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
+    pub fn format_paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
         let normalized = text.replace("\r\n", "\n");
-        let bracketed = self
-            .term
-            .lock()
-            .mode()
-            .contains(TermMode::BRACKETED_PASTE);
-        let payload: Vec<u8> = if bracketed {
+        if bracketed {
             let mut buf = Vec::with_capacity(normalized.len() + 16);
             buf.extend_from_slice(b"\x1b[200~");
             buf.extend_from_slice(normalized.as_bytes());
@@ -789,7 +781,24 @@ impl TerminalSession {
             buf
         } else {
             normalized.replace('\n', "\r").into_bytes()
-        };
+        }
+    }
+
+    pub fn paste_text(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        // Interactive Agent CLIs (`agy`, `claude`, `codex`) enable Bracketed Paste (`?2004h`) at
+        // startup. Even if an older `hive-pty-host` reattach replay scrolled past the initial
+        // `?2004h` sequence, keeping Bracketed Paste active for `is_agent` ensures native CLIs
+        // recognize pasted/dropped media paths as `1 media attached` instead of raw typed text.
+        let bracketed = self
+            .term
+            .lock()
+            .mode()
+            .contains(TermMode::BRACKETED_PASTE)
+            || self.is_agent;
+        let payload = Self::format_paste_payload(text, bracketed);
 
         // Chunk large pastes so PTY canonical/non-canonical buffers never drop bytes.
         if payload.len() <= 2048 {
@@ -799,6 +808,36 @@ impl TerminalSession {
                 self.write_user_input(chunk);
                 std::thread::sleep(Duration::from_millis(2));
             }
+        }
+    }
+
+    /// Pastes one or more local file/image paths into the terminal.
+    /// - For interactive Agent CLIs (`is_agent == true`), each path is sent as a clean Bracketed
+    ///   Paste payload without trailing spaces so native CLIs attach media cleanly (`1 media attached`).
+    /// - For plain shells (`is_agent == false`), paths are shell-escaped and space-separated.
+    pub fn paste_attachment_paths(&self, paths: &[String]) {
+        let valid: Vec<&str> = paths
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if valid.is_empty() {
+            return;
+        }
+        if self.is_agent {
+            for (idx, p) in valid.iter().enumerate() {
+                if idx > 0 {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                let payload = Self::format_paste_payload(p, true);
+                self.write_user_input(&payload);
+            }
+        } else {
+            let escaped: Vec<String> = valid
+                .iter()
+                .map(|p| crate::terminal::shell_escape_path_for_terminal(p))
+                .collect();
+            self.paste_text(&format!("{} ", escaped.join(" ")));
         }
     }
 
@@ -2236,6 +2275,10 @@ mod tests {
         sess.scroll_lines(2, 10, 5);
         assert_eq!(sess.term().lock().grid().display_offset(), 0);
         sess.paste_text("hello hive");
+        let bp = TerminalSession::format_paste_payload("/tmp/shot.png", true);
+        assert_eq!(bp, b"\x1b[200~/tmp/shot.png\x1b[201~");
+        let plain = TerminalSession::format_paste_payload("/tmp/shot.png", false);
+        assert_eq!(plain, b"/tmp/shot.png");
         sess.close();
     }
 

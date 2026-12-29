@@ -1,7 +1,10 @@
+use std::sync::Arc;
+
 use gpui::{
-    ClipboardItem, Context, CursorStyle, Focusable, FontStyle, FontWeight, HighlightStyle,
-    IntoElement, MouseButton, SharedString, StrikethroughStyle, StyledText, UnderlineStyle,
-    Window, anchored, canvas, deferred, div, img, point, prelude::*, px, relative,
+    AnyView, App, ClipboardItem, Context, CursorStyle, Focusable, FontStyle, FontWeight,
+    HighlightStyle, IntoElement, MouseButton, Render, RenderImage, SharedString,
+    StrikethroughStyle, StyledText, UnderlineStyle, Window, anchored, canvas, deferred, div, img,
+    point, prelude::*, px, relative,
 };
 
 use crate::code_editor::{CodeEditorView, MarkdownFormatAction};
@@ -11,13 +14,255 @@ use crate::fs_browser::{
 };
 use crate::icons::{UiIcon, agent_brand_icon, ui_icon, ui_tooltip};
 use crate::models::{DiffLineComment, DiffViewMode, diff_side_display_label};
+use crate::terminal::{TerminalAttachment, TerminalAttachmentKind};
 use crate::text_input::TextField;
 use crate::theme::ThemePalette;
 use crate::webview_host::open_external_url;
 use crate::workspace::{
-    DragSplitter, ModalState, TabKind, WorkspaceApp, format_relative_ts,
-    recent_member_turn_events,
+    CreatingWorktreeProject, DragSplitter, ModalState, RepoProvisionStage, TabKind, WorkspaceApp,
+    format_relative_ts, recent_member_turn_events,
 };
+
+fn format_bytes_compact(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn attachment_file_icon(ext: &str, kind: TerminalAttachmentKind) -> UiIcon {
+    if kind == TerminalAttachmentKind::Image {
+        return UiIcon::Image;
+    }
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" | "go" | "ts" | "tsx" | "js" | "jsx" | "py" | "swift" | "kt" | "java" | "c"
+        | "cpp" | "h" | "hpp" | "sh" | "zsh" | "bash" | "json" | "toml" | "yaml" | "yml"
+        | "xml" | "html" | "css" | "sql" | "vue" | "dart" => UiIcon::FileCode,
+        _ => UiIcon::FileText,
+    }
+}
+
+fn read_file_text_snippet(path: &str) -> Option<Vec<String>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; (meta.len() as usize).min(4096)];
+    let n = std::io::Read::read(&mut file, &mut buf).ok()?;
+    buf.truncate(n);
+    // Reject binary files containing NUL bytes.
+    if buf.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let lines: Vec<String> = text
+        .lines()
+        .take(8)
+        .map(|l| {
+            let trimmed: String = l.chars().take(64).collect();
+            if l.chars().count() > 64 {
+                format!("{trimmed}…")
+            } else {
+                trimmed
+            }
+        })
+        .collect();
+    if lines.is_empty() { None } else { Some(lines) }
+}
+
+struct AttachmentHoverPreview {
+    att: TerminalAttachment,
+    thumb: Option<(Arc<RenderImage>, u32, u32)>,
+    text_snippet: Option<Vec<String>>,
+    palette: ThemePalette,
+}
+
+impl Render for AttachmentHoverPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let size_str = format_bytes_compact(self.att.size_bytes);
+        let compact_path = crate::workspace::statusbar::compact_home_path(&self.att.path);
+
+        let mut card = div()
+            .w(px(276.0))
+            .p_2()
+            .rounded(px(8.0))
+            .bg(p.bg_elevated)
+            .border_1()
+            .border_color(p.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_1p5();
+
+        if self.att.kind == TerminalAttachmentKind::Image {
+            if let Some((ref render_img, orig_w, orig_h)) = self.thumb {
+                let (box_w, box_h) = if orig_w > 0 && orig_h > 0 {
+                    let scale = (256.0 / orig_w as f32).min(168.0 / orig_h as f32).min(1.0);
+                    (
+                        (orig_w as f32 * scale).max(48.0),
+                        (orig_h as f32 * scale).max(36.0),
+                    )
+                } else {
+                    (240.0, 140.0)
+                };
+                card = card.child(
+                    div()
+                        .w_full()
+                        .min_h(px(72.0))
+                        .max_h(px(176.0))
+                        .rounded(px(6.0))
+                        .bg(p.bg_canvas)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .p_1()
+                        .child(
+                            img(render_img.clone())
+                                .w(px(box_w))
+                                .h(px(box_h))
+                                .rounded(px(4.0)),
+                        ),
+                );
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(crate::theme::ui_px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .truncate()
+                                .child(self.att.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(crate::theme::ui_px(9.5))
+                                .text_color(p.text_muted)
+                                .flex_shrink_0()
+                                .child(format!("{orig_w}×{orig_h} · {size_str}")),
+                        ),
+                );
+            } else {
+                card = card.child(
+                    div()
+                        .text_size(crate::theme::ui_px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .truncate()
+                        .child(self.att.name.clone()),
+                );
+            }
+        } else {
+            card = card
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w_0()
+                                .flex_1()
+                                .child(ui_icon(
+                                    attachment_file_icon(&self.att.ext, self.att.kind),
+                                    13.0,
+                                    p.accent,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::ui_px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .truncate()
+                                        .child(self.att.name.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(crate::theme::ui_px(9.5))
+                                .text_color(p.text_muted)
+                                .flex_shrink_0()
+                                .child(size_str),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(SharedString::from("Menlo"))
+                        .text_size(crate::theme::ui_px(9.5))
+                        .text_color(p.text_muted)
+                        .truncate()
+                        .child(compact_path),
+                );
+            if let Some(ref lines) = self.text_snippet {
+                let mut code_box = div()
+                    .p_1p5()
+                    .rounded(px(5.0))
+                    .bg(p.bg_canvas)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap_0p5();
+                for l in lines {
+                    code_box = code_box.child(
+                        div()
+                            .font_family(SharedString::from("Menlo"))
+                            .text_size(crate::theme::ui_px(9.5))
+                            .text_color(p.text_secondary)
+                            .truncate()
+                            .child(l.clone()),
+                    );
+                }
+                card = card.child(code_box);
+            }
+        }
+
+        card.child(
+            div()
+                .text_size(crate::theme::ui_px(9.5))
+                .text_color(p.accent)
+                .child("点击在右侧分屏打开预览"),
+        )
+    }
+}
+
+fn attachment_hover_tooltip(
+    att: TerminalAttachment,
+    thumb: Option<(Arc<RenderImage>, u32, u32)>,
+    palette: ThemePalette,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_window, cx| {
+        let a = att.clone();
+        let t = thumb.clone();
+        let snippet = if a.kind == TerminalAttachmentKind::File {
+            read_file_text_snippet(&a.path)
+        } else {
+            None
+        };
+        cx.new(move |_| AttachmentHoverPreview {
+            att: a,
+            thumb: t,
+            text_snippet: snippet,
+            palette,
+        })
+        .into()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitDiffRow {
@@ -650,11 +895,22 @@ impl WorkspaceApp {
                 .when_some(find_bar, |this, bar| this.child(bar))
         } else {
             let header = self.render_pane_tab_header(false, false, window, cx);
-            let body: gpui::AnyElement = match primary_idx_opt {
-                None => self.render_welcome_canvas(cx).into_any_element(),
-                Some(primary_idx) => self
-                    .render_tab_body_at(primary_idx, "primary", true, cx)
-                    .into_any_element(),
+            let creating_opt = if self.active_session_id.is_empty() {
+                self.creating_project_for_root(&self.selected_project_root)
+                    .cloned()
+            } else {
+                None
+            };
+            let body: gpui::AnyElement = if let Some(creating) = creating_opt {
+                self.render_worktree_provisioning_canvas(&creating, cx)
+                    .into_any_element()
+            } else {
+                match primary_idx_opt {
+                    None => self.render_welcome_canvas(cx).into_any_element(),
+                    Some(primary_idx) => self
+                        .render_tab_body_at(primary_idx, "primary", true, cx)
+                        .into_any_element(),
+                }
             };
             div()
                 .relative()
@@ -680,180 +936,518 @@ impl WorkspaceApp {
         }
     }
 
-    fn render_pasted_images_popover(
+    fn render_worktree_provisioning_canvas(
         &self,
-        tab_id: u64,
-        images: &[String],
+        cp: &CreatingWorktreeProject,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> gpui::Div {
         let p = self.palette;
-        let mut list = div()
-            .id(SharedString::from(format!("pasted-img-scroll-{tab_id}")))
+        let total = cp.items.len().max(1);
+        let done_count = cp
+            .items
+            .iter()
+            .filter(|i| matches!(i.stage, RepoProvisionStage::Done))
+            .count();
+        let pct = if cp.finished && cp.error.is_none() {
+            1.0_f32
+        } else {
+            (done_count as f32 / total as f32).clamp(0.06, 1.0)
+        };
+        let has_err = cp.error.is_some();
+        let compact_root = crate::workspace::statusbar::compact_home_path(&cp.project_root);
+        let root_retry = cp.project_root.clone();
+        let root_dismiss = cp.project_root.clone();
+
+        let mut repo_list = div().flex().flex_col().gap_1p5();
+        for (ri, item) in cp.items.iter().enumerate() {
+            let (status_badge, status_color, row_border) = match &item.stage {
+                RepoProvisionStage::Done => ("✓ 已完成", p.success, p.border),
+                RepoProvisionStage::Running => ("⟳ 执行中", p.accent, p.accent),
+                RepoProvisionStage::Pending => ("○ 等待中", p.text_muted, p.border),
+                RepoProvisionStage::Failed(_) => ("✕ 失败", p.danger, p.danger),
+            };
+            let action_lbl = match item.action.as_str() {
+                "reference" => "关联原仓".to_string(),
+                "checkout" => format!("检出 {}", item.target_branch),
+                _ => {
+                    if item.base_ref.is_empty() {
+                        format!("新建 {}", item.target_branch)
+                    } else {
+                        format!("{} ← {}", item.target_branch, item.base_ref)
+                    }
+                }
+            };
+            repo_list = repo_list.child(
+                div()
+                    .id(("wt-prov-row", ri))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(7.0))
+                    .bg(p.bg_sidebar)
+                    .border_1()
+                    .border_color(row_border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(crate::theme::ui_px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .truncate()
+                                            .child(item.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(p.bg_elevated)
+                                            .font_family(SharedString::from("Menlo"))
+                                            .text_size(crate::theme::ui_px(10.0))
+                                            .text_color(p.text_secondary)
+                                            .truncate()
+                                            .child(action_lbl),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(crate::theme::ui_px(11.0))
+                                    .text_color(if matches!(item.stage, RepoProvisionStage::Failed(_)) {
+                                        p.danger
+                                    } else {
+                                        p.text_muted
+                                    })
+                                    .truncate()
+                                    .child(item.detail.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::theme::ui_px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(status_color)
+                            .flex_shrink_0()
+                            .child(status_badge),
+                    ),
+            );
+        }
+
+        let mut log_box = div()
+            .p_2p5()
+            .rounded(px(7.0))
+            .bg(p.term_bg)
+            .border_1()
+            .border_color(p.border)
             .flex()
             .flex_col()
-            .gap_1()
-            .max_h(px(260.0))
-            .overflow_y_scroll();
-
-        if images.is_empty() {
-            list = list.child(
+            .gap_0p5();
+        let tail_start = cp.logs.len().saturating_sub(6);
+        for line in &cp.logs[tail_start..] {
+            log_box = log_box.child(
                 div()
-                    .py_4()
-                    .px_2()
-                    .text_center()
-                    .text_size(crate::theme::ui_px(11.0))
-                    .text_color(p.text_muted)
-                    .child("暂无粘贴给此终端的图片\n截图后在终端按 ⌘V 或点击上方按钮即可粘贴"),
+                    .font_family(SharedString::from("Menlo"))
+                    .text_size(crate::theme::ui_px(10.5))
+                    .text_color(p.text_secondary)
+                    .truncate()
+                    .child(format!("› {line}")),
             );
-        } else {
-            for (idx, img_path) in images.iter().enumerate() {
-                let path_preview = img_path.clone();
-                let path_insert = img_path.clone();
-                let path_copy = img_path.clone();
-                let fname = std::path::Path::new(img_path)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| img_path.clone());
-                let exists = std::path::Path::new(img_path).is_file();
-                list = list.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_1p5()
-                        .px_2()
-                        .py_1p5()
-                        .rounded(px(6.0))
-                        .bg(p.bg_canvas)
-                        .border_1()
-                        .border_color(p.border)
-                        .hover(move |s| s.border_color(p.border_strong))
-                        .child(
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .size_full()
+            .p_6()
+            .bg(p.bg_canvas)
+            .child(
+                div()
+                    .id("wt-prov-card-scroll")
+                    .w(px(640.0))
+                    .max_w_full()
+                    .max_h_full()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .rounded(px(12.0))
+                    .bg(p.bg_elevated)
+                    .border_1()
+                    .border_color(if has_err { p.danger } else { p.border_strong })
+                    .shadow_md()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(ui_icon(
+                                        if has_err {
+                                            UiIcon::AlertTriangle
+                                        } else {
+                                            UiIcon::GitBranch
+                                        },
+                                        16.0,
+                                        if has_err { p.danger } else { p.accent },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(crate::theme::ui_px(15.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text_primary)
+                                            .truncate()
+                                            .child(if has_err {
+                                                format!("Worktree 项目创建失败 · {}", cp.project_name)
+                                            } else {
+                                                format!("正在初始化 Git Worktree · {}", cp.project_name)
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(if has_err { p.danger_bg } else { p.accent_bg })
+                                    .text_size(crate::theme::ui_px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if has_err { p.danger } else { p.accent })
+                                    .child(format!("{done_count} / {}", cp.items.len())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .text_size(crate::theme::ui_px(11.0))
+                            .text_color(p.text_muted)
+                            .child(format!("目录: {compact_root}"))
+                            .when(!cp.branch_label.is_empty(), |this| {
+                                this.child(format!("· 目标分支: {}", cp.branch_label))
+                            })
+                            .when(!has_err, |this| {
+                                this.child("· 完成后将自动进入项目并激活原生智能体终端")
+                            }),
+                    )
+                    // Progress bar
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.0))
+                            .rounded(px(3.0))
+                            .bg(p.bg_sidebar)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(pct))
+                                    .rounded(px(3.0))
+                                    .bg(if has_err { p.danger } else { p.accent }),
+                            ),
+                    )
+                    .child(repo_list)
+                    .child(log_box)
+                    .when_some(cp.error.clone(), |this, err| {
+                        this.child(
                             div()
-                                .id(("pasted-img-open", idx))
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .flex_1()
-                                .min_w_0()
-                                .cursor(CursorStyle::PointingHand)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |app, _, _, cx| {
-                                        app.pasted_images_popover_tab = None;
-                                        let path_obj = std::path::Path::new(&path_preview);
-                                        if let (Some(parent), Some(name)) = (
-                                            path_obj.parent().and_then(|d| d.to_str()),
-                                            path_obj.file_name().and_then(|n| n.to_str()),
-                                        ) {
-                                            app.open_file_from_terminal(
-                                                Some(tab_id),
-                                                parent.to_string(),
-                                                name.to_string(),
-                                                None,
-                                                true,
-                                                cx,
-                                            );
-                                        }
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child(ui_icon(
-                                    UiIcon::Image,
-                                    13.0,
-                                    if exists { p.accent } else { p.text_muted },
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_size(crate::theme::ui_px(11.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.text_primary)
-                                                .truncate()
-                                                .child(fname),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(crate::theme::ui_px(9.5))
-                                                .text_color(p.text_muted)
-                                                .truncate()
-                                                .child(
-                                                    crate::workspace::statusbar::compact_home_path(
-                                                        img_path,
-                                                    ),
-                                                ),
-                                        ),
-                                ),
+                                .p_2p5()
+                                .rounded(px(7.0))
+                                .bg(p.danger_bg)
+                                .border_1()
+                                .border_color(p.danger)
+                                .text_size(crate::theme::ui_px(11.5))
+                                .text_color(p.danger)
+                                .child(format!("错误详情（已自动回滚未完成目录与分支）: {err}")),
                         )
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1()
-                                .flex_shrink_0()
+                                .justify_end()
+                                .gap_2()
                                 .child(
                                     div()
-                                        .id(("pasted-img-insert", idx))
-                                        .px_1p5()
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .bg(p.bg_elevated)
+                                        .id("wt-prov-dismiss")
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(px(6.0))
+                                        .bg(p.bg_sidebar)
                                         .border_1()
-                                        .border_color(p.border)
-                                        .cursor(CursorStyle::PointingHand)
-                                        .tooltip(ui_tooltip("再次将路径插入终端", "", p))
-                                        .text_size(crate::theme::ui_px(10.0))
+                                        .border_color(p.border_strong)
+                                        .text_size(crate::theme::ui_px(12.0))
                                         .text_color(p.text_secondary)
-                                        .hover(move |s| s.bg(p.bg_hover).text_color(p.accent))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |app, _, _, cx| {
-                                                app.reinsert_pasted_image_into_tab(
-                                                    tab_id,
-                                                    &path_insert,
-                                                    cx,
-                                                );
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .child("插入"),
-                                )
-                                .child(
-                                    div()
-                                        .id(("pasted-img-copy", idx))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .w(px(20.0))
-                                        .h(px(20.0))
-                                        .rounded(px(4.0))
                                         .cursor(CursorStyle::PointingHand)
-                                        .tooltip(ui_tooltip("复制图片路径", "", p))
                                         .hover(move |s| s.bg(p.bg_hover))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |app, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    path_copy.clone(),
-                                                ));
-                                                app.set_toast("已复制图片路径", false, cx);
-                                                cx.stop_propagation();
+                                                app.dismiss_creating_worktree_project(
+                                                    &root_dismiss,
+                                                    cx,
+                                                );
                                             }),
                                         )
-                                        .child(ui_icon(UiIcon::Copy, 11.0, p.text_muted)),
+                                        .child("移除占位项目"),
+                                )
+                                .child(
+                                    div()
+                                        .id("wt-prov-retry")
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(px(6.0))
+                                        .bg(p.accent)
+                                        .text_size(crate::theme::ui_px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.bg_canvas)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |app, _, window, cx| {
+                                                app.retry_creating_worktree_project(
+                                                    &root_retry,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child("重新修改配置"),
                                 ),
-                        ),
-                );
-            }
+                        )
+                    }),
+            )
+    }
+
+    fn render_terminal_attachments_popover(
+        &self,
+        tab_id: u64,
+        attachments: &[TerminalAttachment],
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let p = self.palette;
+        let mut list = div()
+            .id(SharedString::from(format!("term-att-scroll-{tab_id}")))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(280.0))
+            .overflow_y_scroll();
+
+        for (idx, att) in attachments.iter().enumerate() {
+            let path_preview = att.path.clone();
+            let path_insert = att.path.clone();
+            let path_copy = att.path.clone();
+            let path_remove = att.path.clone();
+            let thumb = if att.kind == TerminalAttachmentKind::Image {
+                self.get_or_load_attachment_thumb(&att.path)
+            } else {
+                None
+            };
+            let thumb_for_tip = thumb.clone();
+            let att_for_tip = att.clone();
+            let size_label = format_bytes_compact(att.size_bytes);
+
+            let leading: gpui::AnyElement = if let Some((ref rimg, _, _)) = thumb {
+                img(rimg.clone())
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(4.0))
+                    .flex_shrink_0()
+                    .into_any_element()
+            } else {
+                div()
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(4.0))
+                    .bg(p.bg_elevated)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(ui_icon(
+                        attachment_file_icon(&att.ext, att.kind),
+                        13.0,
+                        p.accent,
+                    ))
+                    .into_any_element()
+            };
+
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(6.0))
+                    .bg(p.bg_canvas)
+                    .border_1()
+                    .border_color(p.border)
+                    .hover(move |s| s.border_color(p.border_strong))
+                    .child(
+                        div()
+                            .id(("term-att-open", idx))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_1()
+                            .min_w_0()
+                            .cursor(CursorStyle::PointingHand)
+                            .tooltip(attachment_hover_tooltip(att_for_tip, thumb_for_tip, p))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |app, _, _, cx| {
+                                    app.open_terminal_attachment_on_right(
+                                        tab_id,
+                                        &path_preview,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(leading)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(crate::theme::ui_px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .truncate()
+                                            .child(att.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(crate::theme::ui_px(9.5))
+                                            .text_color(p.text_muted)
+                                            .truncate()
+                                            .child(format!(
+                                                "{size_label} · {}",
+                                                crate::workspace::statusbar::compact_home_path(
+                                                    &att.path
+                                                )
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id(("term-att-insert", idx))
+                                    .px_1p5()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(p.bg_elevated)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .tooltip(ui_tooltip("再次附加到终端", "", p))
+                                    .text_size(crate::theme::ui_px(10.0))
+                                    .text_color(p.text_secondary)
+                                    .hover(move |s| s.bg(p.bg_hover).text_color(p.accent))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.reinsert_terminal_attachment_into_tab(
+                                                tab_id,
+                                                &path_insert,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("插入"),
+                            )
+                            .child(
+                                div()
+                                    .id(("term-att-copy", idx))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .tooltip(ui_tooltip("复制完整路径", "", p))
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                path_copy.clone(),
+                                            ));
+                                            app.set_toast("已复制附件路径", false, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(ui_icon(UiIcon::Copy, 11.0, p.text_muted)),
+                            )
+                            .child(
+                                div()
+                                    .id(("term-att-rm", idx))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .tooltip(ui_tooltip("从附件栏移除记录（不删磁盘文件）", "", p))
+                                    .hover(move |s| s.bg(p.danger_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.remove_terminal_attachment(
+                                                tab_id,
+                                                &path_remove,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(ui_icon(UiIcon::X, 10.0, p.text_muted)),
+                            ),
+                    ),
+            );
         }
 
         div()
-            .id(SharedString::from(format!("pasted-img-popover-{tab_id}")))
-            .w(px(300.0))
+            .id(SharedString::from(format!("term-att-popover-{tab_id}")))
+            .w(px(330.0))
             .p_2()
             .rounded(px(8.0))
             .bg(p.bg_elevated)
@@ -866,7 +1460,7 @@ impl WorkspaceApp {
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|app, _, _, cx| {
-                if app.pasted_images_popover_tab.take().is_some() {
+                if app.attachments_popover_tab.take().is_some() {
                     cx.notify();
                 }
             }))
@@ -881,28 +1475,13 @@ impl WorkspaceApp {
                             .text_size(crate::theme::ui_px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child(format!("终端粘贴图片 ({})", images.len())),
+                            .child(format!("已附加图片与文件 ({})", attachments.len())),
                     )
                     .child(
                         div()
-                            .id(SharedString::from(format!("pasted-img-grab-{tab_id}")))
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(p.accent_bg)
-                            .border_1()
-                            .border_color(p.accent)
-                            .cursor(CursorStyle::PointingHand)
                             .text_size(crate::theme::ui_px(10.0))
-                            .text_color(p.accent)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |app, _, _, cx| {
-                                    app.paste_clipboard_image_into_tab(tab_id, cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child("+ 粘贴剪贴板图片"),
+                            .text_color(p.text_muted)
+                            .child("悬停预览 · 点击右侧打开"),
                     ),
             )
             .child(list)
@@ -1234,37 +1813,117 @@ impl WorkspaceApp {
                 work_dir,
                 is_shell,
             } => {
-                let pasted_imgs = self
-                    .pasted_terminal_images
+                let attachments = self
+                    .terminal_attachments
                     .get(&tab_id)
                     .cloned()
                     .unwrap_or_default();
-                let pasted_count = pasted_imgs.len();
-                let popover_open = self.pasted_images_popover_tab == Some(tab_id);
+                let att_count = attachments.len();
+                let popover_open = self.attachments_popover_tab == Some(tab_id) && att_count > 0;
                 let compact_wd = crate::workspace::statusbar::compact_home_path(&work_dir);
 
-                let img_btn = div()
-                    .relative()
-                    .child(
+                // On-demand attachment strip: completely hidden when zero attachments exist!
+                let attachments_strip: Option<gpui::Div> = if att_count == 0 {
+                    None
+                } else {
+                    let mut strip = div().relative().flex().items_center().gap_1().mr_1();
+                    for (ai, att) in attachments.iter().take(2).enumerate() {
+                        let thumb = if att.kind == TerminalAttachmentKind::Image {
+                            self.get_or_load_attachment_thumb(&att.path)
+                        } else {
+                            None
+                        };
+                        let open_path = att.path.clone();
+                        let att_tip = att.clone();
+                        let thumb_tip = thumb.clone();
+                        let chip_label = if att.kind == TerminalAttachmentKind::Image {
+                            if att.name.starts_with("paste_") {
+                                format!("截图 {}", ai + 1)
+                            } else {
+                                att.name.clone()
+                            }
+                        } else {
+                            att.name.clone()
+                        };
+
+                        let icon_or_thumb: gpui::AnyElement =
+                            if let Some((ref rimg, _, _)) = thumb {
+                                img(rimg.clone())
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .rounded(px(2.5))
+                                    .flex_shrink_0()
+                                    .into_any_element()
+                            } else {
+                                ui_icon(
+                                    attachment_file_icon(&att.ext, att.kind),
+                                    11.5,
+                                    p.accent,
+                                )
+                                .into_any_element()
+                            };
+
+                        strip = strip.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "pane-att-chip-{pane_tag}-{tab_id}-{ai}"
+                                )))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .h(px(20.0))
+                                .max_w(px(116.0))
+                                .px_1p5()
+                                .rounded(px(4.0))
+                                .bg(p.bg_elevated)
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .cursor(CursorStyle::PointingHand)
+                                .tooltip(attachment_hover_tooltip(att_tip, thumb_tip, p))
+                                .hover(move |s| s.bg(p.bg_hover).border_color(p.accent))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |app, _, _, cx| {
+                                        app.open_terminal_attachment_on_right(
+                                            tab_id,
+                                            &open_path,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(icon_or_thumb)
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::ui_px(10.0))
+                                        .text_color(p.text_primary)
+                                        .truncate()
+                                        .child(chip_label),
+                                ),
+                        );
+                    }
+
+                    // Compact overflow/manage button (shows `+N` when >2 attachments, or `▾` for actions).
+                    strip = strip.child(
                         div()
                             .id(SharedString::from(format!(
-                                "pane-pasted-imgs-{pane_tag}-{tab_id}"
+                                "pane-att-more-{pane_tag}-{tab_id}"
                             )))
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_0p5()
                             .h(px(20.0))
-                            .px_1p5()
+                            .px_1()
                             .rounded(px(4.0))
                             .cursor(CursorStyle::PointingHand)
                             .tooltip(ui_tooltip(
-                                "查看粘贴给终端的图片",
-                                "终端按 ⌘V 可直接粘贴截图",
+                                "管理全部终端附件",
+                                format!("共 {att_count} 项 · 悬停预览 / 点击右侧打开"),
                                 p,
                             ))
                             .bg(if popover_open {
                                 p.bg_active
-                            } else if pasted_count > 0 {
+                            } else if att_count > 2 {
                                 p.accent_bg
                             } else {
                                 gpui::transparent_black()
@@ -1276,50 +1935,53 @@ impl WorkspaceApp {
                                     app.new_tab_menu_open = false;
                                     app.context_menu = None;
                                     app.terminal_link_popover = None;
-                                    if app.pasted_images_popover_tab == Some(tab_id) {
-                                        app.pasted_images_popover_tab = None;
+                                    if app.attachments_popover_tab == Some(tab_id) {
+                                        app.attachments_popover_tab = None;
                                     } else {
                                         app.webview_host.borrow_mut().hide();
-                                        app.pasted_images_popover_tab = Some(tab_id);
+                                        app.attachments_popover_tab = Some(tab_id);
                                     }
                                     cx.notify();
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child(ui_icon(
-                                UiIcon::Image,
-                                12.0,
-                                if pasted_count > 0 || popover_open {
-                                    p.accent
-                                } else {
-                                    p.text_muted
-                                },
-                            ))
-                            .when(pasted_count > 0, |this| {
+                            .when(att_count > 2, |this| {
                                 this.child(
                                     div()
                                         .text_size(crate::theme::ui_px(9.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(p.accent)
-                                        .child(format!("{pasted_count}")),
+                                        .child(format!("+{}", att_count - 2)),
                                 )
-                            }),
-                    )
-                    .when(popover_open, |this| {
-                        this.child(
+                            })
+                            .child(ui_icon(
+                                UiIcon::ChevronDown,
+                                10.5,
+                                if popover_open || att_count > 2 {
+                                    p.accent
+                                } else {
+                                    p.text_muted
+                                },
+                            )),
+                    );
+
+                    if popover_open {
+                        strip = strip.child(
                             deferred(
                                 anchored()
                                     .snap_to_window()
-                                    .offset(point(px(-240.0), px(24.0)))
-                                    .child(self.render_pasted_images_popover(
+                                    .offset(point(px(-260.0), px(24.0)))
+                                    .child(self.render_terminal_attachments_popover(
                                         tab_id,
-                                        &pasted_imgs,
+                                        &attachments,
                                         cx,
                                     )),
                             )
                             .with_priority(35),
-                        )
-                    });
+                        );
+                    }
+                    Some(strip)
+                };
 
                 let subheader = div()
                     .flex()
@@ -1368,7 +2030,7 @@ impl WorkspaceApp {
                             .items_center()
                             .gap_0p5()
                             .flex_shrink_0()
-                            .child(img_btn)
+                            .when_some(attachments_strip, |this, strip| this.child(strip))
                             .child(
                                 div()
                                     .id(SharedString::from(format!(
@@ -4217,7 +4879,7 @@ impl WorkspaceApp {
             || self.project_add_menu_open
             || self.context_menu.is_some()
             || self.terminal_link_popover.is_some()
-            || self.pasted_images_popover_tab.is_some()
+            || self.attachments_popover_tab.is_some()
             || self.find_bar_open
             || self.quota_popover_open
             || self.history_filter_dropdown_open;

@@ -11,7 +11,7 @@ use crate::models::{Member, NavRailMode, Session, partition_members_by_tier};
 use crate::text_input::{TextField, TextFieldEvent};
 use crate::theme::{ThemePalette, hex};
 use crate::workspace::{
-    ActivityCategory, ContextMenuKind, ModalState, TabKind, WorkspaceApp,
+    ActivityCategory, ContextMenuKind, ModalState, RepoProvisionStage, TabKind, WorkspaceApp,
 };
 
 #[derive(Default)]
@@ -583,11 +583,13 @@ impl WorkspaceApp {
             crate::agent_history::paths_refer_same_dir(&self.selected_project_root, &root_path);
         let is_project_focused = is_selected_project && self.left_focus_is_project;
         let is_collapsed = self.is_project_collapsed(&root_path) && query.is_empty();
-        let is_linked_wt = Path::new(&root_path)
-            .join(".git")
-            .symlink_metadata()
-            .map(|m| !m.is_dir())
-            .unwrap_or(false);
+        let creating_opt = self.creating_project_for_root(&root_path).cloned();
+        let is_linked_wt = creating_opt.is_some()
+            || Path::new(&root_path)
+                .join(".git")
+                .symlink_metadata()
+                .map(|m| !m.is_dir())
+                .unwrap_or(false);
         let badge_letters = project_badge_letters(&folder_name);
         let (badge_bg, badge_fg) = project_badge_colors(&root_path, p.is_dark);
 
@@ -739,6 +741,29 @@ impl WorkspaceApp {
                                     .flex_shrink_0()
                                     .child("WT"),
                             )
+                        })
+                        .when_some(creating_opt.as_ref(), |this, cp| {
+                            let done_cnt = cp
+                                .items
+                                .iter()
+                                .filter(|i| matches!(i.stage, RepoProvisionStage::Done))
+                                .count();
+                            let has_err = cp.error.is_some();
+                            this.child(
+                                div()
+                                    .px_1()
+                                    .rounded(px(3.0))
+                                    .bg(if has_err { p.danger_bg } else { p.accent_bg })
+                                    .text_color(if has_err { p.danger } else { p.accent })
+                                    .text_size(crate::theme::ui_px(9.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .flex_shrink_0()
+                                    .child(if has_err {
+                                        "失败".to_string()
+                                    } else {
+                                        format!("创建中 {done_cnt}/{}", cp.items.len())
+                                    }),
+                            )
                         }),
                 )
                 .child(
@@ -808,6 +833,44 @@ impl WorkspaceApp {
         }
 
         if proj_sessions.is_empty() {
+            if let Some(cp) = creating_opt {
+                let root_prov = root_path.clone();
+                let done_cnt = cp
+                    .items
+                    .iter()
+                    .filter(|i| matches!(i.stage, RepoProvisionStage::Done))
+                    .count();
+                let has_err = cp.error.is_some();
+                block = block.child(
+                    div()
+                        .id(("creating-proj-node", proj_idx))
+                        .ml_5()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .bg(if is_selected_project {
+                            p.bg_active
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .text_size(crate::theme::ui_px(11.0))
+                        .text_color(if has_err { p.danger } else { p.accent })
+                        .hover(move |s| s.bg(p.bg_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, _, cx| {
+                                app.select_project_root(root_prov.clone(), cx);
+                            }),
+                        )
+                        .child(if has_err {
+                            "✕ 创建失败 · 点击查看详情".to_string()
+                        } else {
+                            format!("⟳ 正在初始化 Worktree ({done_cnt}/{})…", cp.items.len())
+                        }),
+                );
+                return block;
+            }
             let root_empty = root_path.clone();
             block = block.child(
                 div()
@@ -2583,10 +2646,9 @@ impl WorkspaceApp {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |app, _, _, cx| {
-                                    if i < app.prefs.quick_commands.len() {
-                                        app.prefs.quick_commands.remove(i);
-                                        app.save_prefs();
-                                        cx.notify();
+                                    if let Some(qc) = app.prefs.quick_commands.get(i) {
+                                        let lbl = qc.label.clone();
+                                        app.open_confirm_delete_quick_command_modal(i, lbl, cx);
                                     }
                                     cx.stop_propagation();
                                 }),

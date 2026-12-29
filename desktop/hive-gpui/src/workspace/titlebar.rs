@@ -375,7 +375,7 @@ impl WorkspaceApp {
                             app.project_add_menu_open = false;
                             app.context_menu = None;
                             app.terminal_link_popover = None;
-                            app.pasted_images_popover_tab = None;
+                            app.attachments_popover_tab = None;
                             if app.new_tab_menu_open {
                                 app.webview_host.borrow_mut().hide();
                                 app.new_tab_search_input.update(cx, |f, cx| f.clear(cx));
@@ -1744,16 +1744,22 @@ impl WorkspaceApp {
                             "ctx-m-remove",
                             UiIcon::Trash,
                             if is_retired {
-                                "移除已退役记录"
+                                "移除已退役记录…"
                             } else {
-                                "退役并移除角色"
+                                "退役并移除角色…"
                             },
                             "",
                             p.danger,
                             p,
                             cx.listener(move |app, _, _, cx| {
                                 app.close_context_menu(cx);
-                                app.remove_member(&m_remove, cx);
+                                let sid = app.active_session_id.clone();
+                                app.open_confirm_remove_member_modal(
+                                    sid,
+                                    m_remove.clone(),
+                                    is_retired,
+                                    cx,
+                                );
                                 cx.stop_propagation();
                             }),
                         ));
@@ -1893,17 +1899,15 @@ impl WorkspaceApp {
                     .child(popover_menu_row(
                         "ctx-s-delete",
                         UiIcon::Trash,
-                        "删除 Session…",
+                        "删除会话…",
                         "",
                         p.danger,
                         p,
                         cx.listener(move |app, _, _, cx| {
                             app.close_context_menu(cx);
-                            app.open_modal(
-                                ModalState::ConfirmDeleteSession {
-                                    session_id: sid_del.clone(),
-                                    session_name: sname_del.clone(),
-                                },
+                            app.open_confirm_delete_session_modal(
+                                sid_del.clone(),
+                                sname_del.clone(),
                                 cx,
                             );
                             cx.stop_propagation();
@@ -1973,13 +1977,19 @@ impl WorkspaceApp {
                     .child(popover_menu_row(
                         "ctx-ma-close",
                         UiIcon::Trash,
-                        "关闭智能体会话",
+                        "移除智能体会话…",
                         "⌘W",
                         p.danger,
                         p,
                         cx.listener(move |app, _, _, cx| {
                             app.close_context_menu(cx);
-                            app.close_mounted_agent_tab(sid_close.clone(), tab_id, saved_idx, cx);
+                            app.open_confirm_close_mounted_agent_modal(
+                                sid_close.clone(),
+                                tab_id,
+                                saved_idx,
+                                title.clone(),
+                                cx,
+                            );
                             cx.stop_propagation();
                         }),
                     ));
@@ -2442,13 +2452,18 @@ impl WorkspaceApp {
                     .child(popover_menu_row(
                         "ctx-f-trash",
                         UiIcon::Trash,
-                        "移至废纸篓",
+                        "移至废纸篓…",
                         "",
                         p.danger,
                         p,
                         cx.listener(move |app, _, _, cx| {
                             app.close_context_menu(cx);
-                            app.move_fs_entry_to_trash(&rd_trash, &rp_trash, cx);
+                            app.open_confirm_trash_fs_entry_modal(
+                                rd_trash.clone(),
+                                rp_trash.clone(),
+                                is_dir,
+                                cx,
+                            );
                             cx.stop_propagation();
                         }),
                     ));

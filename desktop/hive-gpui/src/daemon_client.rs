@@ -15,7 +15,8 @@ use std::os::unix::net::UnixStream;
 use crate::models::{
     BoardPost, CreateSessionResult, CreateWorktreeProjectInput, CreateWorktreeProjectResult,
     GitCommitSummary, GitContext, GitFileStatus, Member, PlanThread, RepoBranchInfo, Session,
-    SessionStatus, StreamEvent, SubRepoSpec, TerminalWakeEvent, TurnEvent, WriteLease,
+    SessionStatus, StreamEvent, SubRepoSpec, TerminalWakeEvent, TurnEvent, WorktreeProgressEvent,
+    WriteLease,
 };
 
 #[derive(Debug, Serialize)]
@@ -373,6 +374,97 @@ impl DaemonClient {
         }
         let parsed: CreateWorktreeProjectResult =
             serde_json::from_slice(&out.stdout).context("解析 create-wt JSON 失败")?;
+        Ok(parsed)
+    }
+
+    /// Streams per-repository progress events via `hive project create-wt --progress-jsonl`
+    /// while executing the transactional Worktree project creation engine.
+    pub fn create_worktree_project_streaming<F>(
+        &self,
+        input: &CreateWorktreeProjectInput,
+        mut on_progress: F,
+    ) -> Result<CreateWorktreeProjectResult>
+    where
+        F: FnMut(WorktreeProgressEvent),
+    {
+        let hive_bin = locate_hive_binary().unwrap_or_else(|| PathBuf::from("hive"));
+        let payload = serde_json::to_vec(input).context("序列化 Worktree 计划失败")?;
+        let mut child = match Command::new(&hive_bin)
+            .args([
+                "project",
+                "create-wt",
+                "--json",
+                "--no-session",
+                "--progress-jsonl",
+                "--plan-json",
+                "-",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return self.create_worktree_project(input),
+        };
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&payload)?;
+        }
+
+        // Drain stdout concurrently on a helper thread so large JSON outputs never deadlock pipes.
+        let stdout_handle = child.stdout.take().map(|mut out| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut out, &mut buf);
+                buf
+            })
+        });
+
+        let mut raw_err_lines: Vec<String> = Vec::new();
+        if let Some(stderr) = child.stderr.take() {
+            let reader = BufReader::new(stderr);
+            for line_res in reader.lines() {
+                let Ok(line) = line_res else {
+                    break;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(ev) = serde_json::from_str::<WorktreeProgressEvent>(trimmed) {
+                    if !ev.phase.is_empty() {
+                        on_progress(ev);
+                        continue;
+                    }
+                }
+                raw_err_lines.push(trimmed.to_string());
+            }
+        }
+
+        let status = child.wait()?;
+        let stdout_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        if !status.success() {
+            let err_txt = raw_err_lines.join("\n");
+            // Older hive CLI without `--progress-jsonl`: fall back seamlessly.
+            if err_txt.contains("unknown flag") && err_txt.contains("progress-jsonl") {
+                return self.create_worktree_project(input);
+            }
+            return Err(anyhow!(
+                "{}",
+                if err_txt.is_empty() {
+                    format!("创建 Worktree 项目失败 (exit {status})")
+                } else {
+                    err_txt
+                }
+            ));
+        }
+
+        let parsed: CreateWorktreeProjectResult =
+            serde_json::from_slice(&stdout_bytes).context("解析 create-wt JSON 失败")?;
         Ok(parsed)
     }
 

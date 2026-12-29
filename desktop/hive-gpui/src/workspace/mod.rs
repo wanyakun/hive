@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Render, ScrollHandle,
-    SharedString, Window, div, point, prelude::*, px,
+    MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Render, RenderImage,
+    ScrollHandle, SharedString, Window, div, point, prelude::*, px,
 };
 
 use crate::agent_catalog::{agent_display_name, discover_all_agents, drivers_match};
@@ -42,11 +42,14 @@ use crate::models::{
     BoardPost, CreateProjectTabMode, CreateWorktreeProjectInput, DiffLineComment, DiffViewMode,
     GitContext, ListeningPort, Member, NavRailMode, ProjectGroup, QuickCommand, RepoWorktreePlan,
     SavedSessionTabs, SavedTabDescriptor, Session, SessionStatus, SettingsCategory, StreamEvent,
-    SubRepoSpec, TurnEvent, WorktreeBranchMode, WorktreeRepoRow, WriteLease, add_diff_line_comment,
-    format_diff_review_markdown, group_diff_comments_by_file, remove_diff_line_comment,
-    sort_members_for_display,
+    SubRepoSpec, TurnEvent, WorktreeBranchMode, WorktreeProgressEvent, WorktreeRepoRow, WriteLease,
+    add_diff_line_comment, format_diff_review_markdown, group_diff_comments_by_file,
+    remove_diff_line_comment, sort_members_for_display,
 };
-use crate::terminal::{TerminalLinkTarget, TerminalSession, TerminalView, TerminalViewEvent};
+use crate::terminal::{
+    TerminalAttachment, TerminalAttachmentKind, TerminalLinkTarget, TerminalSession, TerminalView,
+    TerminalViewEvent,
+};
 use crate::text_input::{TextField, TextFieldEvent};
 use crate::theme::{DesktopPrefs, MarkdownContentWidth, ThemeId, ThemePalette};
 use crate::webview_host::{
@@ -527,6 +530,255 @@ pub struct CreateProjectWorktreeState {
     pub error_note: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoProvisionStage {
+    Pending,
+    Running,
+    Done,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct RepoProvisionItem {
+    pub name: String,
+    #[allow(dead_code)]
+    pub source_path: String,
+    pub action: String,
+    pub base_ref: String,
+    pub target_branch: String,
+    pub stage: RepoProvisionStage,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatingWorktreeProject {
+    pub project_root: String,
+    pub project_name: String,
+    pub target_group_id: Option<String>,
+    pub branch_label: String,
+    pub init_submodules: bool,
+    pub link_shared: bool,
+    pub items: Vec<RepoProvisionItem>,
+    pub logs: Vec<String>,
+    pub finished: bool,
+    pub error: Option<String>,
+    pub retry_input: CreateWorktreeProjectInput,
+    pub retry_source_label: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkedWorktreeEntry {
+    pub name: String,
+    pub wt_dir: String,
+    pub main_repo_dir: String,
+    pub is_dirty: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectWorktreeDeleteInfo {
+    pub entries: Vec<LinkedWorktreeEntry>,
+    pub is_outer_container: bool,
+}
+
+impl ProjectWorktreeDeleteInfo {
+    pub fn has_worktrees(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    pub fn dirty_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.is_dirty).count()
+    }
+}
+
+/// Strictly parses a `.git` gitfile (`gitdir: .../worktrees/<name>`) inside `dir` and returns
+/// the canonical main repository root path. Main repositories (where `.git` is a directory) and
+/// non-worktree `.git` files return `None` so main repositories can NEVER be deleted by worktree cleanup.
+pub fn parse_linked_worktree_gitfile(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let content = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir_raw = content.trim().strip_prefix("gitdir:")?.trim();
+    if gitdir_raw.is_empty() {
+        return None;
+    }
+    let gitdir_path = if Path::new(gitdir_raw).is_absolute() {
+        PathBuf::from(gitdir_raw)
+    } else {
+        dir.join(gitdir_raw)
+    };
+    let canon_gitdir = std::fs::canonicalize(&gitdir_path).unwrap_or(gitdir_path);
+    // Linked worktree gitdir must live under `<common_git_dir>/worktrees/<entry>`.
+    let parent_worktrees = canon_gitdir.parent()?;
+    if parent_worktrees.file_name().and_then(|s| s.to_str()) != Some("worktrees") {
+        return None;
+    }
+    let common_git_dir = parent_worktrees.parent()?;
+    if common_git_dir.file_name().and_then(|s| s.to_str()) == Some(".git") {
+        common_git_dir.parent().map(Path::to_path_buf)
+    } else {
+        Some(common_git_dir.to_path_buf())
+    }
+}
+
+fn check_git_worktree_dirty(dir: &Path) -> bool {
+    std::process::Command::new("git")
+        .args(["-C", &dir.to_string_lossy(), "status", "--porcelain"])
+        .output()
+        .map(|out| out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Detects physical Linked Git Worktrees belonging to `project_root` (either single-repo worktree
+/// or child worktrees physically contained inside a multi-repo outer directory).
+/// Main Git repositories (`.git/` folder) and external referenced repos are strictly excluded.
+pub fn detect_project_linked_worktrees(project_root: &str) -> ProjectWorktreeDeleteInfo {
+    let root = std::fs::canonicalize(project_root).unwrap_or_else(|_| PathBuf::from(project_root));
+    if !root.is_dir() {
+        return ProjectWorktreeDeleteInfo::default();
+    }
+
+    // Case 1: Single-repo linked worktree directly at `project_root`.
+    if let Some(main_repo) = parse_linked_worktree_gitfile(&root) {
+        let name = root
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| project_root.to_string());
+        return ProjectWorktreeDeleteInfo {
+            entries: vec![LinkedWorktreeEntry {
+                name,
+                wt_dir: root.to_string_lossy().to_string(),
+                main_repo_dir: main_repo.to_string_lossy().to_string(),
+                is_dirty: check_git_worktree_dirty(&root),
+            }],
+            is_outer_container: false,
+        };
+    }
+
+    // If `project_root/.git` is a directory (standalone main repo), NEVER classify as worktree.
+    if root.join(".git").exists() {
+        return ProjectWorktreeDeleteInfo::default();
+    }
+
+    // Case 2: Multi-repo outer directory containing direct child linked worktrees.
+    let mut entries = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for ent in rd.flatten() {
+            let child = ent.path();
+            if !child.is_dir() {
+                continue;
+            }
+            if let Some(main_repo) = parse_linked_worktree_gitfile(&child) {
+                let name = child
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                entries.push(LinkedWorktreeEntry {
+                    name,
+                    wt_dir: child.to_string_lossy().to_string(),
+                    main_repo_dir: main_repo.to_string_lossy().to_string(),
+                    is_dirty: check_git_worktree_dirty(&child),
+                });
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    ProjectWorktreeDeleteInfo {
+        is_outer_container: !entries.is_empty(),
+        entries,
+    }
+}
+
+/// Safely removes verified Linked Git Worktree directories via `git worktree remove --force`
+/// + `git worktree prune`, and cleans up an empty multi-repo outer folder if nothing else remains.
+pub fn cleanup_linked_worktrees(
+    project_root: &str,
+    info: &ProjectWorktreeDeleteInfo,
+) -> (usize, Vec<String>) {
+    let mut removed = 0usize;
+    let mut errors = Vec::new();
+    for entry in &info.entries {
+        let wt_path = Path::new(&entry.wt_dir);
+        if !wt_path.exists() {
+            continue;
+        }
+        // Double-check physical safety right before deletion: MUST still be a linked worktree gitfile.
+        if parse_linked_worktree_gitfile(wt_path).is_none() {
+            errors.push(format!("跳过非工作树目录 {}", entry.name));
+            continue;
+        }
+        let git_ok = std::process::Command::new("git")
+            .args([
+                "-C",
+                &entry.main_repo_dir,
+                "worktree",
+                "remove",
+                "--force",
+                &entry.wt_dir,
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !git_ok && wt_path.exists() {
+            if let Err(err) = std::fs::remove_dir_all(wt_path) {
+                errors.push(format!("{}: {err}", entry.name));
+                continue;
+            }
+        }
+        let _ = std::process::Command::new("git")
+            .args(["-C", &entry.main_repo_dir, "worktree", "prune"])
+            .output();
+        removed += 1;
+    }
+
+    if info.is_outer_container {
+        let root = Path::new(project_root);
+        if root.is_dir() {
+            let mut only_junk = true;
+            if let Ok(rd) = std::fs::read_dir(root) {
+                for ent in rd.flatten() {
+                    let fname = ent.file_name().to_string_lossy().to_string();
+                    if fname != ".DS_Store" {
+                        only_junk = false;
+                        break;
+                    }
+                }
+            }
+            if only_junk {
+                let _ = std::fs::remove_dir_all(root);
+            }
+        }
+    }
+    (removed, errors)
+}
+
+/// Decodes a local image into a GPUI `RenderImage` (BGRA byte order) capped to 320x220
+/// for crisp low-memory thumbnail & hover preview rendering.
+pub fn load_attachment_thumbnail_bgra(path: &str) -> Option<(Arc<RenderImage>, u32, u32)> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() || bytes.len() > 25 * 1024 * 1024 {
+        return None;
+    }
+    let dyn_img = image::load_from_memory(&bytes).ok()?;
+    let orig_w = dyn_img.width();
+    let orig_h = dyn_img.height();
+    let thumb = if orig_w > 320 || orig_h > 220 {
+        dyn_img.thumbnail(320, 220)
+    } else {
+        dyn_img
+    };
+    let mut rgba = thumb.to_rgba8();
+    // GPUI 0.3 RenderImage expects BGRA pixel byte order.
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let frame = image::Frame::new(rgba);
+    let render_img = Arc::new(RenderImage::new(smallvec::smallvec![frame]));
+    Some((render_img, orig_w, orig_h))
+}
+
 pub enum ModalState {
     CommandPalette {
         query: Entity<TextField>,
@@ -535,6 +787,7 @@ pub enum ModalState {
     },
     CreateProject {
         import_dir: Option<String>,
+        target_group_id: Option<String>,
         name_input: Entity<TextField>,
         parent_dir_input: Entity<TextField>,
         init_git: bool,
@@ -564,10 +817,33 @@ pub enum ModalState {
     },
     ConfirmDeleteProject {
         repo_root: String,
+        clean_worktrees: bool,
+        wt_info: ProjectWorktreeDeleteInfo,
     },
     ConfirmDeleteProjectGroup {
         group_id: String,
         group_name: String,
+    },
+    ConfirmRemoveMember {
+        #[allow(dead_code)]
+        session_id: String,
+        member_name: String,
+        is_retired: bool,
+    },
+    ConfirmCloseMountedAgent {
+        session_id: String,
+        tab_id: Option<u64>,
+        saved_idx: usize,
+        title: String,
+    },
+    ConfirmTrashFsEntry {
+        root_dir: String,
+        rel_path: String,
+        is_dir: bool,
+    },
+    ConfirmDeleteQuickCommand {
+        index: usize,
+        label: String,
     },
     AddWorker {
         name_input: Entity<TextField>,
@@ -639,8 +915,10 @@ pub struct WorkspaceApp {
     pub show_hidden_projects: bool,
     pub context_menu: Option<ContextMenuState>,
     pub terminal_link_popover: Option<TerminalLinkPopoverState>,
-    pub pasted_terminal_images: HashMap<u64, Vec<String>>,
-    pub pasted_images_popover_tab: Option<u64>,
+    pub terminal_attachments: HashMap<u64, Vec<TerminalAttachment>>,
+    pub attachments_popover_tab: Option<u64>,
+    pub attachment_thumb_cache: RefCell<HashMap<String, Option<(Arc<RenderImage>, u32, u32)>>>,
+    pub creating_projects: HashMap<String, CreatingWorktreeProject>,
 
     // Daemon & collaboration state
     pub daemon_online: bool,
@@ -988,8 +1266,10 @@ impl WorkspaceApp {
             show_hidden_projects: false,
             context_menu: None,
             terminal_link_popover: None,
-            pasted_terminal_images: HashMap::new(),
-            pasted_images_popover_tab: None,
+            terminal_attachments: HashMap::new(),
+            attachments_popover_tab: None,
+            attachment_thumb_cache: RefCell::new(HashMap::new()),
+            creating_projects: HashMap::new(),
             daemon_online: false,
             sessions: Vec::new(),
             collapsed_home_group: false,
@@ -1975,6 +2255,15 @@ impl WorkspaceApp {
         }
     }
 
+    pub fn creating_project_for_root(&self, root: &str) -> Option<&CreatingWorktreeProject> {
+        if root.trim().is_empty() {
+            return None;
+        }
+        self.creating_projects
+            .values()
+            .find(|cp| paths_refer_same_dir(&cp.project_root, root))
+    }
+
     pub fn select_project_root(&mut self, root: String, cx: &mut Context<Self>) {
         let norm = std::fs::canonicalize(&root)
             .unwrap_or_else(|_| PathBuf::from(&root))
@@ -1986,6 +2275,18 @@ impl WorkspaceApp {
         self.active_sub_repo_dir = None;
         self.collapsed_projects
             .retain(|p| !paths_refer_same_dir(p, &norm));
+        if self.creating_project_for_root(&norm).is_some() {
+            if let Some(prev) = self.sub_stop.take() {
+                prev.store(true, Ordering::Release);
+            }
+            self.active_session_id.clear();
+            self.active_member_name.clear();
+            self.plan_focused = false;
+            self.clear_session_scoped_review_state(cx);
+            self.session_status = None;
+            cx.notify();
+            return;
+        }
         // If current session does not belong to this project, switch to this project's active session
         // if one exists, or clear stale session state from the previously selected project.
         let current_belongs = self
@@ -2784,7 +3085,7 @@ impl WorkspaceApp {
                     if this.terminal_link_popover.take().is_some() {
                         dismissed = true;
                     }
-                    if this.pasted_images_popover_tab.take().is_some() {
+                    if this.attachments_popover_tab.take().is_some() {
                         dismissed = true;
                     }
                     if this.new_tab_menu_open {
@@ -2821,7 +3122,7 @@ impl WorkspaceApp {
                     this.new_tab_menu_open = false;
                     this.project_add_menu_open = false;
                     this.context_menu = None;
-                    this.pasted_images_popover_tab = None;
+                    this.attachments_popover_tab = None;
                     this.terminal_link_popover = Some(TerminalLinkPopoverState {
                         source_term_tab_id,
                         work_dir: work_dir.clone(),
@@ -2845,19 +3146,40 @@ impl WorkspaceApp {
                         cx,
                     );
                 }
-                TerminalViewEvent::ImagePasted { path } => {
+                TerminalViewEvent::AttachmentsAdded { items } => {
                     if let Some(tid) = source_term_tab_id {
-                        let list = this.pasted_terminal_images.entry(tid).or_default();
-                        list.retain(|p| p != path);
-                        list.insert(0, path.clone());
-                        if list.len() > 24 {
-                            list.truncate(24);
+                        {
+                            let list = this.terminal_attachments.entry(tid).or_default();
+                            for att in items {
+                                list.retain(|existing| existing.path != att.path);
+                                list.insert(0, att.clone());
+                            }
+                            if list.len() > 24 {
+                                list.truncate(24);
+                            }
                         }
-                        let fname = Path::new(path)
-                            .file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| path.clone());
-                        this.set_toast(format!("已粘贴图片至终端: {fname}"), false, cx);
+                        for att in items {
+                            if att.kind == TerminalAttachmentKind::Image {
+                                let _ = this.get_or_load_attachment_thumb(&att.path);
+                            }
+                        }
+                        if items.len() == 1 {
+                            let label = match items[0].kind {
+                                TerminalAttachmentKind::Image => "图片",
+                                TerminalAttachmentKind::File => "文件",
+                            };
+                            this.set_toast(
+                                format!("已附加{label}至终端: {}", items[0].name),
+                                false,
+                                cx,
+                            );
+                        } else if items.len() > 1 {
+                            this.set_toast(
+                                format!("已附加 {} 个文件/图片至终端", items.len()),
+                                false,
+                                cx,
+                            );
+                        }
                     }
                 }
             }
@@ -5733,51 +6055,74 @@ impl WorkspaceApp {
         self.open_shell_tab(source_work_dir, None, window, cx);
     }
 
-    /// Reads an image from the macOS system clipboard, saves it under `~/.hive/pasted-images/`,
-    /// pastes its escaped path into the target live terminal, and records it in `pasted_terminal_images`.
-    pub fn paste_clipboard_image_into_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let key = self.active_tab_key();
-        let target_sess = self
-            .session_tabs
-            .get(&key)
-            .and_then(|set| set.tabs.iter().find(|t| t.id == tab_id))
-            .and_then(|tab| match &tab.kind {
-                TabKind::AgentCli {
-                    terminal: Some(tv), ..
-                }
-                | TabKind::Shell { terminal: tv, .. } => Some(tv.read(cx).session().clone()),
-                _ => None,
-            });
-        let Some(sess) = target_sess else {
-            self.set_toast("当前标签页未连接活动终端", true, cx);
+    pub fn get_or_load_attachment_thumb(
+        &self,
+        abs_path: &str,
+    ) -> Option<(Arc<RenderImage>, u32, u32)> {
+        if let Some(cached) = self.attachment_thumb_cache.borrow().get(abs_path) {
+            return cached.clone();
+        }
+        let loaded = load_attachment_thumbnail_bgra(abs_path);
+        let mut cache = self.attachment_thumb_cache.borrow_mut();
+        if cache.len() >= 48 {
+            cache.clear();
+        }
+        cache.insert(abs_path.to_string(), loaded.clone());
+        loaded
+    }
+
+    pub fn open_terminal_attachment_on_right(
+        &mut self,
+        tab_id: u64,
+        abs_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.attachments_popover_tab = None;
+        let path_obj = Path::new(abs_path);
+        if !path_obj.exists() {
+            self.set_toast("附件文件已不存在于磁盘", true, cx);
             return;
-        };
-        if let Some(saved) = crate::terminal::try_save_clipboard_image_to_disk() {
-            let path_str = saved.to_string_lossy().to_string();
-            let escaped = crate::terminal::shell_escape_path_for_terminal(&path_str);
-            sess.paste_text(&format!("{escaped} "));
-            let list = self.pasted_terminal_images.entry(tab_id).or_default();
-            list.retain(|p| p != &path_str);
-            list.insert(0, path_str.clone());
-            if list.len() > 24 {
-                list.truncate(24);
-            }
-            let fname = Path::new(&path_str)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or(path_str);
-            self.set_toast(format!("已从剪贴板粘贴图片: {fname}"), false, cx);
-            cx.notify();
-        } else {
-            self.set_toast("系统剪贴板中未检测到图片，截图后按 ⌘V 即可粘贴", false, cx);
+        }
+        if let (Some(parent), Some(name)) = (
+            path_obj.parent().and_then(|d| d.to_str()),
+            path_obj.file_name().and_then(|n| n.to_str()),
+        ) {
+            self.open_file_from_terminal(
+                Some(tab_id),
+                parent.to_string(),
+                name.to_string(),
+                None,
+                true,
+                cx,
+            );
         }
     }
 
-    /// Inserts an already-recorded image path back into the specified terminal tab.
-    pub fn reinsert_pasted_image_into_tab(
+    pub fn remove_terminal_attachment(
         &mut self,
         tab_id: u64,
-        image_path: &str,
+        abs_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut empty_now = false;
+        if let Some(list) = self.terminal_attachments.get_mut(&tab_id) {
+            list.retain(|a| a.path != abs_path);
+            empty_now = list.is_empty();
+        }
+        if empty_now {
+            self.terminal_attachments.remove(&tab_id);
+            if self.attachments_popover_tab == Some(tab_id) {
+                self.attachments_popover_tab = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Inserts an already-recorded image or file path back into the specified terminal tab.
+    pub fn reinsert_terminal_attachment_into_tab(
+        &mut self,
+        tab_id: u64,
+        attachment_path: &str,
         cx: &mut Context<Self>,
     ) {
         let key = self.active_tab_key();
@@ -5793,11 +6138,10 @@ impl WorkspaceApp {
                 _ => None,
             });
         if let Some(sess) = target_sess {
-            let escaped = crate::terminal::shell_escape_path_for_terminal(image_path);
-            sess.paste_text(&format!("{escaped} "));
-            self.pasted_images_popover_tab = None;
+            sess.paste_attachment_paths(&[attachment_path.to_string()]);
+            self.attachments_popover_tab = None;
             self.pending_focus_active_pane = true;
-            self.set_toast("已重新插入图片路径到终端", false, cx);
+            self.set_toast("已重新附加到终端", false, cx);
             cx.notify();
         }
     }
@@ -6287,9 +6631,9 @@ impl WorkspaceApp {
             self.hibernated_tabs.remove(&rid);
             self.hibernated_snapshots.remove(&rid);
             self.last_tab_activity.remove(&rid);
-            self.pasted_terminal_images.remove(&rid);
-            if self.pasted_images_popover_tab == Some(rid) {
-                self.pasted_images_popover_tab = None;
+            self.terminal_attachments.remove(&rid);
+            if self.attachments_popover_tab == Some(rid) {
+                self.attachments_popover_tab = None;
             }
         }
         // Destroy wry Child WebView immediately if zero Web/PDF tabs remain across all sessions!
@@ -6601,9 +6945,11 @@ impl WorkspaceApp {
             status_note: String::new(),
             error_note: String::new(),
         };
+        let target_group_id = self.pending_project_target_group_id.take();
         self.open_modal(
             ModalState::CreateProject {
                 import_dir: Some(dir.clone()),
+                target_group_id,
                 name_input,
                 parent_dir_input,
                 init_git: false,
@@ -6623,14 +6969,26 @@ impl WorkspaceApp {
         selected_sub_repos: Vec<SubRepoSpec>,
         cx: &mut Context<Self>,
     ) {
+        let gid = self.pending_project_target_group_id.take();
+        self.finalize_add_project_in_group(path, custom_alias, selected_sub_repos, gid, cx);
+    }
+
+    pub fn finalize_add_project_in_group(
+        &mut self,
+        path: String,
+        custom_alias: Option<String>,
+        selected_sub_repos: Vec<SubRepoSpec>,
+        target_group_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let norm = std::fs::canonicalize(&path)
             .unwrap_or_else(|_| PathBuf::from(&path))
             .to_string_lossy()
             .to_string();
-        if !self.prefs.pinned_projects.contains(&norm) {
+        if !self.prefs.pinned_projects.iter().any(|p| paths_refer_same_dir(p, &norm)) {
             self.prefs.pinned_projects.push(norm.clone());
         }
-        self.prefs.hidden_projects.retain(|h| h != &norm);
+        self.prefs.hidden_projects.retain(|h| !paths_refer_same_dir(h, &norm));
         if let Some(alias) = custom_alias {
             let trimmed = alias.trim();
             let raw_name = Path::new(&norm)
@@ -6654,7 +7012,8 @@ impl WorkspaceApp {
         self.selected_project_root = norm.clone();
         self.collapsed_projects
             .retain(|p| !paths_refer_same_dir(p, &norm));
-        if let Some(gid) = self.pending_project_target_group_id.take() {
+        let resolved_gid = target_group_id.or_else(|| self.pending_project_target_group_id.take());
+        if let Some(gid) = resolved_gid {
             if let Some(g) = self.prefs.project_groups.iter_mut().find(|g| g.id == gid) {
                 g.collapsed = false;
             }
@@ -6698,7 +7057,9 @@ impl WorkspaceApp {
                     .map(|m| m.name.clone())
                     .unwrap_or(default_drv);
                 self.select_session(sid.clone(), cx);
+                self.left_focus_is_project = false;
                 self.pending_auto_launch = Some((sid, first_member));
+                self.pending_focus_active_pane = true;
                 let suffix = if selected_sub_repos.is_empty() {
                     String::new()
                 } else {
@@ -6717,6 +7078,26 @@ impl WorkspaceApp {
             }
         }
         cx.notify();
+    }
+
+    pub fn count_session_open_terminals(&self, session_id: &str, cx: &Context<Self>) -> usize {
+        let mut count = 0usize;
+        if let Some(set) = self.session_tabs.get(session_id) {
+            for tab in &set.tabs {
+                match &tab.kind {
+                    TabKind::Shell { terminal: tv, .. }
+                    | TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    } => {
+                        if tv.read(cx).session().is_alive() {
+                            count += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        count
     }
 
     pub fn count_project_open_terminals(&self, repo_root: &str, cx: &Context<Self>) -> usize {
@@ -6756,12 +7137,21 @@ impl WorkspaceApp {
         count
     }
 
-    pub fn confirm_remove_project(&mut self, repo_root: &str, cx: &mut Context<Self>) {
+    pub fn confirm_remove_project(
+        &mut self,
+        repo_root: &str,
+        clean_worktrees: bool,
+        wt_info: &ProjectWorktreeDeleteInfo,
+        cx: &mut Context<Self>,
+    ) {
         let norm = std::fs::canonicalize(repo_root)
             .unwrap_or_else(|_| PathBuf::from(repo_root))
             .to_string_lossy()
             .to_string();
         let proj_name = self.project_display_name(&norm);
+
+        self.creating_projects
+            .retain(|k, v| !paths_refer_same_dir(k, &norm) && !paths_refer_same_dir(&v.project_root, &norm));
 
         let matching_sids: Vec<String> = self
             .sessions
@@ -6791,23 +7181,20 @@ impl WorkspaceApp {
                     self.pinned_tab_ids.remove(&tab.id);
                     self.hibernated_tabs.remove(&tab.id);
                     self.last_tab_activity.remove(&tab.id);
+                    self.terminal_attachments.remove(&tab.id);
                 }
             }
             self.prefs.session_tabs.remove(sid);
-            // 2. Delete Hive session record in hived (never touches user's disk project folder!).
+            // 2. Delete Hive session record in hived.
             let _ = self.daemon.delete_session(sid);
         }
 
-        // 3. Remove project references from prefs (pinned, groups, aliases, hidden).
-        let is_same = |p: &str| {
-            std::fs::canonicalize(p)
-                .unwrap_or_else(|_| PathBuf::from(p))
-                .to_string_lossy()
-                == norm
-        };
+        // 3. Remove project references from prefs (pinned, groups, aliases, hidden, sub_dirs).
+        let is_same = |p: &str| paths_refer_same_dir(p, &norm);
         self.prefs.pinned_projects.retain(|p| !is_same(p));
         self.prefs.hidden_projects.retain(|p| !is_same(p));
         self.prefs.project_aliases.retain(|k, _| !is_same(k));
+        self.prefs.project_sub_dirs.retain(|k, _| !is_same(k));
         for g in &mut self.prefs.project_groups {
             g.projects.retain(|p| !is_same(p));
         }
@@ -6825,6 +7212,48 @@ impl WorkspaceApp {
             self.webview_host.borrow_mut().destroy();
         }
         self.save_prefs();
+
+        // 4. Optional local Linked Git Worktree cleanup (never deletes main `.git/` repositories).
+        if clean_worktrees && wt_info.has_worktrees() {
+            let root_for_clean = norm.clone();
+            let info_for_clean = wt_info.clone();
+            let name_for_toast = proj_name.clone();
+            self.refresh_all(cx);
+            self.set_toast(
+                format!("已移除项目 {proj_name}，正在后台清理本地 Worktree 目录..."),
+                false,
+                cx,
+            );
+            cx.spawn(async move |this, cx| {
+                let (removed, errs) = cx
+                    .background_executor()
+                    .spawn(async move { cleanup_linked_worktrees(&root_for_clean, &info_for_clean) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if errs.is_empty() {
+                        app.set_toast(
+                            format!("已移除项目 {name_for_toast} 并清理 {removed} 个本地 Worktree"),
+                            false,
+                            cx,
+                        );
+                    } else {
+                        app.set_toast(
+                            format!(
+                                "已移除项目 {name_for_toast}（已清理 {removed} 个，部分异常: {}）",
+                                errs.join("; ")
+                            ),
+                            true,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
         self.refresh_all(cx);
         self.set_toast(format!("已从 Hive 移除项目 {proj_name}"), false, cx);
         cx.notify();
@@ -7326,6 +7755,7 @@ impl WorkspaceApp {
         self.open_modal(
             ModalState::CreateProject {
                 import_dir: None,
+                target_group_id: target_group_id.clone(),
                 name_input,
                 parent_dir_input,
                 init_git: false,
@@ -7558,7 +7988,10 @@ impl WorkspaceApp {
         .detach();
     }
 
-    /// Asynchronously creates a single-repo or multi-repo Git Worktree project from the modal state.
+    /// Validates the Worktree modal, immediately closes the modal and inserts the new project
+    /// into the sidebar (assigned to target_group_id if initiated from a project group), streams
+    /// live per-repo progress in the center workspace pane, and automatically enters the newly
+    /// created project's native Agent CLI terminal upon completion.
     pub fn submit_worktree_project_from_modal(
         &mut self,
         project_name: String,
@@ -7587,8 +8020,33 @@ impl WorkspaceApp {
             return;
         }
 
-        let input = match &mut self.modal {
-            Some(ModalState::CreateProject { wt, .. }) => {
+        let norm_parent = std::fs::canonicalize(&parent)
+            .unwrap_or_else(|_| PathBuf::from(&parent));
+        let planned_path = norm_parent.join(&name);
+        if planned_path.exists() {
+            let non_empty = !planned_path.is_dir()
+                || std::fs::read_dir(&planned_path)
+                    .map(|mut rd| rd.next().is_some())
+                    .unwrap_or(true);
+            if non_empty {
+                if let Some(ModalState::CreateProject { wt, .. }) = &mut self.modal {
+                    wt.error_note = format!(
+                        "目标目录已存在且非空: {}",
+                        planned_path.to_string_lossy()
+                    );
+                }
+                cx.notify();
+                return;
+            }
+        }
+        let planned_root = planned_path.to_string_lossy().to_string();
+
+        let (input, target_group_id, branch_label, items, source_label) = match &mut self.modal {
+            Some(ModalState::CreateProject {
+                target_group_id,
+                wt,
+                ..
+            }) => {
                 if wt.creating {
                     return;
                 }
@@ -7618,67 +8076,339 @@ impl WorkspaceApp {
                     WorktreeBranchMode::NewBranch => "new_branch",
                     WorktreeBranchMode::CheckoutExisting => "checkout",
                 };
-                let repos: Vec<RepoWorktreePlan> = selected_rows
-                    .into_iter()
-                    .map(|r| {
-                        let action = if !r.info.is_git || r.reference_only {
-                            "reference".to_string()
-                        } else {
-                            action_str.to_string()
-                        };
-                        RepoWorktreePlan {
-                            name: r.info.name.clone(),
-                            source_path: r.info.source_path.clone(),
-                            action,
-                            base_ref: r.base_ref.trim().to_string(),
-                            target_branch: target_branch.clone(),
-                        }
-                    })
-                    .collect();
+                let mut repos: Vec<RepoWorktreePlan> = Vec::with_capacity(selected_rows.len());
+                let mut prov_items: Vec<RepoProvisionItem> =
+                    Vec::with_capacity(selected_rows.len());
+                for r in selected_rows {
+                    let action = if !r.info.is_git || r.reference_only {
+                        "reference".to_string()
+                    } else {
+                        action_str.to_string()
+                    };
+                    let base_ref = r.base_ref.trim().to_string();
+                    repos.push(RepoWorktreePlan {
+                        name: r.info.name.clone(),
+                        source_path: r.info.source_path.clone(),
+                        action: action.clone(),
+                        base_ref: base_ref.clone(),
+                        target_branch: target_branch.clone(),
+                    });
+                    let init_detail = if action == "reference" {
+                        "等待关联原目录".to_string()
+                    } else if action == "checkout" {
+                        format!("等待检出分支 {target_branch}")
+                    } else if base_ref.is_empty() {
+                        format!("等待基于当前分支创建 {target_branch}")
+                    } else {
+                        format!("等待基于 {base_ref} 创建 {target_branch}")
+                    };
+                    prov_items.push(RepoProvisionItem {
+                        name: r.info.name.clone(),
+                        source_path: r.info.source_path.clone(),
+                        action,
+                        base_ref,
+                        target_branch: target_branch.clone(),
+                        stage: RepoProvisionStage::Pending,
+                        detail: init_detail,
+                    });
+                }
 
-                wt.creating = true;
-                wt.error_note.clear();
-                wt.status_note = format!("正在创建 Worktree 项目 {name}...");
-                CreateWorktreeProjectInput {
+                let gid = target_group_id
+                    .clone()
+                    .or_else(|| self.pending_project_target_group_id.clone());
+                let inp = CreateWorktreeProjectInput {
                     project_name: name.clone(),
-                    parent_dir: parent,
+                    parent_dir: norm_parent.to_string_lossy().to_string(),
                     repos,
                     init_submodules: wt.init_submodules,
                     link_shared: wt.link_shared,
                     shared_dirs: Vec::new(),
-                }
+                };
+                (
+                    inp,
+                    gid,
+                    target_branch,
+                    prov_items,
+                    wt.source_label.clone(),
+                )
             }
             _ => return,
         };
+
+        // Immediately close the modal and register the project in the sidebar & target group!
+        self.modal = None;
+        self.pending_project_target_group_id = None;
+        if !self
+            .prefs
+            .pinned_projects
+            .iter()
+            .any(|p| paths_refer_same_dir(p, &planned_root))
+        {
+            self.prefs.pinned_projects.push(planned_root.clone());
+        }
+        self.prefs
+            .hidden_projects
+            .retain(|h| !paths_refer_same_dir(h, &planned_root));
+        if let Some(ref gid) = target_group_id {
+            if let Some(g) = self.prefs.project_groups.iter_mut().find(|g| g.id == *gid) {
+                g.collapsed = false;
+            }
+            self.assign_project_to_group(&planned_root, Some(gid), cx);
+        }
+        self.collapsed_projects
+            .retain(|p| !paths_refer_same_dir(p, &planned_root));
+        self.save_prefs();
+
+        // Focus the newly creating project so the center stage renders the live progress view.
+        if let Some(prev) = self.sub_stop.take() {
+            prev.store(true, Ordering::Release);
+        }
+        self.selected_project_root = planned_root.clone();
+        self.left_focus_is_project = true;
+        self.active_session_id.clear();
+        self.active_member_name.clear();
+        self.plan_focused = false;
+        self.clear_session_scoped_review_state(cx);
+        self.session_status = None;
+
+        self.creating_projects.insert(
+            planned_root.clone(),
+            CreatingWorktreeProject {
+                project_root: planned_root.clone(),
+                project_name: name.clone(),
+                target_group_id: target_group_id.clone(),
+                branch_label,
+                init_submodules: input.init_submodules,
+                link_shared: input.link_shared,
+                items,
+                logs: vec![format!("开始创建 Git Worktree 项目 {name}...")],
+                finished: false,
+                error: None,
+                retry_input: input.clone(),
+                retry_source_label: source_label,
+            },
+        );
         cx.notify();
 
         let daemon = self.daemon.clone();
+        let events_buf: Arc<parking_lot::Mutex<Vec<WorktreeProgressEvent>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let events_bg = events_buf.clone();
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let done_bg = done_flag.clone();
+        let result_slot: Arc<
+            parking_lot::Mutex<Option<anyhow::Result<crate::models::CreateWorktreeProjectResult>>>,
+        > = Arc::new(parking_lot::Mutex::new(None));
+        let result_bg = result_slot.clone();
+
+        cx.background_executor()
+            .spawn(async move {
+                let res = daemon.create_worktree_project_streaming(&input, |ev| {
+                    events_bg.lock().push(ev);
+                });
+                *result_bg.lock() = Some(res);
+                done_bg.store(true, Ordering::Release);
+            })
+            .detach();
+
+        let planned_key = planned_root.clone();
+        let target_gid_done = target_group_id.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { daemon.create_worktree_project(&input) })
-                .await;
-            let _ = this.update(cx, |app, cx| match res {
-                Ok(created) => {
-                    app.close_modal(cx);
-                    app.finalize_add_project(
-                        created.project_root,
-                        None,
-                        created.sub_repos,
-                        cx,
-                    );
+            loop {
+                let batch: Vec<WorktreeProgressEvent> = {
+                    let mut guard = events_buf.lock();
+                    std::mem::take(&mut *guard)
+                };
+                if !batch.is_empty() {
+                    let key_ref = planned_key.clone();
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(cp) = app.creating_projects.get_mut(&key_ref) {
+                            for ev in batch {
+                                if !ev.message.trim().is_empty() {
+                                    cp.logs.push(ev.message.clone());
+                                    if cp.logs.len() > 80 {
+                                        let drain_n = cp.logs.len() - 80;
+                                        cp.logs.drain(..drain_n);
+                                    }
+                                }
+                                let idx_opt = if ev.repo_index >= 0 {
+                                    Some(ev.repo_index as usize)
+                                } else {
+                                    None
+                                };
+                                match ev.phase.as_str() {
+                                    "repo_start" => {
+                                        if let Some(idx) = idx_opt {
+                                            if let Some(it) = cp.items.get_mut(idx) {
+                                                it.stage = RepoProvisionStage::Running;
+                                                it.detail = ev.message.clone();
+                                            }
+                                        }
+                                    }
+                                    "submodules" | "link_shared" => {
+                                        if let Some(idx) = idx_opt {
+                                            if let Some(it) = cp.items.get_mut(idx) {
+                                                it.stage = RepoProvisionStage::Running;
+                                                it.detail = ev.message.clone();
+                                            }
+                                        }
+                                    }
+                                    "repo_done" => {
+                                        if let Some(idx) = idx_opt {
+                                            if let Some(it) = cp.items.get_mut(idx) {
+                                                it.stage = RepoProvisionStage::Done;
+                                                if !ev.branch.is_empty() {
+                                                    it.target_branch = ev.branch.clone();
+                                                }
+                                                it.detail = ev.message.clone();
+                                            }
+                                        }
+                                    }
+                                    "rollback" => {
+                                        if let Some(idx) = idx_opt {
+                                            if let Some(it) = cp.items.get_mut(idx) {
+                                                it.stage =
+                                                    RepoProvisionStage::Failed(ev.message.clone());
+                                                it.detail = ev.message.clone();
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            cx.notify();
+                        }
+                    });
                 }
-                Err(err) => {
-                    if let Some(ModalState::CreateProject { wt, .. }) = &mut app.modal {
-                        wt.creating = false;
-                        wt.status_note.clear();
-                        wt.error_note = format!("创建失败（已自动回滚）: {err}");
+
+                if done_flag.load(Ordering::Acquire) {
+                    let final_res = result_slot.lock().take();
+                    if let Some(res) = final_res {
+                        let key_ref = planned_key.clone();
+                        let gid_ref = target_gid_done.clone();
+                        let _ = this.update(cx, |app, cx| match res {
+                            Ok(created) => {
+                                app.creating_projects.remove(&key_ref);
+                                // Align any symlink canonicalization difference between planned and actual path.
+                                if created.project_root != key_ref {
+                                    for p in &mut app.prefs.pinned_projects {
+                                        if *p == key_ref {
+                                            *p = created.project_root.clone();
+                                        }
+                                    }
+                                    for g in &mut app.prefs.project_groups {
+                                        for p in &mut g.projects {
+                                            if *p == key_ref {
+                                                *p = created.project_root.clone();
+                                            }
+                                        }
+                                    }
+                                }
+                                app.finalize_add_project_in_group(
+                                    created.project_root,
+                                    None,
+                                    created.sub_repos,
+                                    gid_ref,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                let err_msg = err.to_string();
+                                if let Some(cp) = app.creating_projects.get_mut(&key_ref) {
+                                    cp.finished = true;
+                                    cp.error = Some(err_msg.clone());
+                                    for it in &mut cp.items {
+                                        if matches!(it.stage, RepoProvisionStage::Running) {
+                                            it.stage = RepoProvisionStage::Failed(err_msg.clone());
+                                        }
+                                    }
+                                    cp.logs.push(format!("创建失败（已自动回滚）: {err_msg}"));
+                                }
+                                app.set_toast(format!("Worktree 创建失败: {err_msg}"), true, cx);
+                                cx.notify();
+                            }
+                        });
                     }
-                    cx.notify();
+                    break;
                 }
-            });
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(35))
+                    .await;
+            }
         })
         .detach();
+    }
+
+    /// Removes a failed Worktree provisioning placeholder from the sidebar and workspace.
+    pub fn dismiss_creating_worktree_project(&mut self, root: &str, cx: &mut Context<Self>) {
+        self.creating_projects
+            .retain(|k, v| !paths_refer_same_dir(k, root) && !paths_refer_same_dir(&v.project_root, root));
+        self.prefs
+            .pinned_projects
+            .retain(|p| !paths_refer_same_dir(p, root));
+        for g in &mut self.prefs.project_groups {
+            g.projects.retain(|p| !paths_refer_same_dir(p, root));
+        }
+        if paths_refer_same_dir(&self.selected_project_root, root) {
+            self.selected_project_root.clear();
+        }
+        self.save_prefs();
+        cx.notify();
+    }
+
+    /// Re-opens the CreateProject Worktree modal prefilled with the previous failed plan so the
+    /// user can adjust parameters and retry without re-selecting every repository.
+    pub fn retry_creating_worktree_project(
+        &mut self,
+        root: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cp) = self.creating_project_for_root(root).cloned() else {
+            return;
+        };
+        self.dismiss_creating_worktree_project(root, cx);
+        self.open_create_project_modal_for_group(cp.target_group_id.clone(), window, cx);
+        let dirs: Vec<String> = cp
+            .retry_input
+            .repos
+            .iter()
+            .map(|r| r.source_path.clone())
+            .collect();
+        let branch_mode = if cp
+            .retry_input
+            .repos
+            .iter()
+            .any(|r| r.action == "checkout")
+        {
+            WorktreeBranchMode::CheckoutExisting
+        } else {
+            WorktreeBranchMode::NewBranch
+        };
+        if let Some(ModalState::CreateProject {
+            name_input,
+            parent_dir_input,
+            wt,
+            ..
+        }) = &mut self.modal
+        {
+            name_input.update(cx, |f, cx| f.set_text(cp.project_name.clone(), cx));
+            parent_dir_input.update(cx, |f, cx| f.set_text(cp.retry_input.parent_dir.clone(), cx));
+            wt.tab_mode = CreateProjectTabMode::Worktree;
+            wt.branch_mode = branch_mode;
+            wt.init_submodules = cp.init_submodules;
+            wt.link_shared = cp.link_shared;
+            wt.target_branch_input
+                .update(cx, |f, cx| f.set_text(cp.branch_label.clone(), cx));
+            if let Some(err) = cp.error {
+                wt.error_note = format!("上次尝试失败: {err}");
+            }
+        }
+        if !dirs.is_empty() {
+            self.load_worktree_sources_into_modal(dirs, cp.retry_source_label, false, false, cx);
+        }
+        cx.notify();
     }
 
     pub fn open_rename_project_modal(
@@ -7733,7 +8463,96 @@ impl WorkspaceApp {
         repo_root: String,
         cx: &mut Context<Self>,
     ) {
-        self.open_modal(ModalState::ConfirmDeleteProject { repo_root }, cx);
+        let wt_info = detect_project_linked_worktrees(&repo_root);
+        self.open_modal(
+            ModalState::ConfirmDeleteProject {
+                repo_root,
+                clean_worktrees: false,
+                wt_info,
+            },
+            cx,
+        );
+    }
+
+    pub fn open_confirm_delete_session_modal(
+        &mut self,
+        session_id: String,
+        session_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_modal(
+            ModalState::ConfirmDeleteSession {
+                session_id,
+                session_name,
+            },
+            cx,
+        );
+    }
+
+    pub fn open_confirm_remove_member_modal(
+        &mut self,
+        session_id: String,
+        member_name: String,
+        is_retired: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if member_name == "coord" {
+            self.set_toast("@coord 受保护不可移除", true, cx);
+            return;
+        }
+        self.open_modal(
+            ModalState::ConfirmRemoveMember {
+                session_id,
+                member_name,
+                is_retired,
+            },
+            cx,
+        );
+    }
+
+    pub fn open_confirm_close_mounted_agent_modal(
+        &mut self,
+        session_id: String,
+        tab_id: Option<u64>,
+        saved_idx: usize,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_modal(
+            ModalState::ConfirmCloseMountedAgent {
+                session_id,
+                tab_id,
+                saved_idx,
+                title,
+            },
+            cx,
+        );
+    }
+
+    pub fn open_confirm_trash_fs_entry_modal(
+        &mut self,
+        root_dir: String,
+        rel_path: String,
+        is_dir: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_modal(
+            ModalState::ConfirmTrashFsEntry {
+                root_dir,
+                rel_path,
+                is_dir,
+            },
+            cx,
+        );
+    }
+
+    pub fn open_confirm_delete_quick_command_modal(
+        &mut self,
+        index: usize,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_modal(ModalState::ConfirmDeleteQuickCommand { index, label }, cx);
     }
 
     pub fn open_confirm_delete_project_group_modal(
@@ -8524,7 +9343,7 @@ impl Render for WorkspaceApp {
             || self.project_add_menu_open
             || self.context_menu.is_some()
             || self.terminal_link_popover.is_some()
-            || self.pasted_images_popover_tab.is_some()
+            || self.attachments_popover_tab.is_some()
             || self.find_bar_open
             || self.quota_popover_open
             || self.history_filter_dropdown_open;
@@ -10700,5 +11519,97 @@ mod tests {
         assert!(truncated.ends_with('…'));
         assert_eq!(truncated.chars().count(), 49); // 48 chars + ellipsis
         assert_eq!(resolve_board_post_title("", "   \n  ", "PROGRESS"), "[PROGRESS]");
+    }
+
+    #[test]
+    fn test_detect_project_linked_worktrees_protects_main_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("main-app");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "Tester"],
+        ] {
+            let st = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&main_repo)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        std::fs::write(main_repo.join("README.md"), "hi\n").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-m", "init"]] {
+            let st = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&main_repo)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        // Main repo (.git directory) must NEVER be detected as deletable linked worktree!
+        let main_info = detect_project_linked_worktrees(main_repo.to_str().unwrap());
+        assert!(!main_info.has_worktrees());
+
+        // Single-repo linked worktree must be detected cleanly.
+        let single_wt = tmp.path().join("single-wt");
+        let st = std::process::Command::new("git")
+            .args([
+                "-C",
+                main_repo.to_str().unwrap(),
+                "worktree",
+                "add",
+                "-b",
+                "feat/single",
+                single_wt.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let single_info = detect_project_linked_worktrees(single_wt.to_str().unwrap());
+        assert_eq!(single_info.entries.len(), 1);
+        assert!(!single_info.is_outer_container);
+        assert!(!single_info.entries[0].is_dirty);
+
+        // Multi-repo outer folder containing one linked worktree + one plain main repo:
+        // ONLY the linked worktree is listed; the main repo folder is strictly excluded.
+        let multi_dir = tmp.path().join("multi-ws");
+        std::fs::create_dir_all(&multi_dir).unwrap();
+        let child_wt = multi_dir.join("app-wt");
+        let st2 = std::process::Command::new("git")
+            .args([
+                "-C",
+                main_repo.to_str().unwrap(),
+                "worktree",
+                "add",
+                "-b",
+                "feat/multi",
+                child_wt.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st2.success());
+        std::fs::write(child_wt.join("dirty.txt"), "uncommitted\n").unwrap();
+
+        let child_main = multi_dir.join("nested-main");
+        std::fs::create_dir_all(&child_main).unwrap();
+        let _ = std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(&child_main)
+            .status();
+
+        let multi_info = detect_project_linked_worktrees(multi_dir.to_str().unwrap());
+        assert!(multi_info.is_outer_container);
+        assert_eq!(multi_info.entries.len(), 1);
+        assert_eq!(multi_info.entries[0].name, "app-wt");
+        assert!(multi_info.entries[0].is_dirty);
+
+        // Cleanup removes only linked worktree and preserves nested-main (non-empty outer dir kept).
+        let (removed, errs) = cleanup_linked_worktrees(multi_dir.to_str().unwrap(), &multi_info);
+        assert_eq!(removed, 1);
+        assert!(errs.is_empty());
+        assert!(!child_wt.exists());
+        assert!(child_main.exists());
     }
 }

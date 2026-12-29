@@ -85,6 +85,7 @@ func newProjectCreateWorktreeCmd() *cobra.Command {
 		linkShared     bool
 		planJSONPath   string
 		noSession      bool
+		progressJSONL  bool
 	)
 
 	cmd := &cobra.Command{
@@ -170,7 +171,16 @@ func newProjectCreateWorktreeCmd() *cobra.Command {
 				}
 			}
 
-			res, err := worktree.CreateWorktreeProject(input)
+			var progressFn func(worktree.WorktreeProgressEvent)
+			if progressJSONL {
+				progressFn = func(ev worktree.WorktreeProgressEvent) {
+					if b, merr := json.Marshal(ev); merr == nil {
+						fmt.Fprintln(os.Stderr, string(b))
+					}
+				}
+			}
+
+			res, err := worktree.CreateWorktreeProjectWithProgress(input, progressFn)
 			if err != nil {
 				return err
 			}
@@ -216,5 +226,6 @@ func newProjectCreateWorktreeCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&linkShared, "link-shared", false, "软链复用主仓依赖目录 (.venv / node_modules)")
 	cmd.Flags().StringVar(&planJSONPath, "plan-json", "", "从 JSON 文件或 '-' (stdin) 读取完整 CreateWorktreeProjectInput")
 	cmd.Flags().BoolVar(&noSession, "no-session", false, "仅创建 Worktree 项目，不自动注册默认会话")
+	cmd.Flags().BoolVar(&progressJSONL, "progress-jsonl", false, "向 stderr 实时流式输出 JSONL 逐仓创建进度事件")
 	return cmd
 }

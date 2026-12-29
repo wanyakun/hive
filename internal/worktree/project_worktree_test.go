@@ -242,18 +242,24 @@ func TestCreateWorktreeProject_OccupiedBranchAndTransactionalRollback(t *testing
 		t.Fatalf("expected derived branch main-wt, got %q", got)
 	}
 
-	// 2. Transactional rollback when second repo fails (invalid branch name).
+	// 2. Transactional rollback when second repo fails (invalid branch name), verifying streaming progress events.
 	rollbackDir := filepath.Join(outParent, "should-rollback")
-	_, err = CreateWorktreeProject(CreateWorktreeProjectInput{
+	var rollbackPhases []string
+	_, err = CreateWorktreeProjectWithProgress(CreateWorktreeProjectInput{
 		ProjectName: "should-rollback",
 		ParentDir:   outParent,
 		Repos: []RepoWorktreePlan{
 			{Name: "repo-a", SourcePath: repoA, Action: "new_branch", BaseRef: "main", TargetBranch: "feat/good"},
 			{Name: "repo-b", SourcePath: repoB, Action: "new_branch", BaseRef: "main", TargetBranch: "bad..branch//name"},
 		},
+	}, func(ev WorktreeProgressEvent) {
+		rollbackPhases = append(rollbackPhases, ev.Phase)
 	})
 	if err == nil {
 		t.Fatal("expected error when second repo has invalid branch name")
+	}
+	if !slices.Contains(rollbackPhases, "prepare") || !slices.Contains(rollbackPhases, "repo_start") || !slices.Contains(rollbackPhases, "repo_done") || !slices.Contains(rollbackPhases, "rollback") {
+		t.Fatalf("expected prepare/repo_start/repo_done/rollback progress events, got %v", rollbackPhases)
 	}
 	if _, statErr := os.Stat(rollbackDir); !os.IsNotExist(statErr) {
 		t.Fatalf("expected failed project dir %s to be rolled back and removed", rollbackDir)
@@ -261,5 +267,34 @@ func TestCreateWorktreeProject_OccupiedBranchAndTransactionalRollback(t *testing
 	// Newly created branch `feat/good` on repoA must also have been rolled back.
 	if _, verErr := runGit(repoA, "rev-parse", "--verify", "--quiet", "refs/heads/feat/good"); verErr == nil {
 		t.Fatal("expected newly created branch feat/good on repoA to be cleaned up on rollback")
+	}
+}
+
+func TestCreateWorktreeProjectWithProgress_SuccessEventsOrder(t *testing.T) {
+	tmp := t.TempDir()
+	repoA := filepath.Join(tmp, "svc-a")
+	repoB := filepath.Join(tmp, "svc-b")
+	initTestRepoWithBranch(t, repoA, "main")
+	initTestRepoWithBranch(t, repoB, "main")
+
+	var events []WorktreeProgressEvent
+	_, err := CreateWorktreeProjectWithProgress(CreateWorktreeProjectInput{
+		ProjectName: "progress-ok",
+		ParentDir:   filepath.Join(tmp, "ws"),
+		Repos: []RepoWorktreePlan{
+			{Name: "svc-a", SourcePath: repoA, Action: "new_branch", BaseRef: "main", TargetBranch: "feat/stream"},
+			{Name: "svc-b", SourcePath: repoB, Action: "reference"},
+		},
+	}, func(ev WorktreeProgressEvent) {
+		events = append(events, ev)
+	})
+	if err != nil {
+		t.Fatalf("CreateWorktreeProjectWithProgress failed: %v", err)
+	}
+	if len(events) < 6 {
+		t.Fatalf("expected at least 6 progress events, got %d: %+v", len(events), events)
+	}
+	if events[0].Phase != "prepare" || events[len(events)-1].Phase != "complete" {
+		t.Fatalf("expected prepare -> ... -> complete, got first=%+v last=%+v", events[0], events[len(events)-1])
 	}
 }

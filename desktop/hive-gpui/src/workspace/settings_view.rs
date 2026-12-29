@@ -2516,10 +2516,11 @@ impl WorkspaceApp {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |app, _, _, cx| {
-                                            if i < app.prefs.quick_commands.len() {
-                                                app.prefs.quick_commands.remove(i);
-                                                app.save_prefs();
-                                                cx.notify();
+                                            if let Some(qc) = app.prefs.quick_commands.get(i) {
+                                                let lbl = qc.label.clone();
+                                                app.open_confirm_delete_quick_command_modal(
+                                                    i, lbl, cx,
+                                                );
                                             }
                                         }),
                                     )

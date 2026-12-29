@@ -9,7 +9,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::agent_catalog::collect_all_cli_search_dirs;
@@ -20,6 +20,81 @@ const FRAME_RESIZE: u8 = 0x02;
 const FRAME_KILL: u8 = 0x03;
 const FRAME_STDOUT: u8 = 0x11;
 const FRAME_EXITED: u8 = 0x12;
+
+const DEC_MODE_BRACKETED_PASTE: u32 = 1 << 0; // ?2004h/l
+const DEC_MODE_ALT_SCREEN: u32 = 1 << 1; // ?1049h/l, ?1047h/l, ?47h/l
+const DEC_MODE_MOUSE_1000: u32 = 1 << 2; // ?1000h/l
+const DEC_MODE_MOUSE_1002: u32 = 1 << 3; // ?1002h/l
+const DEC_MODE_MOUSE_1003: u32 = 1 << 4; // ?1003h/l
+const DEC_MODE_SGR_MOUSE: u32 = 1 << 5; // ?1006h/l
+
+fn scan_dec_private_modes(chunk: &[u8], modes: &AtomicU32) {
+    let mut i = 0;
+    let len = chunk.len();
+    while i + 4 < len {
+        if chunk[i] == 0x1b && chunk[i + 1] == b'[' && chunk[i + 2] == b'?' {
+            let mut j = i + 3;
+            while j < len && (chunk[j].is_ascii_digit() || chunk[j] == b';') {
+                j += 1;
+            }
+            if j < len && j > i + 3 && (chunk[j] == b'h' || chunk[j] == b'l') {
+                let enable = chunk[j] == b'h';
+                let mut set_mask = 0u32;
+                let mut clear_mask = 0u32;
+                for part in chunk[i + 3..j].split(|&b| b == b';') {
+                    let bit = match part {
+                        b"2004" => DEC_MODE_BRACKETED_PASTE,
+                        b"1049" | b"1047" | b"47" => DEC_MODE_ALT_SCREEN,
+                        b"1000" => DEC_MODE_MOUSE_1000,
+                        b"1002" => DEC_MODE_MOUSE_1002,
+                        b"1003" => DEC_MODE_MOUSE_1003,
+                        b"1006" => DEC_MODE_SGR_MOUSE,
+                        _ => 0,
+                    };
+                    if bit != 0 {
+                        if enable {
+                            set_mask |= bit;
+                        } else {
+                            clear_mask |= bit;
+                        }
+                    }
+                }
+                if set_mask != 0 {
+                    modes.fetch_or(set_mask, Ordering::AcqRel);
+                }
+                if clear_mask != 0 {
+                    modes.fetch_and(!clear_mask, Ordering::AcqRel);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn build_dec_mode_preamble(bits: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    if bits & DEC_MODE_ALT_SCREEN != 0 {
+        out.extend_from_slice(b"\x1b[?1049h");
+    }
+    if bits & DEC_MODE_MOUSE_1000 != 0 {
+        out.extend_from_slice(b"\x1b[?1000h");
+    }
+    if bits & DEC_MODE_MOUSE_1002 != 0 {
+        out.extend_from_slice(b"\x1b[?1002h");
+    }
+    if bits & DEC_MODE_MOUSE_1003 != 0 {
+        out.extend_from_slice(b"\x1b[?1003h");
+    }
+    if bits & DEC_MODE_SGR_MOUSE != 0 {
+        out.extend_from_slice(b"\x1b[?1006h");
+    }
+    if bits & DEC_MODE_BRACKETED_PASTE != 0 {
+        out.extend_from_slice(b"\x1b[?2004h");
+    }
+    out
+}
 
 static NEXT_PTY_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -93,6 +168,7 @@ struct HostedPty {
     ring_buf: Mutex<VecDeque<u8>>,
     subscribers: Mutex<Vec<(u64, UnixStream)>>,
     alive: AtomicBool,
+    dec_modes: AtomicU32,
     cols: AtomicU16,
     rows: AtomicU16,
 }
@@ -305,6 +381,7 @@ fn spawn_hosted_entry(
         ring_buf: Mutex::new(VecDeque::with_capacity(64 * 1024)),
         subscribers: Mutex::new(Vec::new()),
         alive: AtomicBool::new(true),
+        dec_modes: AtomicU32::new(0),
         cols: AtomicU16::new(cols),
         rows: AtomicU16::new(rows),
     });
@@ -320,6 +397,7 @@ fn spawn_hosted_entry(
                 Ok(0) => break,
                 Ok(n) => {
                     let chunk = &buf[..n];
+                    scan_dec_private_modes(chunk, &entry_bg.dec_modes);
                     {
                         let mut ring = entry_bg.ring_buf.lock();
                         if chunk.len() >= REPLAY_RING_CAPACITY {
@@ -543,7 +621,10 @@ fn handle_client_connection(state: Arc<HostState>, stream: UnixStream) {
             let replay: Vec<u8> = {
                 let ring = entry.ring_buf.lock();
                 let mut subs = entry.subscribers.lock();
-                let snap: Vec<u8> = ring.iter().copied().collect();
+                let preamble = build_dec_mode_preamble(entry.dec_modes.load(Ordering::Acquire));
+                let mut snap = Vec::with_capacity(preamble.len() + ring.len());
+                snap.extend_from_slice(&preamble);
+                snap.extend(ring.iter().copied());
                 if alive {
                     subs.push((sub_id, sub_stream));
                 }
@@ -823,5 +904,32 @@ pub fn kill_all_hosted_ptys(hive_home: &Path) {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         let _ = reader.read_line(&mut line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dec_private_mode_tracking_and_preamble() {
+        let modes = AtomicU32::new(0);
+        scan_dec_private_modes(b"hello\x1b[?1049;1000;1006;2004hworld", &modes);
+        let bits = modes.load(Ordering::Acquire);
+        assert_ne!(bits & DEC_MODE_ALT_SCREEN, 0);
+        assert_ne!(bits & DEC_MODE_MOUSE_1000, 0);
+        assert_ne!(bits & DEC_MODE_SGR_MOUSE, 0);
+        assert_ne!(bits & DEC_MODE_BRACKETED_PASTE, 0);
+
+        let pre = build_dec_mode_preamble(bits);
+        assert!(pre.windows(8).any(|w| w == b"\x1b[?2004h"));
+        assert!(pre.windows(8).any(|w| w == b"\x1b[?1049h"));
+        assert!(pre.windows(8).any(|w| w == b"\x1b[?1006h"));
+
+        scan_dec_private_modes(b"\x1b[?2004l\x1b[?1000l", &modes);
+        let after = modes.load(Ordering::Acquire);
+        assert_eq!(after & DEC_MODE_BRACKETED_PASTE, 0);
+        assert_eq!(after & DEC_MODE_MOUSE_1000, 0);
+        assert_ne!(after & DEC_MODE_ALT_SCREEN, 0);
     }
 }

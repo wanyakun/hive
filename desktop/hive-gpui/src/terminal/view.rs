@@ -27,6 +27,61 @@ const DEFAULT_TERM_LINE_HEIGHT: f32 = 1.25;
 const TERM_PADDING_X: f32 = 10.0;
 const TERM_PADDING_Y: f32 = 8.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalAttachmentKind {
+    Image,
+    File,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalAttachment {
+    pub path: String,
+    pub name: String,
+    pub ext: String,
+    pub kind: TerminalAttachmentKind,
+    pub size_bytes: u64,
+}
+
+impl TerminalAttachment {
+    pub fn is_image_ext(ext: &str) -> bool {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "ico" | "tiff" | "tif"
+        )
+    }
+
+    pub fn from_path(path: &std::path::Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let path_str = canon.to_string_lossy().to_string();
+        let name = canon
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| path_str.clone());
+        let ext = canon
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let kind = if Self::is_image_ext(&ext) {
+            TerminalAttachmentKind::Image
+        } else {
+            TerminalAttachmentKind::File
+        };
+        Some(Self {
+            path: path_str,
+            name,
+            ext,
+            kind,
+            size_bytes: meta.len(),
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum TerminalViewEvent {
     Focused,
@@ -40,8 +95,8 @@ pub enum TerminalViewEvent {
         target: TerminalLinkTarget,
         open_external: bool,
     },
-    ImagePasted {
-        path: String,
+    AttachmentsAdded {
+        items: Vec<TerminalAttachment>,
     },
 }
 
@@ -386,19 +441,51 @@ impl TerminalView {
     }
 
     pub fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        // 1. Prefer copied local files from Finder / file managers (`public.file-url` / `NSFilenamesPboardType`),
+        // because Finder also puts a bare filename without directory into `public.utf8-plain-text`.
+        let file_paths = read_clipboard_file_paths();
+        if !file_paths.is_empty() {
+            let mut path_strs = Vec::new();
+            let mut atts = Vec::new();
+            for p in &file_paths {
+                if p.exists() {
+                    path_strs.push(p.to_string_lossy().to_string());
+                    if let Some(att) = TerminalAttachment::from_path(p) {
+                        atts.push(att);
+                    }
+                }
+            }
+            if !path_strs.is_empty() {
+                self.session.paste_attachment_paths(&path_strs);
+                if !atts.is_empty() {
+                    cx.emit(TerminalViewEvent::AttachmentsAdded { items: atts });
+                }
+                cx.notify();
+                return;
+            }
+        }
+
+        // 2. Plain text paste (if it is itself a single existing local file/image path, attach it too).
         if let Some(text) = read_clipboard_text_robust(cx) {
-            self.session.paste_text(&text);
-            if let Some(img_path) = extract_pasted_image_path(&text) {
-                cx.emit(TerminalViewEvent::ImagePasted { path: img_path });
+            if let Some(att) = extract_pasted_attachment_path(&text) {
+                self.session
+                    .paste_attachment_paths(std::slice::from_ref(&att.path));
+                cx.emit(TerminalViewEvent::AttachmentsAdded { items: vec![att] });
+            } else {
+                self.session.paste_text(&text);
             }
             cx.notify();
             return;
         }
+
+        // 3. Raw screenshot / bitmap image on clipboard -> persist as PNG and attach cleanly.
         if let Some(saved) = try_save_clipboard_image_to_disk() {
             let path_str = saved.to_string_lossy().to_string();
-            let escaped = shell_escape_path_for_terminal(&path_str);
-            self.session.paste_text(&format!("{escaped} "));
-            cx.emit(TerminalViewEvent::ImagePasted { path: path_str });
+            self.session
+                .paste_attachment_paths(std::slice::from_ref(&path_str));
+            if let Some(att) = TerminalAttachment::from_path(&saved) {
+                cx.emit(TerminalViewEvent::AttachmentsAdded { items: vec![att] });
+            }
             cx.notify();
         }
     }
@@ -625,29 +712,148 @@ pub fn shell_escape_path_for_terminal(path: &str) -> String {
     }
 }
 
-pub fn extract_pasted_image_path(text: &str) -> Option<String> {
-    let trimmed = text
-        .trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .trim();
-    if trimmed.is_empty() || trimmed.contains('\n') {
+pub fn extract_pasted_attachment_path(text: &str) -> Option<TerminalAttachment> {
+    let trimmed = text.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
         return None;
     }
     let unescaped = trimmed.replace("\\ ", " ");
-    let path = std::path::Path::new(&unescaped);
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())?;
-    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
+    let expanded = if let Some(rest) = unescaped.strip_prefix("~/") {
+        let home = std::env::var("HOME").ok()?;
+        format!("{}/{rest}", home.trim_end_matches('/'))
+    } else {
+        unescaped
+    };
+    let path = std::path::Path::new(&expanded);
+    if !path.is_absolute() {
         return None;
     }
-    if path.is_file() {
-        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        Some(canon.to_string_lossy().to_string())
-    } else {
-        None
+    TerminalAttachment::from_path(path)
+}
+
+/// Reads copied local file paths from the macOS system clipboard (`NSFilenamesPboardType` or
+/// `public.file-url` pasteboard items) so Cmd+C on files in Finder pastes real paths.
+pub fn read_clipboard_file_paths() -> Vec<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{CStr, c_char, c_void};
+
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+            fn objc_autoreleasePoolPush() -> *mut c_void;
+            fn objc_autoreleasePoolPop(pool: *mut c_void);
+        }
+
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg1: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_idx: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_count: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_cstr: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *const c_char,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+            let msg_utf8: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_is_kind: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> bool =
+                std::mem::transmute(objc_msgSend as *const ());
+
+            let ns_string_cls = objc_getClass(c"NSString".as_ptr());
+            let ns_array_cls = objc_getClass(c"NSArray".as_ptr());
+            let ns_url_cls = objc_getClass(c"NSURL".as_ptr());
+            let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+            let mut out = Vec::new();
+
+            if !ns_string_cls.is_null() && !pb_cls.is_null() {
+                let sel_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
+                let sel_general = sel_registerName(c"generalPasteboard".as_ptr());
+                let sel_plist = sel_registerName(c"propertyListForType:".as_ptr());
+                let sel_count = sel_registerName(c"count".as_ptr());
+                let sel_obj_at = sel_registerName(c"objectAtIndex:".as_ptr());
+                let sel_utf8_ptr = sel_registerName(c"UTF8String".as_ptr());
+                let sel_is_kind = sel_registerName(c"isKindOfClass:".as_ptr());
+                let pb = msg0(pb_cls, sel_general);
+
+                if !pb.is_null() {
+                    // 1. Legacy/Finder NSFilenamesPboardType array of POSIX paths.
+                    if !ns_array_cls.is_null() {
+                        let filenames_type =
+                            msg_cstr(ns_string_cls, sel_utf8, c"NSFilenamesPboardType".as_ptr());
+                        let arr = msg1(pb, sel_plist, filenames_type);
+                        if !arr.is_null() && msg_is_kind(arr, sel_is_kind, ns_array_cls) {
+                            let n = msg_count(arr, sel_count).min(32);
+                            for idx in 0..n {
+                                let item = msg_idx(arr, sel_obj_at, idx);
+                                if !item.is_null() && msg_is_kind(item, sel_is_kind, ns_string_cls)
+                                {
+                                    let ptr = msg_utf8(item, sel_utf8_ptr);
+                                    if !ptr.is_null() {
+                                        let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+                                        let p = std::path::PathBuf::from(&s);
+                                        if p.exists() && !out.contains(&p) {
+                                            out.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Modern `public.file-url` pasteboard items.
+                    if out.is_empty() && !ns_url_cls.is_null() {
+                        let sel_items = sel_registerName(c"pasteboardItems".as_ptr());
+                        let sel_str_for_type = sel_registerName(c"stringForType:".as_ptr());
+                        let sel_url_with_str = sel_registerName(c"URLWithString:".as_ptr());
+                        let sel_path = sel_registerName(c"path".as_ptr());
+                        let items = msg0(pb, sel_items);
+                        if !items.is_null() {
+                            let furl_type =
+                                msg_cstr(ns_string_cls, sel_utf8, c"public.file-url".as_ptr());
+                            let n = msg_count(items, sel_count).min(32);
+                            for idx in 0..n {
+                                let item = msg_idx(items, sel_obj_at, idx);
+                                if item.is_null() {
+                                    continue;
+                                }
+                                let url_str = msg1(item, sel_str_for_type, furl_type);
+                                if url_str.is_null() {
+                                    continue;
+                                }
+                                let ns_url = msg1(ns_url_cls, sel_url_with_str, url_str);
+                                if ns_url.is_null() {
+                                    continue;
+                                }
+                                let ns_path = msg0(ns_url, sel_path);
+                                if !ns_path.is_null() {
+                                    let ptr = msg_utf8(ns_path, sel_utf8_ptr);
+                                    if !ptr.is_null() {
+                                        let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+                                        let p = std::path::PathBuf::from(&s);
+                                        if p.exists() && !out.contains(&p) {
+                                            out.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            objc_autoreleasePoolPop(pool);
+            out
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
     }
 }
 
@@ -1624,6 +1830,29 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll_wheel))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_drop(cx.listener(
+                |this, ext: &gpui::ExternalPaths, window, cx| {
+                    let fh = this.focus_handle.clone();
+                    window.focus(&fh, cx);
+                    let mut path_strs = Vec::new();
+                    let mut atts = Vec::new();
+                    for p in ext.paths() {
+                        if p.exists() {
+                            path_strs.push(p.to_string_lossy().to_string());
+                            if let Some(att) = TerminalAttachment::from_path(p) {
+                                atts.push(att);
+                            }
+                        }
+                    }
+                    if !path_strs.is_empty() {
+                        this.session.paste_attachment_paths(&path_strs);
+                        if !atts.is_empty() {
+                            cx.emit(TerminalViewEvent::AttachmentsAdded { items: atts });
+                        }
+                        cx.notify();
+                    }
+                },
+            ))
             .child(TerminalCanvasElement {
                 view: cx.entity().clone(),
             })
@@ -1740,5 +1969,31 @@ mod tests {
                 pair[1].text
             );
         }
+    }
+
+    #[test]
+    fn test_terminal_attachment_detection_for_images_and_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img_p = tmp.path().join("shot.png");
+        let code_p = tmp.path().join("main.rs");
+        std::fs::write(&img_p, b"fake-png-bytes").unwrap();
+        std::fs::write(&code_p, b"fn main() {}\n").unwrap();
+
+        let img_att = TerminalAttachment::from_path(&img_p).expect("image attachment");
+        assert_eq!(img_att.kind, TerminalAttachmentKind::Image);
+        assert_eq!(img_att.name, "shot.png");
+        assert_eq!(img_att.size_bytes, 14);
+
+        let file_att = TerminalAttachment::from_path(&code_p).expect("file attachment");
+        assert_eq!(file_att.kind, TerminalAttachmentKind::File);
+        assert_eq!(file_att.ext, "rs");
+
+        let quoted = format!("'{}'", code_p.to_string_lossy());
+        let parsed = extract_pasted_attachment_path(&quoted).expect("extract file path");
+        assert_eq!(parsed.kind, TerminalAttachmentKind::File);
+        assert_eq!(parsed.name, "main.rs");
+
+        assert!(extract_pasted_attachment_path("plain text message").is_none());
+        assert!(extract_pasted_attachment_path("line1\nline2").is_none());
     }
 }

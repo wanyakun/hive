@@ -388,7 +388,15 @@ impl WorkspaceApp {
                     cx,
                 );
             }
-            PaletteAction::RemoveMember(name) => self.remove_member(&name, cx),
+            PaletteAction::RemoveMember(name) => {
+                let sid = self.active_session_id.clone();
+                let is_ret = self
+                    .session_status
+                    .as_ref()
+                    .and_then(|st| st.members.iter().find(|m| m.name == name))
+                    .is_some_and(|m| m.is_retired());
+                self.open_confirm_remove_member_modal(sid, name, is_ret, cx);
+            }
             PaletteAction::OpenFile { root_dir, rel_path } => {
                 self.open_file_tab(root_dir, rel_path, cx);
             }
@@ -718,6 +726,7 @@ impl WorkspaceApp {
 
             Some(ModalState::CreateProject {
                 import_dir,
+                target_group_id,
                 name_input,
                 parent_dir_input,
                 init_git,
@@ -728,6 +737,13 @@ impl WorkspaceApp {
             }) => {
                 let is_import_mode = import_dir.is_some();
                 let import_dir_owned = import_dir.clone();
+                let target_group_name = target_group_id.as_ref().and_then(|gid| {
+                    self.prefs
+                        .project_groups
+                        .iter()
+                        .find(|g| g.id == *gid)
+                        .map(|g| g.name.clone())
+                });
                 let name_in = name_input.clone();
                 let parent_in = parent_dir_input.clone();
                 let filter_in = sub_filter_input.clone();
@@ -2559,7 +2575,35 @@ impl WorkspaceApp {
                 };
                 let modal_w = if is_wt_mode { 620.0 } else { 520.0 };
 
-                let cp_content = div().flex().flex_col().child(mode_tabs).child(body);
+                let cp_content = div()
+                    .flex()
+                    .flex_col()
+                    .when_some(target_group_name, |this, gname| {
+                        this.child(
+                            div()
+                                .px_3()
+                                .pt_2()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_size(crate::theme::ui_px(11.0))
+                                .text_color(p.text_muted)
+                                .child(ui_icon(UiIcon::Folders, 12.0, p.accent))
+                                .child("创建后将自动归入项目组:")
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(p.accent_bg)
+                                        .text_color(p.accent)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(gname),
+                                ),
+                        )
+                    })
+                    .child(mode_tabs)
+                    .child(body);
 
                 modal_shell(
                     modal_title,
@@ -2594,9 +2638,10 @@ impl WorkspaceApp {
                                     app.submit_worktree_project_from_modal(name, parent_raw, cx);
                                     return;
                                 }
-                                let (import_opt, should_git, selected_specs) = match &app.modal {
+                                let (import_opt, target_gid, should_git, selected_specs) = match &app.modal {
                                     Some(ModalState::CreateProject {
                                         import_dir,
+                                        target_group_id,
                                         init_git,
                                         sub_entries,
                                         ..
@@ -2610,15 +2655,26 @@ impl WorkspaceApp {
                                                 .map(|s| s.spec.clone())
                                                 .collect()
                                         };
-                                        (import_dir.clone(), *init_git, specs)
+                                        (
+                                            import_dir.clone(),
+                                            target_group_id.clone(),
+                                            *init_git,
+                                            specs,
+                                        )
                                     }
-                                    _ => (None, false, Vec::new()),
+                                    _ => (None, None, false, Vec::new()),
                                 };
 
                                 if let Some(dir) = import_opt {
                                     let alias = if name.is_empty() { None } else { Some(name) };
-                                    app.finalize_add_project(dir, alias, selected_specs, cx);
                                     app.close_modal(cx);
+                                    app.finalize_add_project_in_group(
+                                        dir,
+                                        alias,
+                                        selected_specs,
+                                        target_gid,
+                                        cx,
+                                    );
                                     return;
                                 }
 
@@ -2657,8 +2713,14 @@ impl WorkspaceApp {
                                         .output();
                                 }
                                 let path_str = target.to_string_lossy().to_string();
-                                app.finalize_add_project(path_str, None, selected_specs, cx);
                                 app.close_modal(cx);
+                                app.finalize_add_project_in_group(
+                                    path_str,
+                                    None,
+                                    selected_specs,
+                                    target_gid,
+                                    cx,
+                                );
                             }),
                         )
                         .child(submit_label),
@@ -2756,12 +2818,21 @@ impl WorkspaceApp {
                 .into_any_element()
             }
 
-            Some(ModalState::ConfirmDeleteProject { repo_root }) => {
+            Some(ModalState::ConfirmDeleteProject {
+                repo_root,
+                clean_worktrees,
+                wt_info,
+            }) => {
                 let root = repo_root.clone();
+                let do_clean = *clean_worktrees;
+                let info = wt_info.clone();
+                let has_wt = info.has_worktrees();
+                let dirty_cnt = info.dirty_count();
                 let proj_name = self.project_display_name(&root);
                 let open_terms = self.count_project_open_terminals(&root, cx);
+
                 div()
-                    .w(px(430.0))
+                    .w(px(if has_wt { 470.0 } else { 430.0 }))
                     .p_5()
                     .rounded(px(12.0))
                     .bg(p.bg_elevated)
@@ -2771,13 +2842,18 @@ impl WorkspaceApp {
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .text_size(crate::theme::ui_px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text_primary)
-                            .child("删除项目"),
+                            .child(if has_wt {
+                                "删除 Worktree 项目"
+                            } else {
+                                "删除项目"
+                            }),
                     )
                     .child(
                         div()
@@ -2787,22 +2863,154 @@ impl WorkspaceApp {
                             .text_size(crate::theme::ui_px(13.0))
                             .line_height(px(20.0))
                             .text_color(p.text_secondary)
-                            .child("此操作仅将 ")
+                            .child("将 ")
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
                                     .child(proj_name),
                             )
-                            .child(" 从 Hive 中移除，文件仍保留在你的磁盘上"),
+                            .child(if has_wt && do_clean {
+                                " 从 Hive 中移除，并同时清理下方本地 Git Worktree 目录"
+                            } else {
+                                " 从 Hive 中移除，文件仍保留在你的磁盘上"
+                            }),
                     )
                     .when(open_terms > 0, |this| {
                         this.child(
                             div()
-                                .text_size(crate::theme::ui_px(13.0))
+                                .text_size(crate::theme::ui_px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_primary)
                                 .child(format!("此项目中打开的 {open_terms} 个终端将被关闭")),
+                        )
+                    })
+                    .when(has_wt, |this| {
+                        let mut pills = div().flex().flex_wrap().gap_1();
+                        for ent in info.entries.iter().take(12) {
+                            pills = pills.child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(p.bg_canvas)
+                                    .border_1()
+                                    .border_color(if ent.is_dirty {
+                                        p.warning
+                                    } else {
+                                        p.border
+                                    })
+                                    .font_family(SharedString::from("Menlo"))
+                                    .text_size(crate::theme::ui_px(10.0))
+                                    .text_color(if ent.is_dirty {
+                                        p.warning
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .child(if ent.is_dirty {
+                                        format!("{} · 未提交", ent.name)
+                                    } else {
+                                        ent.name.clone()
+                                    }),
+                            );
+                        }
+                        this.child(
+                            div()
+                                .p_2p5()
+                                .rounded(px(8.0))
+                                .bg(p.bg_sidebar)
+                                .border_1()
+                                .border_color(if do_clean { p.danger } else { p.border })
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("del-proj-toggle-wt")
+                                        .flex()
+                                        .items_start()
+                                        .gap_2()
+                                        .cursor(CursorStyle::PointingHand)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|app, _, _, cx| {
+                                                if let Some(ModalState::ConfirmDeleteProject {
+                                                    clean_worktrees,
+                                                    ..
+                                                }) = &mut app.modal
+                                                {
+                                                    *clean_worktrees = !*clean_worktrees;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .mt(px(2.0))
+                                                .w(px(15.0))
+                                                .h(px(15.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(4.0))
+                                                .flex_shrink_0()
+                                                .border_1()
+                                                .border_color(if do_clean {
+                                                    p.danger
+                                                } else {
+                                                    p.border_strong
+                                                })
+                                                .bg(if do_clean {
+                                                    p.danger
+                                                } else {
+                                                    p.bg_canvas
+                                                })
+                                                .when(do_clean, |c| {
+                                                    c.child(ui_icon(
+                                                        UiIcon::Check,
+                                                        11.0,
+                                                        gpui::white(),
+                                                    ))
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_size(crate::theme::ui_px(12.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(if do_clean {
+                                                            p.danger
+                                                        } else {
+                                                            p.text_primary
+                                                        })
+                                                        .child(format!(
+                                                            "同时清理本地 Git Worktree 目录（共 {} 个工作树）",
+                                                            info.entries.len()
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(crate::theme::ui_px(10.5))
+                                                        .text_color(p.text_muted)
+                                                        .child("仅删除 Linked Worktree 目录并执行 git worktree prune，源主仓库与分支安全保留"),
+                                                ),
+                                        ),
+                                )
+                                .child(pills)
+                                .when(dirty_cnt > 0, |w| {
+                                    w.child(
+                                        div()
+                                            .text_size(crate::theme::ui_px(11.0))
+                                            .text_color(p.warning)
+                                            .child(format!(
+                                                "⚠ 检测到其中 {dirty_cnt} 个工作树存在未提交更改，勾选清理将永久丢弃这些未提交改动"
+                                            )),
+                                    )
+                                }),
                         )
                     })
                     .child(
@@ -2846,10 +3054,16 @@ impl WorkspaceApp {
                                         MouseButton::Left,
                                         cx.listener(move |app, _, _, cx| {
                                             app.close_modal(cx);
-                                            app.confirm_remove_project(&root, cx);
+                                            app.confirm_remove_project(&root, do_clean, &info, cx);
                                         }),
                                     )
-                                    .child("移除"),
+                                    .child(if has_wt && do_clean {
+                                        "移除并清理 Worktree"
+                                    } else if has_wt {
+                                        "仅从列表移除"
+                                    } else {
+                                        "移除"
+                                    }),
                             ),
                     )
                     .into_any_element()
@@ -4224,50 +4438,543 @@ impl WorkspaceApp {
                 .into_any_element()
             }
 
+            Some(ModalState::ConfirmRemoveMember {
+                session_id: _,
+                member_name,
+                is_retired,
+            }) => {
+                let mname = member_name.clone();
+                let retired = *is_retired;
+                div()
+                    .w(px(420.0))
+                    .p_5()
+                    .rounded(px(12.0))
+                    .bg(p.bg_elevated)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(crate::theme::ui_px(15.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.text_primary)
+                            .child(if retired {
+                                "移除已退役角色"
+                            } else {
+                                "退役并移除角色"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_baseline()
+                            .text_size(crate::theme::ui_px(13.0))
+                            .line_height(px(20.0))
+                            .text_color(p.text_secondary)
+                            .child("确认从当前会话中移除角色 ")
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(format!("@{mname}")),
+                            )
+                            .child(" 吗？不会删除项目源码目录。"),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("del-mem-cancel")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded(px(7.0))
+                                    .bg(p.bg_sidebar)
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .text_size(crate::theme::ui_px(12.5))
+                                    .text_color(p.text_primary)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|app, _, _, cx| app.close_modal(cx)),
+                                    )
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("del-mem-confirm")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded(px(7.0))
+                                    .bg(p.danger)
+                                    .text_size(crate::theme::ui_px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::white())
+                                    .cursor(CursorStyle::PointingHand)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.close_modal(cx);
+                                            app.remove_member(&mname, cx);
+                                        }),
+                                    )
+                                    .child("确认移除"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            Some(ModalState::ConfirmCloseMountedAgent {
+                session_id,
+                tab_id,
+                saved_idx,
+                title,
+            }) => {
+                let sid = session_id.clone();
+                let tid = *tab_id;
+                let sidx = *saved_idx;
+                let tname = title.clone();
+                div()
+                    .w(px(420.0))
+                    .p_5()
+                    .rounded(px(12.0))
+                    .bg(p.bg_elevated)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(crate::theme::ui_px(15.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.text_primary)
+                            .child("移除智能体会话"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_baseline()
+                            .text_size(crate::theme::ui_px(13.0))
+                            .line_height(px(20.0))
+                            .text_color(p.text_secondary)
+                            .child("确认关闭并移除智能体会话 ")
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(tname),
+                            )
+                            .child(" 吗？其正在运行的终端进程将被终止（历史对话记录仍可从智能体会话历史中恢复）。"),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("del-ma-cancel")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded(px(7.0))
+                                    .bg(p.bg_sidebar)
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .text_size(crate::theme::ui_px(12.5))
+                                    .text_color(p.text_primary)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|app, _, _, cx| app.close_modal(cx)),
+                                    )
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("del-ma-confirm")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded(px(7.0))
+                                    .bg(p.danger)
+                                    .text_size(crate::theme::ui_px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::white())
+                                    .cursor(CursorStyle::PointingHand)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.close_modal(cx);
+                                            app.close_mounted_agent_tab(sid.clone(), tid, sidx, cx);
+                                        }),
+                                    )
+                                    .child("移除"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            Some(ModalState::ConfirmTrashFsEntry {
+                root_dir,
+                rel_path,
+                is_dir,
+            }) => {
+                let rd = root_dir.clone();
+                let rp = rel_path.clone();
+                let dir_flag = *is_dir;
+                let target_name = Path::new(&rp)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| rp.clone());
+                div()
+                    .w(px(430.0))
+                    .p_5()
+                    .rounded(px(12.0))
+                    .bg(p.bg_elevated)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(crate::theme::ui_px(15.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.text_primary)
+                            .child(if dir_flag {
+                                "移至废纸篓（文件夹）"
+                            } else {
+                                "移至废纸篓"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_baseline()
+                            .text_size(crate::theme::ui_px(13.0))
+                            .line_height(px(20.0))
+                            .text_color(p.text_secondary)
+                            .child("确认将 ")
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(target_name),
+                            )
+                            .child(if dir_flag {
+                                " 及其内部全部文件移至系统废纸篓吗？"
+                            } else {
+                                " 移至系统废纸篓吗？"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("trash-fs-cancel")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded(px(7.0))
+                                    .bg(p.bg_sidebar)
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .text_size(crate::theme::ui_px(12.5))
+                                    .text_color(p.text_primary)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|app, _, _, cx| app.close_modal(cx)),
+                                    )
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("trash-fs-confirm")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded(px(7.0))
+                                    .bg(p.danger)
+                                    .text_size(crate::theme::ui_px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::white())
+                                    .cursor(CursorStyle::PointingHand)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.close_modal(cx);
+                                            app.move_fs_entry_to_trash(&rd, &rp, cx);
+                                        }),
+                                    )
+                                    .child("移至废纸篓"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            Some(ModalState::ConfirmDeleteQuickCommand { index, label }) => {
+                let idx = *index;
+                let lbl = label.clone();
+                div()
+                    .w(px(400.0))
+                    .p_5()
+                    .rounded(px(12.0))
+                    .bg(p.bg_elevated)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(crate::theme::ui_px(15.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.text_primary)
+                            .child("删除快捷命令"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_baseline()
+                            .text_size(crate::theme::ui_px(13.0))
+                            .line_height(px(20.0))
+                            .text_color(p.text_secondary)
+                            .child("确认删除快捷命令 ")
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(lbl),
+                            )
+                            .child(" 吗？"),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("del-qc-cancel")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded(px(7.0))
+                                    .bg(p.bg_sidebar)
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .text_size(crate::theme::ui_px(12.5))
+                                    .text_color(p.text_primary)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|app, _, _, cx| app.close_modal(cx)),
+                                    )
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("del-qc-confirm")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded(px(7.0))
+                                    .bg(p.danger)
+                                    .text_size(crate::theme::ui_px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::white())
+                                    .cursor(CursorStyle::PointingHand)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.close_modal(cx);
+                                            if idx < app.prefs.quick_commands.len() {
+                                                app.prefs.quick_commands.remove(idx);
+                                                app.save_prefs();
+                                                app.set_toast("已删除快捷命令", false, cx);
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child("删除"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
             Some(ModalState::ConfirmDeleteSession {
                 session_id,
                 session_name,
             }) => {
                 let sid = session_id.clone();
                 let sname = session_name.clone();
-                modal_shell(
-                    "确认删除 Hive Session",
-                    420.0,
-                    p,
-                    cx,
-                    div()
-                        .p_3()
-                        .text_size(crate::theme::ui_px(12.5))
-                        .text_color(p.text_secondary)
-                        .child(format!(
-                            "确定删除会话 {} ({}) 吗？\n不会删除您的项目原目录或外部 external 工作树。",
-                            sname, sid
-                        )),
-                    div()
-                        .id("del-sess-confirm")
-                        .px_3()
-                        .py_1p5()
-                        .rounded(px(6.0))
-                        .bg(p.danger)
-                        .text_color(p.bg_canvas)
-                        .cursor(CursorStyle::PointingHand)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |app, _, _, cx| {
-                                match app.daemon.delete_session(&sid) {
-                                    Ok(_) => {
-                                        app.session_tabs.remove(&sid);
-                                        app.close_modal(cx);
-                                        app.refresh_all(cx);
-                                        app.set_toast(format!("已删除会话 {sid}"), false, cx);
-                                    }
-                                    Err(err) => app.set_toast(format!("删除失败: {err}"), true, cx),
-                                }
-                            }),
+                let open_terms = self.count_session_open_terminals(&sid, cx);
+                div()
+                    .w(px(430.0))
+                    .p_5()
+                    .rounded(px(12.0))
+                    .bg(p.bg_elevated)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(crate::theme::ui_px(15.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.text_primary)
+                            .child("删除会话"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_baseline()
+                            .text_size(crate::theme::ui_px(13.0))
+                            .line_height(px(20.0))
+                            .text_color(p.text_secondary)
+                            .child("确认删除 Hive 会话 ")
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(sname.clone()),
+                            )
+                            .child(" 吗？此操作不会删除您的项目目录或外部工作树文件。"),
+                    )
+                    .when(open_terms > 0, |this| {
+                        this.child(
+                            div()
+                                .text_size(crate::theme::ui_px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(format!("此会话中打开的 {open_terms} 个终端将被关闭")),
                         )
-                        .child("确认删除"),
-                )
-                .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .mt_2()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("del-sess-cancel")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded(px(7.0))
+                                    .bg(p.bg_sidebar)
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .text_size(crate::theme::ui_px(12.5))
+                                    .text_color(p.text_primary)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|app, _, _, cx| app.close_modal(cx)),
+                                    )
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("del-sess-confirm")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded(px(7.0))
+                                    .bg(p.danger)
+                                    .text_size(crate::theme::ui_px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::white())
+                                    .cursor(CursorStyle::PointingHand)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            if let Some(set) = app.session_tabs.remove(&sid) {
+                                                for tab in set.tabs {
+                                                    match tab.kind {
+                                                        crate::workspace::TabKind::AgentCli {
+                                                            terminal: Some(tv),
+                                                            ..
+                                                        }
+                                                        | crate::workspace::TabKind::Shell {
+                                                            terminal: tv,
+                                                            ..
+                                                        } => {
+                                                            tv.read(cx).session().close();
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                    app.terminal_attachments.remove(&tab.id);
+                                                }
+                                            }
+                                            app.prefs.session_tabs.remove(&sid);
+                                            match app.daemon.delete_session(&sid) {
+                                                Ok(_) => {
+                                                    if app.active_session_id == sid {
+                                                        app.active_session_id.clear();
+                                                        app.active_member_name.clear();
+                                                        app.session_status = None;
+                                                    }
+                                                    app.save_prefs();
+                                                    app.close_modal(cx);
+                                                    app.refresh_all(cx);
+                                                    app.set_toast(
+                                                        format!("已删除会话 {sname}"),
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }
+                                                Err(err) => app.set_toast(
+                                                    format!("删除失败: {err}"),
+                                                    true,
+                                                    cx,
+                                                ),
+                                            }
+                                        }),
+                                    )
+                                    .child("删除会话"),
+                            ),
+                    )
+                    .into_any_element()
             }
 
             Some(ModalState::ConfirmQuitCompletely) => div()

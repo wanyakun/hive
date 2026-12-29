@@ -60,6 +60,17 @@ type CreateWorktreeProjectResult struct {
 	SubRepos    []store.SubRepoSpec `json:"sub_repos,omitempty"`
 }
 
+// WorktreeProgressEvent describes a streaming progress milestone while creating a Worktree project.
+type WorktreeProgressEvent struct {
+	Phase      string `json:"phase"`      // "prepare" | "repo_start" | "submodules" | "link_shared" | "repo_done" | "rollback" | "complete"
+	RepoIndex  int    `json:"repo_index"` // 0-based index in Repos (-1 for global phases)
+	TotalRepos int    `json:"total_repos"`
+	RepoName   string `json:"repo_name,omitempty"`
+	Action     string `json:"action,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	Message    string `json:"message"`
+}
+
 // ExpandSourceRepoDirs resolves an input list of paths into concrete repository directories:
 // if an entry itself has a .git marker, it is kept as-is; if it is a plain outer folder containing
 // child Git repositories, its direct child Git repositories are expanded.
@@ -219,6 +230,21 @@ func InspectRepoBranches(dirs []string, fetchRemote bool) ([]RepoBranchInfo, err
 // CreateWorktreeProject creates a single-repo or multi-repo project made of Git linked worktrees
 // (and optional plain reference directories) with full transactional rollback on any failure.
 func CreateWorktreeProject(in CreateWorktreeProjectInput) (*CreateWorktreeProjectResult, error) {
+	return CreateWorktreeProjectWithProgress(in, nil)
+}
+
+// CreateWorktreeProjectWithProgress creates a single-repo or multi-repo Git Worktree project
+// while emitting live per-repository progress events via onProgress (optional).
+func CreateWorktreeProjectWithProgress(
+	in CreateWorktreeProjectInput,
+	onProgress func(WorktreeProgressEvent),
+) (*CreateWorktreeProjectResult, error) {
+	emit := func(ev WorktreeProgressEvent) {
+		if onProgress != nil {
+			onProgress(ev)
+		}
+	}
+	totalRepos := len(in.Repos)
 	projName := strings.TrimSpace(in.ProjectName)
 	if projName == "" || strings.ContainsAny(projName, `/\`) || projName == "." || projName == ".." {
 		return nil, fmt.Errorf("无效的项目名称: %q", in.ProjectName)
@@ -231,7 +257,7 @@ func CreateWorktreeProject(in CreateWorktreeProjectInput) (*CreateWorktreeProjec
 	if err != nil {
 		return nil, fmt.Errorf("无效的父目录 %q: %w", parentRaw, err)
 	}
-	if len(in.Repos) == 0 {
+	if totalRepos == 0 {
 		return nil, fmt.Errorf("请至少选择一个源仓库")
 	}
 
@@ -246,6 +272,13 @@ func CreateWorktreeProject(in CreateWorktreeProjectInput) (*CreateWorktreeProjec
 		}
 	}
 
+	emit(WorktreeProgressEvent{
+		Phase:      "prepare",
+		RepoIndex:  -1,
+		TotalRepos: totalRepos,
+		Message:    fmt.Sprintf("正在准备目标目录 %s...", projectDir),
+	})
+
 	type createdRecord struct {
 		mainRepo      string
 		wtDir         string
@@ -254,7 +287,20 @@ func CreateWorktreeProject(in CreateWorktreeProjectInput) (*CreateWorktreeProjec
 	var created []createdRecord
 	createdProjectDir := false
 
-	rollback := func() {
+	rollback := func(failedIdx int, failedName string) {
+		if len(created) > 0 || createdProjectDir {
+			msg := "创建中断，正在回滚已创建的目录与分支..."
+			if failedName != "" {
+				msg = fmt.Sprintf("仓库 %s 创建失败，正在回滚已创建的目录与分支...", failedName)
+			}
+			emit(WorktreeProgressEvent{
+				Phase:      "rollback",
+				RepoIndex:  failedIdx,
+				TotalRepos: totalRepos,
+				RepoName:   failedName,
+				Message:    msg,
+			})
+		}
 		for i := len(created) - 1; i >= 0; i-- {
 			rec := created[i]
 			_, _ = runGit(rec.mainRepo, "worktree", "remove", "--force", rec.wtDir)
@@ -278,7 +324,7 @@ func CreateWorktreeProject(in CreateWorktreeProjectInput) (*CreateWorktreeProjec
 	// - Single Git repo creating a worktree: `<parent>/<project_name>` IS the worktree itself.
 	// - Multi-repo (2+ entries): `<parent>/<project_name>/<repo_name>` preserves original repo names.
 	singleWorktree := false
-	if len(in.Repos) == 1 {
+	if totalRepos == 1 {
 		act := normalizeWorktreeAction(in.Repos[0].Action)
 		if act != "reference" {
 			if normSrc, nerr := NormalizePath(in.Repos[0].SourcePath); nerr == nil && HasGitDir(normSrc) && IsGitRepo(normSrc) {
@@ -299,23 +345,23 @@ func CreateWorktreeProject(in CreateWorktreeProjectInput) (*CreateWorktreeProjec
 		}
 	}
 
-	usedSubNames := make(map[string]int, len(in.Repos))
+	usedSubNames := make(map[string]int, totalRepos)
 	var subRepos []store.SubRepoSpec
 
-	for _, rawPlan := range in.Repos {
+	for idx, rawPlan := range in.Repos {
 		srcRaw := strings.TrimSpace(rawPlan.SourcePath)
 		if srcRaw == "" {
-			rollback()
+			rollback(idx, rawPlan.Name)
 			return nil, fmt.Errorf("存在空的源仓库路径")
 		}
 		normSrc, nerr := NormalizePath(srcRaw)
 		if nerr != nil {
-			rollback()
+			rollback(idx, rawPlan.Name)
 			return nil, fmt.Errorf("无效的源仓库路径 %q: %w", srcRaw, nerr)
 		}
 		fi, serr := os.Stat(normSrc)
 		if serr != nil || !fi.IsDir() {
-			rollback()
+			rollback(idx, rawPlan.Name)
 			return nil, fmt.Errorf("源目录不存在: %s", normSrc)
 		}
 
@@ -345,6 +391,14 @@ func CreateWorktreeProject(in CreateWorktreeProjectInput) (*CreateWorktreeProjec
 
 		action := normalizeWorktreeAction(rawPlan.Action)
 		if !isGit || action == "reference" {
+			emit(WorktreeProgressEvent{
+				Phase:      "repo_start",
+				RepoIndex:  idx,
+				TotalRepos: totalRepos,
+				RepoName:   repoName,
+				Action:     "reference",
+				Message:    fmt.Sprintf("正在关联原目录 %s...", repoName),
+			})
 			curBr := ""
 			if isGit {
 				curBr = CurrentBranch(normSrc)
@@ -356,6 +410,15 @@ func CreateWorktreeProject(in CreateWorktreeProjectInput) (*CreateWorktreeProjec
 				BaseBranch:    curBr,
 				IsolationMode: "none",
 				EffectivePath: normSrc,
+			})
+			emit(WorktreeProgressEvent{
+				Phase:      "repo_done",
+				RepoIndex:  idx,
+				TotalRepos: totalRepos,
+				RepoName:   repoName,
+				Action:     "reference",
+				Branch:     curBr,
+				Message:    fmt.Sprintf("已关联原目录 %s", repoName),
 			})
 			continue
 		}
@@ -372,9 +435,19 @@ func CreateWorktreeProject(in CreateWorktreeProjectInput) (*CreateWorktreeProjec
 		}
 		target := strings.TrimSpace(rawPlan.TargetBranch)
 
+		emit(WorktreeProgressEvent{
+			Phase:      "repo_start",
+			RepoIndex:  idx,
+			TotalRepos: totalRepos,
+			RepoName:   repoName,
+			Action:     action,
+			Branch:     target,
+			Message:    fmt.Sprintf("正在为 %s 创建 Git Worktree (%s)...", repoName, target),
+		})
+
 		finalBranch, createdBr, wtErr := addSingleRepoWorktree(mainRepo, wtDir, action, baseRef, target)
 		if wtErr != nil {
-			rollback()
+			rollback(idx, repoName)
 			return nil, fmt.Errorf("仓库 %s 创建 Worktree 失败: %w", repoName, wtErr)
 		}
 		if normWT, werr := NormalizePath(wtDir); werr == nil {
@@ -388,19 +461,37 @@ func CreateWorktreeProject(in CreateWorktreeProjectInput) (*CreateWorktreeProjec
 
 		if in.InitSubmodules {
 			if _, smErr := os.Stat(filepath.Join(wtDir, ".gitmodules")); smErr == nil {
+				emit(WorktreeProgressEvent{
+					Phase:      "submodules",
+					RepoIndex:  idx,
+					TotalRepos: totalRepos,
+					RepoName:   repoName,
+					Action:     action,
+					Branch:     finalBranch,
+					Message:    fmt.Sprintf("正在初始化 %s 的 Git 子模块...", repoName),
+				})
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				_, subInitErr := runGitCtx(ctx, wtDir, "submodule", "update", "--init", "--recursive")
 				cancel()
 				if subInitErr != nil {
-					rollback()
+					rollback(idx, repoName)
 					return nil, fmt.Errorf("仓库 %s 初始化 Git 子模块失败: %w", repoName, subInitErr)
 				}
 			}
 		}
 
 		if len(sharedDirs) > 0 {
+			emit(WorktreeProgressEvent{
+				Phase:      "link_shared",
+				RepoIndex:  idx,
+				TotalRepos: totalRepos,
+				RepoName:   repoName,
+				Action:     action,
+				Branch:     finalBranch,
+				Message:    fmt.Sprintf("正在软链 %s 的共享依赖缓存...", repoName),
+			})
 			if _, linkErr := LinkSharedDirs(normSrc, wtDir, sharedDirs); linkErr != nil {
-				rollback()
+				rollback(idx, repoName)
 				return nil, fmt.Errorf("仓库 %s 软链依赖目录失败: %w", repoName, linkErr)
 			}
 		}
@@ -416,12 +507,29 @@ func CreateWorktreeProject(in CreateWorktreeProjectInput) (*CreateWorktreeProjec
 				EffectivePath: wtDir,
 			})
 		}
+
+		emit(WorktreeProgressEvent{
+			Phase:      "repo_done",
+			RepoIndex:  idx,
+			TotalRepos: totalRepos,
+			RepoName:   repoName,
+			Action:     action,
+			Branch:     finalBranch,
+			Message:    fmt.Sprintf("已完成 %s (%s)", repoName, finalBranch),
+		})
 	}
 
 	normProjDir, err := NormalizePath(projectDir)
 	if err == nil {
 		projectDir = normProjDir
 	}
+
+	emit(WorktreeProgressEvent{
+		Phase:      "complete",
+		RepoIndex:  totalRepos,
+		TotalRepos: totalRepos,
+		Message:    "全部仓库 Git Worktree 初始化完成",
+	})
 
 	return &CreateWorktreeProjectResult{
 		ProjectRoot: projectDir,
