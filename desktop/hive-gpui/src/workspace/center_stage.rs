@@ -10,7 +10,7 @@ use crate::fs_browser::{
     MarkdownBlock, MarkdownDocument, MarkdownInline, MarkdownViewMode, TableAlign,
 };
 use crate::icons::{UiIcon, agent_brand_icon, ui_icon, ui_tooltip};
-use crate::models::DiffViewMode;
+use crate::models::{DiffLineComment, DiffViewMode, diff_side_display_label};
 use crate::text_input::TextField;
 use crate::theme::ThemePalette;
 use crate::webview_host::open_external_url;
@@ -24,12 +24,126 @@ pub struct SplitDiffRow {
     pub is_header: bool,
     pub header_text: String,
     pub header_kind: DiffLineKind,
+    pub file_path: String,
     pub left_line_no: Option<usize>,
     pub left_text: String,
     pub left_kind: DiffLineKind,
     pub right_line_no: Option<usize>,
     pub right_text: String,
     pub right_kind: DiffLineKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnifiedDiffRow {
+    pub raw_index: usize,
+    pub file_path: String,
+    pub kind: DiffLineKind,
+    pub text: String,
+    pub old_line_no: Option<usize>,
+    pub new_line_no: Option<usize>,
+}
+
+fn extract_diff_meta_file_path(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("+++ b/") {
+        let p = rest.trim();
+        if !p.is_empty() && p != "/dev/null" {
+            return Some(p.to_string());
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("+++ ") {
+        let p = rest.trim();
+        if !p.is_empty() && p != "/dev/null" {
+            return Some(p.trim_start_matches("b/").to_string());
+        }
+    } else if trimmed.starts_with("diff --git ") {
+        if let Some(pos) = trimmed.rfind(" b/") {
+            let p = trimmed[pos + 3..].trim();
+            if !p.is_empty() {
+                return Some(p.to_string());
+            }
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("--- a/") {
+        let p = rest.trim();
+        if !p.is_empty() && p != "/dev/null" {
+            return Some(p.to_string());
+        }
+    }
+    None
+}
+
+/// Annotates unified `DiffLine` items with accurate old/new file line numbers and active file paths.
+pub fn build_unified_diff_rows(lines: &[DiffLine], default_file_path: &str) -> Vec<UnifiedDiffRow> {
+    let mut rows = Vec::with_capacity(lines.len());
+    let mut old_no: usize = 1;
+    let mut new_no: usize = 1;
+    let mut cur_file = default_file_path.trim().to_string();
+
+    for (raw_index, dl) in lines.iter().enumerate() {
+        match dl.kind {
+            DiffLineKind::Meta => {
+                if let Some(parsed) = extract_diff_meta_file_path(&dl.text) {
+                    cur_file = parsed;
+                }
+                rows.push(UnifiedDiffRow {
+                    raw_index,
+                    file_path: cur_file.clone(),
+                    kind: dl.kind,
+                    text: dl.text.clone(),
+                    old_line_no: None,
+                    new_line_no: None,
+                });
+            }
+            DiffLineKind::Hunk => {
+                if let Some((o, n)) = parse_hunk_starts(&dl.text) {
+                    old_no = o;
+                    new_no = n;
+                }
+                rows.push(UnifiedDiffRow {
+                    raw_index,
+                    file_path: cur_file.clone(),
+                    kind: dl.kind,
+                    text: dl.text.clone(),
+                    old_line_no: None,
+                    new_line_no: None,
+                });
+            }
+            DiffLineKind::Context => {
+                rows.push(UnifiedDiffRow {
+                    raw_index,
+                    file_path: cur_file.clone(),
+                    kind: dl.kind,
+                    text: dl.text.clone(),
+                    old_line_no: Some(old_no),
+                    new_line_no: Some(new_no),
+                });
+                old_no += 1;
+                new_no += 1;
+            }
+            DiffLineKind::Del => {
+                rows.push(UnifiedDiffRow {
+                    raw_index,
+                    file_path: cur_file.clone(),
+                    kind: dl.kind,
+                    text: dl.text.clone(),
+                    old_line_no: Some(old_no),
+                    new_line_no: None,
+                });
+                old_no += 1;
+            }
+            DiffLineKind::Add => {
+                rows.push(UnifiedDiffRow {
+                    raw_index,
+                    file_path: cur_file.clone(),
+                    kind: dl.kind,
+                    text: dl.text.clone(),
+                    old_line_no: None,
+                    new_line_no: Some(new_no),
+                });
+                new_no += 1;
+            }
+        }
+    }
+    rows
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,16 +177,30 @@ fn parse_hunk_starts(header: &str) -> Option<(usize, usize)> {
 /// Converts unified `DiffLine` items into paired left/right rows with accurate old/new line numbers
 /// for Side-by-Side Split Diff rendering.
 pub fn build_side_by_side_diff_rows(lines: &[DiffLine]) -> Vec<SplitDiffRow> {
+    build_side_by_side_diff_rows_for_file(lines, "")
+}
+
+/// Converts unified `DiffLine` items into paired left/right rows while tracking the active file path
+/// across single-file and multi-file diffs.
+pub fn build_side_by_side_diff_rows_for_file(
+    lines: &[DiffLine],
+    default_file_path: &str,
+) -> Vec<SplitDiffRow> {
     let mut rows = Vec::with_capacity(lines.len());
     let mut old_no: usize = 1;
     let mut new_no: usize = 1;
+    let mut cur_file = default_file_path.trim().to_string();
     let mut i = 0usize;
 
     while i < lines.len() {
         let dl = &lines[i];
         match dl.kind {
             DiffLineKind::Meta | DiffLineKind::Hunk => {
-                if dl.kind == DiffLineKind::Hunk {
+                if dl.kind == DiffLineKind::Meta {
+                    if let Some(parsed) = extract_diff_meta_file_path(&dl.text) {
+                        cur_file = parsed;
+                    }
+                } else if dl.kind == DiffLineKind::Hunk {
                     if let Some((o, n)) = parse_hunk_starts(&dl.text) {
                         old_no = o;
                         new_no = n;
@@ -82,6 +210,7 @@ pub fn build_side_by_side_diff_rows(lines: &[DiffLine]) -> Vec<SplitDiffRow> {
                     is_header: true,
                     header_text: dl.text.clone(),
                     header_kind: dl.kind,
+                    file_path: cur_file.clone(),
                     left_line_no: None,
                     left_text: String::new(),
                     left_kind: DiffLineKind::Context,
@@ -101,6 +230,7 @@ pub fn build_side_by_side_diff_rows(lines: &[DiffLine]) -> Vec<SplitDiffRow> {
                     is_header: false,
                     header_text: String::new(),
                     header_kind: DiffLineKind::Context,
+                    file_path: cur_file.clone(),
                     left_line_no: Some(old_no),
                     left_text: text.clone(),
                     left_kind: DiffLineKind::Context,
@@ -143,6 +273,7 @@ pub fn build_side_by_side_diff_rows(lines: &[DiffLine]) -> Vec<SplitDiffRow> {
                         is_header: false,
                         header_text: String::new(),
                         header_kind: DiffLineKind::Context,
+                        file_path: cur_file.clone(),
                         left_line_no: left.map(|(n, _)| *n),
                         left_text: left.map(|(_, t)| t.clone()).unwrap_or_default(),
                         left_kind: if left.is_some() {
@@ -2917,6 +3048,206 @@ impl WorkspaceApp {
         cx.notify();
     }
 
+    fn render_diff_comment_bubble(
+        &self,
+        c: &DiffLineComment,
+        pane_tag: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let p = self.palette;
+        let cid = c.id;
+        let side_lbl = diff_side_display_label(&c.side);
+        div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_2()
+            .px_2p5()
+            .py_1()
+            .rounded(px(5.0))
+            .bg(p.bg_elevated)
+            .border_1()
+            .border_l_2()
+            .border_color(p.accent)
+            .font_family(SharedString::from(".SystemUIFont"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .px_1()
+                                    .py(px(0.5))
+                                    .rounded(px(3.0))
+                                    .bg(p.accent_bg)
+                                    .font_family(SharedString::from("Menlo"))
+                                    .text_size(crate::theme::ui_px(9.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.accent)
+                                    .child(format!("{}:{}", c.file_path, c.line_no)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(crate::theme::ui_px(9.0))
+                                    .text_color(p.text_muted)
+                                    .child(side_lbl),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::theme::ui_px(11.5))
+                            .text_color(p.text_primary)
+                            .child(c.comment.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("diff-cmt-del-{pane_tag}-{cid}")))
+                    .px_1()
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .tooltip(ui_tooltip("删除此条行级批注", "", p))
+                    .text_size(crate::theme::ui_px(11.0))
+                    .text_color(p.text_muted)
+                    .hover(move |s| s.bg(p.danger_bg).text_color(p.danger))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |app, _, _, cx| {
+                            app.delete_diff_comment(cid, cx);
+                        }),
+                    )
+                    .child("×"),
+            )
+    }
+
+    fn render_diff_inline_comment_editor(
+        &self,
+        file_path: &str,
+        side: &str,
+        line_no: usize,
+        pane_tag: &'static str,
+        editor_tag: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let p = self.palette;
+        let side_lbl = diff_side_display_label(side);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .mx_3()
+            .my_1()
+            .px_2p5()
+            .py_1p5()
+            .rounded(px(6.0))
+            .bg(p.bg_elevated)
+            .border_1()
+            .border_color(p.accent)
+            .font_family(SharedString::from(".SystemUIFont"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(p.accent_bg)
+                                    .font_family(SharedString::from("Menlo"))
+                                    .text_size(crate::theme::ui_px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.accent)
+                                    .child(format!("{file_path}:{line_no}")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(crate::theme::ui_px(10.0))
+                                    .text_color(p.text_muted)
+                                    .child(format!("添加行级批注（{side_lbl}）")),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(p.bg_canvas)
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .child(self.diff_comment_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "diff-cmt-save-{pane_tag}-{editor_tag}"
+                            )))
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(p.accent)
+                            .text_color(p.bg_canvas)
+                            .text_size(crate::theme::ui_px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor(CursorStyle::PointingHand)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|app, _, _, cx| {
+                                    app.commit_active_diff_comment(cx);
+                                }),
+                            )
+                            .child("添加批注"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "diff-cmt-cancel-{pane_tag}-{editor_tag}"
+                            )))
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(p.bg_sidebar)
+                            .border_1()
+                            .border_color(p.border)
+                            .text_color(p.text_secondary)
+                            .text_size(crate::theme::ui_px(11.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(move |s| s.bg(p.bg_hover).text_color(p.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|app, _, _, cx| {
+                                    app.cancel_active_diff_comment(cx);
+                                }),
+                            )
+                            .child("取消"),
+                    ),
+            )
+    }
+
     fn render_diff_preview(
         &self,
         tab_id: u64,
@@ -2935,11 +3266,15 @@ impl WorkspaceApp {
         } else {
             String::new()
         };
+        let comment_count = self.diff_comments.len();
+        let review_target = self.effective_diff_review_target();
+        let candidate_count = self.diff_review_candidates().len();
 
         let header = div()
             .flex()
             .items_center()
             .justify_between()
+            .gap_2()
             .px_3()
             .py_1p5()
             .bg(p.bg_sidebar)
@@ -2947,9 +3282,12 @@ impl WorkspaceApp {
             .border_color(p.border)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .text_size(crate::theme::ui_px(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_primary)
+                    .truncate()
                     .child(format!("Δ Git Diff · {rel_path}")),
             )
             .child(
@@ -2957,6 +3295,101 @@ impl WorkspaceApp {
                     .flex()
                     .items_center()
                     .gap_1p5()
+                    .flex_shrink_0()
+                    .when(comment_count > 0, |bar| {
+                        let target_label = if review_target.is_empty() {
+                            "@未选定".to_string()
+                        } else if candidate_count > 1 {
+                            format!("@{review_target} ▾")
+                        } else {
+                            format!("@{review_target}")
+                        };
+                        bar.child(
+                            div()
+                                .id(SharedString::from(format!("diff-rev-target-{pane_tag}")))
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(p.bg_elevated)
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .cursor(if candidate_count > 1 {
+                                    CursorStyle::PointingHand
+                                } else {
+                                    CursorStyle::Arrow
+                                })
+                                .tooltip(ui_tooltip(
+                                    "批注派发目标角色",
+                                    if candidate_count > 1 {
+                                        "点击切换接收审查批注并获得写锁的 Worker"
+                                    } else {
+                                        "当前会话目标角色"
+                                    },
+                                    p,
+                                ))
+                                .text_size(crate::theme::ui_px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .hover(move |s| s.border_color(p.accent))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        app.cycle_diff_review_target(cx);
+                                    }),
+                                )
+                                .child(target_label),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("diff-rev-send-{pane_tag}")))
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(p.accent)
+                                .text_color(p.bg_canvas)
+                                .cursor(CursorStyle::PointingHand)
+                                .tooltip(ui_tooltip(
+                                    "发送行级 Diff 审查批注并交锁",
+                                    "汇总所有批注为 REVIEW (CHANGES_REQUESTED) 帖子发往看板",
+                                    p,
+                                ))
+                                .text_size(crate::theme::ui_px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        app.send_diff_review_comments(cx);
+                                    }),
+                                )
+                                .child(format!("发送 {comment_count} 条批注并交锁")),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("diff-rev-clear-{pane_tag}")))
+                                .px_1p5()
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(p.bg_elevated)
+                                .border_1()
+                                .border_color(p.border)
+                                .cursor(CursorStyle::PointingHand)
+                                .tooltip(ui_tooltip("清空全部待发 Diff 批注", "", p))
+                                .text_size(crate::theme::ui_px(11.0))
+                                .text_color(p.text_secondary)
+                                .hover(move |s| {
+                                    s.bg(p.danger_bg)
+                                        .border_color(p.danger)
+                                        .text_color(p.danger)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        app.clear_diff_comments(cx);
+                                    }),
+                                )
+                                .child("清空"),
+                        )
+                    })
                     .child(
                         div()
                             .id(SharedString::from(format!("diff-mode-toggle-{pane_tag}")))
@@ -3015,7 +3448,7 @@ impl WorkspaceApp {
             );
 
         if is_split {
-            let split_rows = build_side_by_side_diff_rows(lines);
+            let split_rows = build_side_by_side_diff_rows_for_file(lines, rel_path);
             let split_hit_indices: Vec<usize> = if !find_q.is_empty() {
                 split_rows
                     .iter()
@@ -3090,6 +3523,168 @@ impl WorkspaceApp {
                     (gpui::transparent_black(), p.text_primary)
                 };
 
+                let row_file = if row.file_path.is_empty() {
+                    rel_path.to_string()
+                } else {
+                    row.file_path.clone()
+                };
+                let left_comments: Vec<&DiffLineComment> = match row.left_line_no {
+                    Some(lno) => self
+                        .diff_comments
+                        .iter()
+                        .filter(|c| {
+                            c.file_path == row_file && c.side == "old" && c.line_no == lno
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let right_comments: Vec<&DiffLineComment> = match row.right_line_no {
+                    Some(rno) => self
+                        .diff_comments
+                        .iter()
+                        .filter(|c| {
+                            c.file_path == row_file && c.side == "new" && c.line_no == rno
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let left_editor_active = match (&self.active_diff_comment_anchor, row.left_line_no)
+                {
+                    (Some((af, aside, alno, _)), Some(lno)) => {
+                        af == &row_file && aside == "old" && *alno == lno
+                    }
+                    _ => false,
+                };
+                let right_editor_active =
+                    match (&self.active_diff_comment_anchor, row.right_line_no) {
+                        (Some((af, aside, alno, _)), Some(rno)) => {
+                            af == &row_file && aside == "new" && *alno == rno
+                        }
+                        _ => false,
+                    };
+
+                let left_btn = if let Some(lno) = row.left_line_no {
+                    let cnt = left_comments.len();
+                    let f_clone = row_file.clone();
+                    let snippet = row.left_text.clone();
+                    div()
+                        .id(SharedString::from(format!(
+                            "diff-s-l-add-{pane_tag}-{row_idx}"
+                        )))
+                        .w(px(20.0))
+                        .min_w(px(20.0))
+                        .h(px(16.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(3.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .bg(if cnt > 0 {
+                            p.accent_bg
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .text_size(crate::theme::ui_px(10.0))
+                        .font_weight(if cnt > 0 {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if cnt > 0 { p.accent } else { p.text_muted })
+                        .hover(move |s| s.bg(p.accent_bg).text_color(p.accent))
+                        .tooltip(ui_tooltip(
+                            if cnt > 0 {
+                                format!("旧行第 {lno} 行（已有 {cnt} 条批注，点击继续添加）")
+                            } else {
+                                format!("为旧行第 {lno} 行添加审阅批注")
+                            },
+                            "",
+                            p,
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, window, cx| {
+                                app.open_diff_comment_editor(
+                                    f_clone.clone(),
+                                    "old".to_string(),
+                                    lno,
+                                    snippet.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(if cnt > 0 {
+                            format!("{cnt}")
+                        } else {
+                            "+".to_string()
+                        })
+                        .into_any_element()
+                } else {
+                    div().w(px(20.0)).min_w(px(20.0)).into_any_element()
+                };
+
+                let right_btn = if let Some(rno) = row.right_line_no {
+                    let cnt = right_comments.len();
+                    let f_clone = row_file.clone();
+                    let snippet = row.right_text.clone();
+                    div()
+                        .id(SharedString::from(format!(
+                            "diff-s-r-add-{pane_tag}-{row_idx}"
+                        )))
+                        .w(px(20.0))
+                        .min_w(px(20.0))
+                        .h(px(16.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(3.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .bg(if cnt > 0 {
+                            p.accent_bg
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .text_size(crate::theme::ui_px(10.0))
+                        .font_weight(if cnt > 0 {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if cnt > 0 { p.accent } else { p.text_muted })
+                        .hover(move |s| s.bg(p.accent_bg).text_color(p.accent))
+                        .tooltip(ui_tooltip(
+                            if cnt > 0 {
+                                format!("新行第 {rno} 行（已有 {cnt} 条批注，点击继续添加）")
+                            } else {
+                                format!("为新行第 {rno} 行添加审阅批注")
+                            },
+                            "",
+                            p,
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, window, cx| {
+                                app.open_diff_comment_editor(
+                                    f_clone.clone(),
+                                    "new".to_string(),
+                                    rno,
+                                    snippet.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(if cnt > 0 {
+                            format!("{cnt}")
+                        } else {
+                            "+".to_string()
+                        })
+                        .into_any_element()
+                } else {
+                    div().w(px(20.0)).min_w(px(20.0)).into_any_element()
+                };
+
                 body = body.child(
                     div()
                         .flex()
@@ -3101,17 +3696,19 @@ impl WorkspaceApp {
                         .child(
                             div()
                                 .flex()
+                                .items_center()
                                 .w(relative(0.5))
                                 .min_w_0()
-                                .px_2()
+                                .px_1p5()
                                 .bg(l_bg)
                                 .text_color(l_fg)
                                 .border_r_1()
                                 .border_color(p.border)
+                                .child(left_btn)
                                 .child(
                                     div()
-                                        .w(px(36.0))
-                                        .min_w(px(36.0))
+                                        .w(px(34.0))
+                                        .min_w(px(34.0))
                                         .text_right()
                                         .pr_2()
                                         .text_color(p.text_muted)
@@ -3126,15 +3723,17 @@ impl WorkspaceApp {
                         .child(
                             div()
                                 .flex()
+                                .items_center()
                                 .w(relative(0.5))
                                 .min_w_0()
-                                .px_2()
+                                .px_1p5()
                                 .bg(r_bg)
                                 .text_color(r_fg)
+                                .child(right_btn)
                                 .child(
                                     div()
-                                        .w(px(36.0))
-                                        .min_w(px(36.0))
+                                        .w(px(34.0))
+                                        .min_w(px(34.0))
                                         .text_right()
                                         .pr_2()
                                         .text_color(p.text_muted)
@@ -3147,6 +3746,60 @@ impl WorkspaceApp {
                                 .child(div().flex_1().min_w_0().truncate().child(row.right_text)),
                         ),
                 );
+
+                if !left_comments.is_empty() || !right_comments.is_empty() {
+                    let mut left_col = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .w(relative(0.5))
+                        .min_w_0()
+                        .px_2()
+                        .py_1()
+                        .border_r_1()
+                        .border_color(p.border);
+                    for c in left_comments {
+                        left_col = left_col.child(self.render_diff_comment_bubble(c, pane_tag, cx));
+                    }
+                    let mut right_col = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .w(relative(0.5))
+                        .min_w_0()
+                        .px_2()
+                        .py_1();
+                    for c in right_comments {
+                        right_col =
+                            right_col.child(self.render_diff_comment_bubble(c, pane_tag, cx));
+                    }
+                    body = body.child(div().flex().w_full().child(left_col).child(right_col));
+                }
+
+                if left_editor_active {
+                    if let Some(lno) = row.left_line_no {
+                        body = body.child(self.render_diff_inline_comment_editor(
+                            &row_file,
+                            "old",
+                            lno,
+                            pane_tag,
+                            &format!("sl-{row_idx}"),
+                            cx,
+                        ));
+                    }
+                }
+                if right_editor_active {
+                    if let Some(rno) = row.right_line_no {
+                        body = body.child(self.render_diff_inline_comment_editor(
+                            &row_file,
+                            "new",
+                            rno,
+                            pane_tag,
+                            &format!("sr-{row_idx}"),
+                            cx,
+                        ));
+                    }
+                }
             }
 
             return div()
@@ -3157,6 +3810,7 @@ impl WorkspaceApp {
                 .child(body);
         }
 
+        let unified_rows = build_unified_diff_rows(lines, rel_path);
         let match_indices = if !find_q.is_empty() {
             collect_case_insensitive_matches(lines.iter().map(|dl| dl.text.as_str()), &find_q)
         } else {
@@ -3182,7 +3836,7 @@ impl WorkspaceApp {
             .font_family(SharedString::from("Menlo"))
             .text_size(crate::theme::ui_px(12.0));
 
-        for (i, dl) in lines.iter().enumerate() {
+        for (i, row) in unified_rows.into_iter().enumerate() {
             let is_active_hit = active_match_idx == Some(i);
             let is_hit = !find_q.is_empty() && match_indices.binary_search(&i).is_ok();
             let (bg, fg) = if is_active_hit {
@@ -3190,7 +3844,7 @@ impl WorkspaceApp {
             } else if is_hit {
                 (p.warning_bg, p.text_primary)
             } else {
-                match dl.kind {
+                match row.kind {
                     DiffLineKind::Add => (p.diff_add_bg, p.diff_add_fg),
                     DiffLineKind::Del => (p.diff_del_bg, p.diff_del_fg),
                     DiffLineKind::Hunk => (p.diff_hunk_bg, p.info),
@@ -3198,26 +3852,210 @@ impl WorkspaceApp {
                     DiffLineKind::Context => (gpui::transparent_black(), p.text_primary),
                 }
             };
+
+            let is_commentable = !matches!(row.kind, DiffLineKind::Meta | DiffLineKind::Hunk);
+            let row_file = if row.file_path.is_empty() {
+                rel_path.to_string()
+            } else {
+                row.file_path.clone()
+            };
+
+            let (anchor_side, anchor_line_no, snippet) = match row.kind {
+                DiffLineKind::Del => (
+                    "old",
+                    row.old_line_no.unwrap_or(row.raw_index + 1),
+                    row.text.strip_prefix('-').unwrap_or(&row.text).to_string(),
+                ),
+                DiffLineKind::Add => (
+                    "new",
+                    row.new_line_no.unwrap_or(row.raw_index + 1),
+                    row.text.strip_prefix('+').unwrap_or(&row.text).to_string(),
+                ),
+                DiffLineKind::Context => (
+                    "new",
+                    row.new_line_no.unwrap_or(row.raw_index + 1),
+                    row.text.strip_prefix(' ').unwrap_or(&row.text).to_string(),
+                ),
+                _ => ("new", 0, String::new()),
+            };
+
+            let row_comments: Vec<&DiffLineComment> = if is_commentable {
+                self.diff_comments
+                    .iter()
+                    .filter(|c| {
+                        if c.file_path != row_file {
+                            return false;
+                        }
+                        match row.kind {
+                            DiffLineKind::Del => c.side == "old" && Some(c.line_no) == row.old_line_no,
+                            DiffLineKind::Add => c.side == "new" && Some(c.line_no) == row.new_line_no,
+                            DiffLineKind::Context => {
+                                (c.side == "new" && Some(c.line_no) == row.new_line_no)
+                                    || (c.side == "old" && Some(c.line_no) == row.old_line_no)
+                            }
+                            _ => false,
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let editor_match: Option<(&str, usize)> = if is_commentable {
+                self.active_diff_comment_anchor
+                    .as_ref()
+                    .and_then(|(af, aside, alno, _)| {
+                        if af != &row_file {
+                            return None;
+                        }
+                        match row.kind {
+                            DiffLineKind::Del
+                                if aside == "old" && Some(*alno) == row.old_line_no =>
+                            {
+                                Some(("old", *alno))
+                            }
+                            DiffLineKind::Add
+                                if aside == "new" && Some(*alno) == row.new_line_no =>
+                            {
+                                Some(("new", *alno))
+                            }
+                            DiffLineKind::Context
+                                if aside == "new" && Some(*alno) == row.new_line_no =>
+                            {
+                                Some(("new", *alno))
+                            }
+                            DiffLineKind::Context
+                                if aside == "old" && Some(*alno) == row.old_line_no =>
+                            {
+                                Some(("old", *alno))
+                            }
+                            _ => None,
+                        }
+                    })
+            } else {
+                None
+            };
+
+            let gutter_btn = if is_commentable {
+                let cnt = row_comments.len();
+                let f_clone = row_file.clone();
+                let side_clone = anchor_side.to_string();
+                let snip_clone = snippet.clone();
+                div()
+                    .id(SharedString::from(format!("diff-u-add-{pane_tag}-{i}")))
+                    .w(px(20.0))
+                    .min_w(px(20.0))
+                    .h(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .bg(if cnt > 0 {
+                        p.accent_bg
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .text_size(crate::theme::ui_px(10.0))
+                    .font_weight(if cnt > 0 {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if cnt > 0 { p.accent } else { p.text_muted })
+                    .hover(move |s| s.bg(p.accent_bg).text_color(p.accent))
+                    .tooltip(ui_tooltip(
+                        if cnt > 0 {
+                            format!("第 {anchor_line_no} 行（已有 {cnt} 条批注，点击继续添加）")
+                        } else {
+                            format!("为第 {anchor_line_no} 行添加审阅批注")
+                        },
+                        "",
+                        p,
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |app, _, window, cx| {
+                            app.open_diff_comment_editor(
+                                f_clone.clone(),
+                                side_clone.clone(),
+                                anchor_line_no,
+                                snip_clone.clone(),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(if cnt > 0 {
+                        format!("{cnt}")
+                    } else {
+                        "+".to_string()
+                    })
+                    .into_any_element()
+            } else {
+                div().w(px(20.0)).min_w(px(20.0)).into_any_element()
+            };
+
             body = body.child(
                 div()
                     .flex()
+                    .items_center()
                     .w_full()
-                    .px_3()
+                    .px_2()
                     .bg(bg)
                     .when(is_active_hit, |this| {
                         this.border_l_2().border_color(p.accent)
                     })
                     .text_color(fg)
                     .line_height(px(18.5))
+                    .child(gutter_btn)
                     .child(
                         div()
-                            .w(px(36.0))
-                            .min_w(px(36.0))
+                            .w(px(34.0))
+                            .min_w(px(34.0))
+                            .text_right()
+                            .pr_1p5()
                             .text_color(p.text_muted)
-                            .child(format!("{}", i + 1)),
+                            .child(
+                                row.old_line_no
+                                    .map(|n| n.to_string())
+                                    .unwrap_or_default(),
+                            ),
                     )
-                    .child(div().flex_1().child(dl.text.clone())),
+                    .child(
+                        div()
+                            .w(px(34.0))
+                            .min_w(px(34.0))
+                            .text_right()
+                            .pr_2()
+                            .text_color(p.text_muted)
+                            .child(
+                                row.new_line_no
+                                    .map(|n| n.to_string())
+                                    .unwrap_or_default(),
+                            ),
+                    )
+                    .child(div().flex_1().min_w_0().child(row.text)),
             );
+
+            if !row_comments.is_empty() {
+                let mut bubbles = div().flex().flex_col().gap_1().mx_3().my_1();
+                for c in row_comments {
+                    bubbles = bubbles.child(self.render_diff_comment_bubble(c, pane_tag, cx));
+                }
+                body = body.child(bubbles);
+            }
+
+            if let Some((ed_side, ed_lno)) = editor_match {
+                body = body.child(self.render_diff_inline_comment_editor(
+                    &row_file,
+                    ed_side,
+                    ed_lno,
+                    pane_tag,
+                    &format!("u-{i}"),
+                    cx,
+                ));
+            }
         }
 
         div()
@@ -4792,5 +5630,57 @@ mod tests {
         let hits = collect_case_insensitive_matches(lines, "token");
         assert_eq!(hits, vec![1, 2]);
         assert!(collect_case_insensitive_matches(lines, "   ").is_empty());
+    }
+
+    #[test]
+    fn test_build_unified_and_split_diff_rows_track_file_path_and_line_numbers() {
+        let lines = vec![
+            DiffLine {
+                kind: DiffLineKind::Meta,
+                text: "diff --git a/src/foo.rs b/src/foo.rs".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Meta,
+                text: "+++ b/src/foo.rs".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Hunk,
+                text: "@@ -20,3 +20,4 @@ fn foo()".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Context,
+                text: " let keep = 1;".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Del,
+                text: "-let old = 2;".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Add,
+                text: "+let new_a = 20;".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Add,
+                text: "+let new_b = 30;".into(),
+            },
+        ];
+
+        let unified = build_unified_diff_rows(&lines, "fallback.rs");
+        assert_eq!(unified.len(), 7);
+        assert_eq!(unified[3].file_path, "src/foo.rs");
+        assert_eq!(unified[3].old_line_no, Some(20));
+        assert_eq!(unified[3].new_line_no, Some(20));
+        assert_eq!(unified[4].old_line_no, Some(21));
+        assert_eq!(unified[4].new_line_no, None);
+        assert_eq!(unified[5].old_line_no, None);
+        assert_eq!(unified[5].new_line_no, Some(21));
+        assert_eq!(unified[6].new_line_no, Some(22));
+
+        let split = build_side_by_side_diff_rows_for_file(&lines, "fallback.rs");
+        assert_eq!(split[3].file_path, "src/foo.rs");
+        assert_eq!(split[4].left_line_no, Some(21));
+        assert_eq!(split[4].right_line_no, Some(21));
+        assert_eq!(split[5].left_line_no, None);
+        assert_eq!(split[5].right_line_no, Some(22));
     }
 }

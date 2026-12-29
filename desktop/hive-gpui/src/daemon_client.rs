@@ -291,6 +291,7 @@ impl DaemonClient {
         Ok(res.unwrap_or_default())
     }
 
+    #[allow(dead_code)]
     pub fn post_board(
         &self,
         session_id: &str,
@@ -299,6 +300,28 @@ impl DaemonClient {
         title: &str,
         body: &str,
         lock_to: &str,
+    ) -> Result<Value> {
+        let default_silent = post_type.trim().eq_ignore_ascii_case("PROGRESS");
+        self.post_board_ext(
+            session_id,
+            post_type,
+            mentions,
+            title,
+            body,
+            lock_to,
+            default_silent,
+        )
+    }
+
+    pub fn post_board_ext(
+        &self,
+        session_id: &str,
+        post_type: &str,
+        mentions: Vec<String>,
+        title: &str,
+        body: &str,
+        lock_to: &str,
+        silent: bool,
     ) -> Result<Value> {
         self.call(
             "board.post",
@@ -310,6 +333,56 @@ impl DaemonClient {
                 "title": title,
                 "body": body,
                 "lock_to": lock_to,
+                "silent": silent,
+            })),
+        )
+    }
+
+    pub fn answer_decision(
+        &self,
+        session_id: &str,
+        post_seq: i32,
+        choice: &str,
+        comment: &str,
+    ) -> Result<Value> {
+        self.call(
+            "board.answer",
+            Some(json!({
+                "session_id": session_id,
+                "post_seq": post_seq,
+                "choice": choice,
+                "comment": comment,
+                "actor": "human",
+            })),
+        )
+    }
+
+    pub fn post_board_review(
+        &self,
+        session_id: &str,
+        target_member: &str,
+        title: &str,
+        body: &str,
+        lock_to: &str,
+    ) -> Result<Value> {
+        let target = target_member.trim().trim_start_matches('@');
+        let mentions: Vec<String> = if target.is_empty() {
+            Vec::new()
+        } else {
+            vec![target.to_string()]
+        };
+        let lock = lock_to.trim().trim_start_matches('@');
+        self.call(
+            "board.post",
+            Some(json!({
+                "session_id": session_id,
+                "author": "human",
+                "mentions": mentions,
+                "type": "REVIEW",
+                "verdict": "CHANGES_REQUESTED",
+                "title": title,
+                "body": body,
+                "lock_to": lock,
             })),
         )
     }
@@ -1246,5 +1319,123 @@ mod tests {
             received.iter().any(|e| e.summary == "msg-from-conn-2"),
             "missing post-reconnect event: {received:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_answer_decision_post_board_review_and_silent_rpc_contracts() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::Mutex;
+
+        let tmp = tempfile::Builder::new()
+            .prefix("hgp-rpc-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock_path = tmp.path().join("hive.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = stop_srv.clone();
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_bg = captured.clone();
+
+        let srv_handle = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_srv_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.set_nonblocking(false);
+                        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(conn.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].as_str().unwrap_or("").to_string();
+                        captured_bg.lock().unwrap().push(req);
+                        let resp = json!({
+                            "id": id,
+                            "ok": true,
+                            "result": { "ok": true }
+                        });
+                        let _ = writeln!(conn, "{resp}");
+                        let _ = conn.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = DaemonClient::new(tmp.path().to_path_buf());
+        client
+            .answer_decision("hs_1", 12, "opt_a", "同意按方案 A 推进")
+            .unwrap();
+        client
+            .post_board_review(
+                "hs_1",
+                "@py-worker",
+                "Diff 审查批注",
+                "- **`api.py:18`** (新行): 增加空值检查",
+                "@py-worker",
+            )
+            .unwrap();
+        client
+            .post_board(
+                "hs_1",
+                "PROGRESS",
+                vec![],
+                "编译中",
+                "已完成 50%",
+                "",
+            )
+            .unwrap();
+        client
+            .post_board_ext(
+                "hs_1",
+                "STATUS",
+                vec!["coord".into()],
+                "静默状态",
+                "同步日志",
+                "",
+                true,
+            )
+            .unwrap();
+
+        stop_srv.store(true, Ordering::Release);
+        let _ = srv_handle.join();
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 4);
+
+        // 1. board.answer contract
+        assert_eq!(reqs[0]["method"], "board.answer");
+        assert_eq!(reqs[0]["params"]["session_id"], "hs_1");
+        assert_eq!(reqs[0]["params"]["post_seq"], 12);
+        assert_eq!(reqs[0]["params"]["choice"], "opt_a");
+        assert_eq!(reqs[0]["params"]["comment"], "同意按方案 A 推进");
+        assert_eq!(reqs[0]["params"]["actor"], "human");
+
+        // 2. post_board_review contract
+        assert_eq!(reqs[1]["method"], "board.post");
+        assert_eq!(reqs[1]["params"]["session_id"], "hs_1");
+        assert_eq!(reqs[1]["params"]["author"], "human");
+        assert_eq!(reqs[1]["params"]["type"], "REVIEW");
+        assert_eq!(reqs[1]["params"]["verdict"], "CHANGES_REQUESTED");
+        assert_eq!(reqs[1]["params"]["mentions"], json!(["py-worker"]));
+        assert_eq!(reqs[1]["params"]["lock_to"], "py-worker");
+
+        // 3. post_board PROGRESS defaults silent=true
+        assert_eq!(reqs[2]["method"], "board.post");
+        assert_eq!(reqs[2]["params"]["type"], "PROGRESS");
+        assert_eq!(reqs[2]["params"]["silent"], true);
+
+        // 4. post_board_ext explicit silent=true
+        assert_eq!(reqs[3]["method"], "board.post");
+        assert_eq!(reqs[3]["params"]["type"], "STATUS");
+        assert_eq!(reqs[3]["params"]["mentions"], json!(["coord"]));
+        assert_eq!(reqs[3]["params"]["silent"], true);
     }
 }
