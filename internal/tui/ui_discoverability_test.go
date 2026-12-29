@@ -143,7 +143,7 @@ func TestLaunchpadSixDriversAndTemplateModeSubmit(t *testing.T) {
 		assertStrictFrameGeometry(t, "launchpad", vp[0], vp[1], frame)
 		if vp[0] >= 84 {
 			plain := ansi.Strip(frame)
-			for _, want := range []string{"agy", "codex", "claude", "gemini", "opencode", "acp", "标准团队 (team)"} {
+			for _, want := range []string{"agy", "codex", "claude", "gemini", "opencode", "acp", "协同分治团队 (team · cooperative)"} {
 				if !strings.Contains(plain, want) {
 					t.Fatalf("expected %q in launchpad view (%dx%d):\n%s", want, vp[0], vp[1], plain)
 				}
@@ -160,23 +160,25 @@ func TestLaunchpadSixDriversAndTemplateModeSubmit(t *testing.T) {
 		t.Fatalf("expected driver gemini, got %q", got)
 	}
 
-	// 3. Navigate past model row (focus=2) to preset/template row (focus=3) and cycle all 5 presets.
+	// 3. Navigate past model row (focus=2) to preset/template row (focus=3) and cycle all 6 presets.
 	m.Update(tea.KeyMsg{Type: tea.KeyDown}) // focus=2 (model)
 	m.Update(tea.KeyMsg{Type: tea.KeyDown}) // focus=3 (preset)
 	wantPresets := []struct {
-		label    string
-		mode     string
-		template string
+		label      string
+		mode       string
+		governance string
+		template   string
 	}{
-		{"标准团队 (team)", "team", ""},
-		{"全栈红蓝组 (fullstack-redblue)", "team", "fullstack-redblue"},
-		{"写作编审组 (writing-editorial)", "writing", "writing-editorial"},
-		{"调研综合组 (research-synthesis)", "research", "research-synthesis"},
-		{"单人原生 (solo)", "solo", ""},
+		{"协同分治团队 (team · cooperative)", "team", "cooperative", ""},
+		{"多模块协同预设 (multirepo-cooperative)", "team", "cooperative", "multirepo-cooperative"},
+		{"红蓝对抗团队 (fullstack-redblue · adversarial)", "team", "adversarial", "fullstack-redblue"},
+		{"写作编审组 (writing-editorial)", "writing", "cooperative", "writing-editorial"},
+		{"调研综合组 (research-synthesis)", "research", "cooperative", "research-synthesis"},
+		{"弹性单主控 (solo)", "solo", "autonomous", ""},
 	}
 	for i, wp := range wantPresets {
 		got := launchPresetChoices[m.launchPresetIdx]
-		if got.label != wp.label || got.mode != wp.mode || got.template != wp.template {
+		if got.label != wp.label || got.mode != wp.mode || got.governance != wp.governance || got.template != wp.template {
 			t.Fatalf("preset[%d] = %+v, want %+v", i, got, wp)
 		}
 		if !strings.Contains(ansi.Strip(m.View()), wp.label) {
@@ -184,7 +186,8 @@ func TestLaunchpadSixDriversAndTemplateModeSubmit(t *testing.T) {
 		}
 		m.Update(tea.KeyMsg{Type: tea.KeyRight})
 	}
-	// Now wrapped back to 0; press right twice -> writing-editorial.
+	// Now wrapped back to 0; press right 3x -> writing-editorial.
+	m.Update(tea.KeyMsg{Type: tea.KeyRight})
 	m.Update(tea.KeyMsg{Type: tea.KeyRight})
 	m.Update(tea.KeyMsg{Type: tea.KeyRight})
 
@@ -200,7 +203,7 @@ func TestLaunchpadSixDriversAndTemplateModeSubmit(t *testing.T) {
 		t.Fatalf("expected 1 session.create call, got %d", len(fc.createCalls))
 	}
 	got := fc.createCalls[0]
-	if got.CoordDriver != "gemini" || got.Mode != "writing" || got.Template != "writing-editorial" {
+	if got.CoordDriver != "gemini" || got.Mode != "writing" || got.Governance != "cooperative" || got.Template != "writing-editorial" {
 		t.Fatalf("unexpected session.create params: %+v", got)
 	}
 }

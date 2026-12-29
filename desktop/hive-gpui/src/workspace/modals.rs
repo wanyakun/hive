@@ -68,6 +68,8 @@ pub enum PaletteAction {
     NewSession,
     AddWorker,
     ArchiveCurrentSession,
+    BuildProjectAtlas,
+    OpenProjectAtlas,
     OpenBoardMemoryDrawer,
     OpenBoardTriggersDrawer,
     ToggleRightPanel,
@@ -271,6 +273,18 @@ impl WorkspaceApp {
             });
             items.push(PaletteItem {
                 category: "协作",
+                label: "生成 / 刷新项目拓扑图谱 (ATLAS.md)".into(),
+                detail: "零 Token L0 静态扫描 + 异步 L1 深度语义精炼".into(),
+                action: PaletteAction::BuildProjectAtlas,
+            });
+            items.push(PaletteItem {
+                category: "协作",
+                label: "查看 / 编辑项目拓扑图谱 (.hive/ATLAS.md)".into(),
+                detail: "在编辑器标签页打开项目模块拓扑与核心入口索引".into(),
+                action: PaletteAction::OpenProjectAtlas,
+            });
+            items.push(PaletteItem {
+                category: "协作",
                 label: "打开项目记忆 (MEMORY.md) 与角色 SOUL".into(),
                 detail: "右栏看板抽屉 · 查看/追加 .hive/MEMORY.md 与编辑 .hive/roles/*.md".into(),
                 action: PaletteAction::OpenBoardMemoryDrawer,
@@ -466,6 +480,12 @@ impl WorkspaceApp {
                 } else {
                     self.set_toast("当前没有可归档的活跃 Hive Session", true, cx);
                 }
+            }
+            PaletteAction::BuildProjectAtlas => {
+                self.build_project_atlas(None, true, cx);
+            }
+            PaletteAction::OpenProjectAtlas => {
+                self.open_atlas_file_in_editor(None, cx);
             }
             PaletteAction::OpenBoardMemoryDrawer => {
                 self.right_collapsed = false;
@@ -3300,6 +3320,7 @@ impl WorkspaceApp {
                 repo_root,
                 name_input,
                 mode,
+                governance,
                 template_id,
                 templates,
                 driver,
@@ -3316,6 +3337,7 @@ impl WorkspaceApp {
                 ensure_notify_on_field_change(&model_in, cx);
                 ensure_notify_on_field_change(&branch_in, cx);
                 let cur_mode = mode.clone();
+                let cur_governance = governance.clone();
                 let is_solo = cur_mode == "solo";
                 let cur_template_id = template_id.clone();
                 let tmpl_list = templates.clone();
@@ -3418,16 +3440,16 @@ impl WorkspaceApp {
                                     .child(mode_card(
                                         "ns-mode-solo",
                                         "solo",
-                                        "标准原生 (solo)",
-                                        "纯净启动原生 CLI，不注入角色提示词，可随时加人",
+                                        "弹性单主控 (solo)",
+                                        "纯净启动原生 CLI，复杂任务可随时派生即用即毁探针",
                                         &cur_mode,
                                         cx,
                                     ))
                                     .child(mode_card(
                                         "ns-mode-team",
                                         "team",
-                                        "研发团队 (team)",
-                                        "启用协调官、留言板、代码写锁与红蓝评审流转",
+                                        "多智能体团队 (team)",
+                                        "启用协调官、留言板与弹性治理（默认协同分治，可选红蓝对抗）",
                                         &cur_mode,
                                         cx,
                                     )),
@@ -3522,6 +3544,7 @@ impl WorkspaceApp {
                         let is_sel = cur_template_id == tmpl.id;
                         let tid = tmpl.id.clone();
                         let tmode = tmpl.mode.clone();
+                        let tgov = tmpl.governance.clone();
                         let tlabel = if tmpl.name.trim().is_empty() {
                             tmpl.id.clone()
                         } else {
@@ -3547,6 +3570,7 @@ impl WorkspaceApp {
                                     cx.listener(move |app, _, _, cx| {
                                         if let Some(ModalState::NewSession {
                                             mode,
+                                            governance,
                                             template_id,
                                             ..
                                         }) = &mut app.modal
@@ -3554,6 +3578,9 @@ impl WorkspaceApp {
                                             *template_id = tid.clone();
                                             if !tmode.trim().is_empty() {
                                                 *mode = tmode.clone();
+                                            }
+                                            if !tgov.trim().is_empty() {
+                                                *governance = tgov.clone();
                                             }
                                         }
                                         cx.notify();
@@ -3602,7 +3629,57 @@ impl WorkspaceApp {
                         );
                     }
 
+                    let gov_choices = [
+                        ("cooperative", "协同分治 cooperative (默认)", "并行分治无强制对抗，互不重叠目录并发修改"),
+                        ("adversarial", "红蓝对抗 adversarial", "严格单写锁串行移交 + REVIEW/PASS 门控"),
+                        ("open", "自由研讨 open", "无写锁移交与洁净树阻断，适合调研与脑暴"),
+                    ];
+                    let gov_row = div().flex().gap_1p5().flex_shrink_0().children(
+                        gov_choices.into_iter().enumerate().map(|(gi, (gval, gtitle, gdesc))| {
+                            let act = cur_governance == gval;
+                            let g_set = gval.to_string();
+                            div()
+                                .id(("ns-gov", gi))
+                                .flex_1()
+                                .min_w_0()
+                                .p_1p5()
+                                .rounded(px(6.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(if act { p.accent_bg } else { p.bg_sidebar })
+                                .border_1()
+                                .border_color(if act { p.accent } else { p.border })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |app, _, _, cx| {
+                                        if let Some(ModalState::NewSession { governance, .. }) =
+                                            &mut app.modal
+                                        {
+                                            *governance = g_set.clone();
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::ui_px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if act { p.accent } else { p.text_primary })
+                                        .truncate()
+                                        .child(gtitle),
+                                )
+                                .child(
+                                    div()
+                                        .mt_0p5()
+                                        .text_size(crate::theme::ui_px(9.0))
+                                        .text_color(p.text_muted)
+                                        .child(gdesc),
+                                )
+                        }),
+                    );
+
                     body = body
+                        .child(field_label("协作治理机制 (Governance)", p))
+                        .child(gov_row)
                         .child(field_label("团队预设模板", p))
                         .child(tmpl_cards)
                         .child(
@@ -4181,54 +4258,58 @@ impl WorkspaceApp {
                                 let name = name_in.read(cx).text().trim().to_string();
                                 let model = model_in.read(cx).text().trim().to_string();
                                 let target_branch = branch_in.read(cx).text().trim().to_string();
-                                let (drv, sess_mode, chosen_tmpl, chosen_subs) = match &app.modal {
-                                    Some(ModalState::NewSession {
-                                        driver,
-                                        mode,
-                                        template_id,
-                                        sub_repos,
-                                        enable_isolation,
-                                        isolation_kind,
-                                        ..
-                                    }) => {
-                                        let subs: Vec<SubRepoSpec> = sub_repos
-                                            .iter()
-                                            .filter(|s| s.selected)
-                                            .map(|s| {
-                                                let mut sp = s.spec.clone();
-                                                if *enable_isolation
-                                                    && s.isolate_write
-                                                    && sp.is_git
-                                                {
-                                                    sp.isolation_mode = isolation_kind.clone();
-                                                    sp.target_branch = target_branch.clone();
-                                                } else {
-                                                    sp.isolation_mode = "none".to_string();
-                                                    sp.target_branch.clear();
-                                                }
-                                                sp
-                                            })
-                                            .collect();
-                                        let tmpl = if mode == "solo" {
-                                            String::new()
-                                        } else {
-                                            template_id.clone()
-                                        };
-                                        (driver.clone(), mode.clone(), tmpl, subs)
-                                    }
-                                    _ => (
-                                        "agy".to_string(),
-                                        "solo".to_string(),
-                                        String::new(),
-                                        Vec::new(),
-                                    ),
-                                };
-                                match app.daemon.create_session_with_template(
+                                let (drv, sess_mode, chosen_gov, chosen_tmpl, chosen_subs) =
+                                    match &app.modal {
+                                        Some(ModalState::NewSession {
+                                            driver,
+                                            mode,
+                                            governance,
+                                            template_id,
+                                            sub_repos,
+                                            enable_isolation,
+                                            isolation_kind,
+                                            ..
+                                        }) => {
+                                            let subs: Vec<SubRepoSpec> = sub_repos
+                                                .iter()
+                                                .filter(|s| s.selected)
+                                                .map(|s| {
+                                                    let mut sp = s.spec.clone();
+                                                    if *enable_isolation
+                                                        && s.isolate_write
+                                                        && sp.is_git
+                                                    {
+                                                        sp.isolation_mode = isolation_kind.clone();
+                                                        sp.target_branch = target_branch.clone();
+                                                    } else {
+                                                        sp.isolation_mode = "none".to_string();
+                                                        sp.target_branch.clear();
+                                                    }
+                                                    sp
+                                                })
+                                                .collect();
+                                            let (gov, tmpl) = if mode == "solo" {
+                                                ("autonomous".to_string(), String::new())
+                                            } else {
+                                                (governance.clone(), template_id.clone())
+                                            };
+                                            (driver.clone(), mode.clone(), gov, tmpl, subs)
+                                        }
+                                        _ => (
+                                            "agy".to_string(),
+                                            "solo".to_string(),
+                                            "autonomous".to_string(),
+                                            String::new(),
+                                            Vec::new(),
+                                        ),
+                                    };
+                                match app.daemon.create_session_full(
                                     &name,
                                     &root,
                                     &drv,
                                     &model,
                                     &sess_mode,
+                                    &chosen_gov,
                                     &chosen_tmpl,
                                     &chosen_subs,
                                 ) {
@@ -4269,6 +4350,8 @@ impl WorkspaceApp {
                 model_input,
                 workspace_mode,
                 ext_path_input,
+                scope_path_input,
+                lifecycle,
                 primary_repo,
                 remote_peer,
                 peers,
@@ -4277,11 +4360,14 @@ impl WorkspaceApp {
                 let name_in = name_input.clone();
                 let model_in = model_input.clone();
                 let ext_in = ext_path_input.clone();
+                let scope_in = scope_path_input.clone();
                 ensure_notify_on_field_change(&model_in, cx);
                 ensure_notify_on_field_change(&ext_in, cx);
+                ensure_notify_on_field_change(&scope_in, cx);
                 let cur_role = role.clone();
                 let cur_drv = driver.clone();
                 let cur_ws = workspace_mode.clone();
+                let cur_lifecycle = lifecycle.clone();
                 let cur_primary_repo = primary_repo.clone();
                 let cur_remote_peer = remote_peer.clone();
                 let peer_list = peers.clone();
@@ -4290,6 +4376,7 @@ impl WorkspaceApp {
                 let discovered = first_class_agent_clis(discover_installed_agent_clis());
                 let presets = model_presets_for_driver(&cur_drv);
                 let is_external = cur_ws == "external";
+                let is_scoped_dir = cur_ws == "scoped_dir";
                 let ext_raw = ext_in.read(cx).text().to_string();
                 let fallback_dir = self.current_work_dir();
                 let dir_candidates = if is_external {
@@ -4398,40 +4485,91 @@ impl WorkspaceApp {
                             }),
                         ),
                     )
-                    .child(field_label("工作区模式 (按需可选 Worktree)", p))
+                    .child(field_label("工作区模式 (支持非 Git 子目录隔离与按需 Worktree)", p))
                     .child(
                         div().flex().flex_wrap().gap_1p5().children(
-                            ["inherit", "readonly", "external", "worktree"]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, ws)| {
-                                    let act = cur_ws == ws;
-                                    let ws_s = ws.to_string();
-                                    div()
-                                        .id(("aw-ws", i))
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(5.0))
-                                        .cursor(CursorStyle::PointingHand)
-                                        .bg(if act { p.accent_bg } else { p.bg_sidebar })
-                                        .border_1()
-                                        .border_color(if act { p.accent } else { p.border })
-                                        .text_color(if act { p.accent } else { p.text_primary })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |app, _, _, cx| {
-                                                if let Some(ModalState::AddWorker {
-                                                    workspace_mode,
-                                                    ..
-                                                }) = &mut app.modal
-                                                {
-                                                    *workspace_mode = ws_s.clone();
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(ws)
-                                }),
+                            [
+                                ("inherit", "inherit 原地"),
+                                ("scoped_dir", "scoped_dir 子目录隔离"),
+                                ("readonly", "readonly 只读"),
+                                ("external", "external 已有目录"),
+                                ("worktree", "worktree 独立分支"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (ws, ws_label))| {
+                                let act = cur_ws == ws;
+                                let ws_s = ws.to_string();
+                                div()
+                                    .id(("aw-ws", i))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(5.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(if act { p.accent_bg } else { p.bg_sidebar })
+                                    .border_1()
+                                    .border_color(if act { p.accent } else { p.border })
+                                    .text_color(if act { p.accent } else { p.text_primary })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            if let Some(ModalState::AddWorker {
+                                                workspace_mode,
+                                                ..
+                                            }) = &mut app.modal
+                                            {
+                                                *workspace_mode = ws_s.clone();
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(ws_label)
+                            }),
+                        ),
+                    )
+                    .when(is_scoped_dir, |this| {
+                        this.child(field_label(
+                            "隔离相对子目录（相对项目根，非 Git 项目同样可用，如 services/api 或 chapter-1）",
+                            p,
+                        ))
+                        .child(scope_in.clone())
+                    })
+                    .child(field_label("生命周期 (Lifecycle)", p))
+                    .child(
+                        div().flex().flex_wrap().gap_1p5().children(
+                            [
+                                ("persistent", "常驻待命 (persistent)"),
+                                ("ephemeral", "即用即毁 (ephemeral ⚡)"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (lc, lc_label))| {
+                                let act = cur_lifecycle == lc;
+                                let lc_s = lc.to_string();
+                                div()
+                                    .id(("aw-lc", i))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(5.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(if act { p.accent_bg } else { p.bg_sidebar })
+                                    .border_1()
+                                    .border_color(if act { p.accent } else { p.border })
+                                    .text_color(if act { p.accent } else { p.text_primary })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            if let Some(ModalState::AddWorker {
+                                                lifecycle, ..
+                                            }) = &mut app.modal
+                                            {
+                                                *lifecycle = lc_s.clone();
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(lc_label)
+                            }),
                         ),
                     )
                     .when(is_external, |this| {
@@ -4769,11 +4907,13 @@ impl WorkspaceApp {
                                 let name = name_in.read(cx).text().trim().to_string();
                                 let model = model_in.read(cx).text().trim().to_string();
                                 let ext_p = expand_tilde_path(ext_in.read(cx).text().trim());
-                                let (r, d, ws, pri_repo, rem_peer) = match &app.modal {
+                                let scope_p = scope_in.read(cx).text().trim().to_string();
+                                let (r, d, ws, lc, pri_repo, rem_peer) = match &app.modal {
                                     Some(ModalState::AddWorker {
                                         role,
                                         driver,
                                         workspace_mode,
+                                        lifecycle,
                                         primary_repo,
                                         remote_peer,
                                         ..
@@ -4781,6 +4921,7 @@ impl WorkspaceApp {
                                         role.clone(),
                                         driver.clone(),
                                         workspace_mode.clone(),
+                                        lifecycle.clone(),
                                         primary_repo.clone(),
                                         remote_peer.clone(),
                                     ),
@@ -4790,7 +4931,7 @@ impl WorkspaceApp {
                                     app.set_toast("请输入角色名称", true, cx);
                                     return;
                                 }
-                                match app.daemon.add_worker_full(
+                                match app.daemon.add_worker_ext(
                                     &app.active_session_id,
                                     &name,
                                     &r,
@@ -4800,6 +4941,8 @@ impl WorkspaceApp {
                                     &ext_p,
                                     &pri_repo,
                                     &rem_peer,
+                                    &lc,
+                                    &scope_p,
                                 ) {
                                     Ok(m) => {
                                         app.close_modal(cx);

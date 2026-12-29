@@ -131,11 +131,14 @@ type CharterConfig struct {
 }
 
 type MemberTemplate struct {
-	Name      string `toml:"name" json:"name"`
-	Role      string `toml:"role" json:"role"`
-	Driver    string `toml:"driver" json:"driver"`
-	Model     string `toml:"model" json:"model"`
-	Workspace string `toml:"workspace" json:"workspace"`
+	Name        string `toml:"name" json:"name"`
+	Role        string `toml:"role" json:"role"`
+	Driver      string `toml:"driver" json:"driver"`
+	Model       string `toml:"model" json:"model"`
+	Workspace   string `toml:"workspace" json:"workspace"`
+	PrimaryRepo string `toml:"primary_repo,omitempty" json:"primary_repo,omitempty"`
+	ScopePath   string `toml:"scope_path,omitempty" json:"scope_path,omitempty"`
+	Lifecycle   string `toml:"lifecycle,omitempty" json:"lifecycle,omitempty"`
 }
 
 // HomePaths holds all resolved paths under HIVE_HOME (default ~/.hive).
@@ -886,6 +889,9 @@ func (c *Config) Validate() error {
 		if err := ValidateWorkspace(m.Workspace); err != nil {
 			return fmt.Errorf("roster_template[%d].workspace: %w", i, err)
 		}
+		if err := ValidateLifecycle(m.Lifecycle); err != nil {
+			return fmt.Errorf("roster_template[%d].lifecycle: %w", i, err)
+		}
 	}
 	return nil
 }
@@ -939,10 +945,28 @@ func ValidateRole(r string) error {
 
 func ValidateWorkspace(w string) error {
 	switch w {
-	case "readonly", "inherit", "worktree", "external":
+	case "readonly", "inherit", "worktree", "scoped_dir", "external":
 		return nil
 	default:
-		return fmt.Errorf("unsupported workspace %q (allowed: readonly, inherit, worktree, external)", w)
+		return fmt.Errorf("unsupported workspace %q (allowed: readonly, inherit, worktree, scoped_dir, external)", w)
+	}
+}
+
+func ValidateGovernance(g string) error {
+	switch strings.ToLower(strings.TrimSpace(g)) {
+	case "", "autonomous", "cooperative", "adversarial", "open":
+		return nil
+	default:
+		return fmt.Errorf("unsupported governance %q (allowed: autonomous, cooperative, adversarial, open)", g)
+	}
+}
+
+func ValidateLifecycle(l string) error {
+	switch strings.ToLower(strings.TrimSpace(l)) {
+	case "", "persistent", "ephemeral":
+		return nil
+	default:
+		return fmt.Errorf("unsupported lifecycle %q (allowed: persistent, ephemeral)", l)
 	}
 }
 

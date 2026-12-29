@@ -546,6 +546,9 @@ func (s *Server) applyTemplateToCreateSession(
 		if strings.TrimSpace(in.Mode) == "" && strings.TrimSpace(tmpl.Mode) != "" {
 			in.Mode = tmpl.Mode
 		}
+		if strings.TrimSpace(in.Governance) == "" && strings.TrimSpace(tmpl.Governance) != "" {
+			in.Governance = tmpl.Governance
+		}
 		if !in.Empty && len(tmpl.Roles) > 0 {
 			in.Templates = tmpl.ToMemberTemplates()
 		}

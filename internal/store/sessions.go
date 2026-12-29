@@ -17,6 +17,7 @@ type CreateSessionInput struct {
 	Name        string
 	RepoRoot    string
 	Mode        string
+	Governance  string
 	SubRepos    []SubRepoSpec
 	Phase       string
 	CoordDriver string
@@ -68,6 +69,13 @@ func (s *Store) CreateSession(ctx context.Context, in CreateSessionInput) (*Crea
 	default:
 		mode = "team"
 	}
+	governance := strings.ToLower(strings.TrimSpace(in.Governance))
+	if err := config.ValidateGovernance(governance); err != nil {
+		return nil, err
+	}
+	if governance == "" && mode == "solo" {
+		governance = "autonomous"
+	}
 	subReposJSON := "[]"
 	if len(in.SubRepos) > 0 {
 		if b, merr := json.Marshal(in.SubRepos); merr == nil {
@@ -117,9 +125,9 @@ func (s *Store) CreateSession(ctx context.Context, in CreateSessionInput) (*Crea
 
 	if _, err := tx.ExecContext(
 		ctx,
-		`INSERT INTO hive_sessions (id, name, repo_root, mode, sub_repos_json, phase, verdict, plan_json, status, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, 'IN_PROGRESS', '{}', 'active', ?, ?)`,
-		sid, name, in.RepoRoot, mode, subReposJSON, phase, nowUnix, nowUnix,
+		`INSERT INTO hive_sessions (id, name, repo_root, mode, governance, sub_repos_json, phase, verdict, plan_json, status, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 'IN_PROGRESS', '{}', 'active', ?, ?)`,
+		sid, name, in.RepoRoot, mode, governance, subReposJSON, phase, nowUnix, nowUnix,
 	); err != nil {
 		return nil, fmt.Errorf("insert hive_session %q: %w", name, err)
 	}
@@ -143,6 +151,7 @@ func (s *Store) CreateSession(ctx context.Context, in CreateSessionInput) (*Crea
 			CreatedBy:       "human",
 			LastHeartbeatAt: nowUnix,
 			CreatedAt:       nowUnix,
+			Lifecycle:       "persistent",
 		}
 		if err := insertMemberTx(ctx, tx, soloMember); err != nil {
 			return nil, err
@@ -161,6 +170,7 @@ func (s *Store) CreateSession(ctx context.Context, in CreateSessionInput) (*Crea
 			CreatedBy:       "template",
 			LastHeartbeatAt: nowUnix,
 			CreatedAt:       nowUnix,
+			Lifecycle:       "persistent",
 		}
 		if err := insertMemberTx(ctx, tx, coord); err != nil {
 			return nil, err
@@ -193,6 +203,13 @@ func (s *Store) CreateSession(ctx context.Context, in CreateSessionInput) (*Crea
 					initialOwner = tmpl.Name
 				}
 
+				lifecycle := strings.ToLower(strings.TrimSpace(tmpl.Lifecycle))
+				if err := config.ValidateLifecycle(lifecycle); err != nil {
+					return nil, err
+				}
+				if lifecycle == "" {
+					lifecycle = "persistent"
+				}
 				m := Member{
 					SessionID:       sid,
 					Name:            tmpl.Name,
@@ -204,6 +221,9 @@ func (s *Store) CreateSession(ctx context.Context, in CreateSessionInput) (*Crea
 					CreatedBy:       "template",
 					LastHeartbeatAt: nowUnix,
 					CreatedAt:       nowUnix,
+					PrimaryRepo:     strings.TrimSpace(tmpl.PrimaryRepo),
+					Lifecycle:       lifecycle,
+					ScopePath:       strings.TrimSpace(tmpl.ScopePath),
 				}
 				if err := insertMemberTx(ctx, tx, m); err != nil {
 					return nil, err
@@ -254,6 +274,7 @@ func (s *Store) CreateSession(ctx context.Context, in CreateSessionInput) (*Crea
 		Name:         name,
 		RepoRoot:     in.RepoRoot,
 		Mode:         mode,
+		Governance:   governance,
 		SubRepos:     in.SubRepos,
 		Phase:        phase,
 		Verdict:      "IN_PROGRESS",
@@ -285,10 +306,10 @@ func (s *Store) CreateSession(ctx context.Context, in CreateSessionInput) (*Crea
 func (s *Store) ListSessions(ctx context.Context, repoRoot string, includeAll bool) ([]Session, error) {
 	query := `
 SELECT
-    hs.id, hs.name, hs.repo_root, COALESCE(hs.mode, 'team'), COALESCE(hs.sub_repos_json, '[]'),
+    hs.id, hs.name, hs.repo_root, COALESCE(hs.mode, 'team'), COALESCE(hs.governance, ''), COALESCE(hs.sub_repos_json, '[]'),
     hs.phase, hs.verdict, hs.plan_json, hs.status, hs.created_at, hs.updated_at,
     COALESCE((SELECT MAX(seq) FROM board_posts bp WHERE bp.session_id = hs.id), 0) AS latest_seq,
-    COALESCE((SELECT COUNT(*) FROM members m WHERE m.session_id = hs.id AND m.state != 'killed'), 0) AS member_count,
+    COALESCE((SELECT COUNT(*) FROM members m WHERE m.session_id = hs.id AND m.state NOT IN ('killed', 'retired')), 0) AS member_count,
     COALESCE((SELECT COUNT(*) FROM members m WHERE m.session_id = hs.id AND m.state = 'working'), 0) AS working_count,
     COALESCE(wl.owner_member, '') AS lock_owner,
     COALESCE(wl.uses_main_tree, 0) AS uses_main_tree
@@ -314,7 +335,7 @@ LEFT JOIN write_leases wl ON wl.session_id = hs.id AND wl.repo_root = hs.repo_ro
 		var usesMain int
 		var subReposRaw string
 		if err := rows.Scan(
-			&sess.ID, &sess.Name, &sess.RepoRoot, &sess.Mode, &subReposRaw,
+			&sess.ID, &sess.Name, &sess.RepoRoot, &sess.Mode, &sess.Governance, &subReposRaw,
 			&sess.Phase, &sess.Verdict,
 			&sess.PlanJSON, &sess.Status, &sess.CreatedAt, &sess.UpdatedAt,
 			&sess.LatestSeq, &sess.MemberCount, &sess.WorkingCount, &sess.LockOwner, &usesMain,
@@ -337,17 +358,17 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (*Session, err
 	var subReposRaw string
 	err := s.db.QueryRowContext(ctx, `
 SELECT
-    hs.id, hs.name, hs.repo_root, COALESCE(hs.mode, 'team'), COALESCE(hs.sub_repos_json, '[]'),
+    hs.id, hs.name, hs.repo_root, COALESCE(hs.mode, 'team'), COALESCE(hs.governance, ''), COALESCE(hs.sub_repos_json, '[]'),
     hs.phase, hs.verdict, hs.plan_json, hs.status, hs.created_at, hs.updated_at,
     COALESCE((SELECT MAX(seq) FROM board_posts bp WHERE bp.session_id = hs.id), 0),
-    COALESCE((SELECT COUNT(*) FROM members m WHERE m.session_id = hs.id AND m.state != 'killed'), 0),
+    COALESCE((SELECT COUNT(*) FROM members m WHERE m.session_id = hs.id AND m.state NOT IN ('killed', 'retired')), 0),
     COALESCE((SELECT COUNT(*) FROM members m WHERE m.session_id = hs.id AND m.state = 'working'), 0),
     COALESCE(wl.owner_member, ''),
     COALESCE(wl.uses_main_tree, 0)
 FROM hive_sessions hs
 LEFT JOIN write_leases wl ON wl.session_id = hs.id AND wl.repo_root = hs.repo_root
 WHERE hs.id = ?`, sessionID).Scan(
-		&sess.ID, &sess.Name, &sess.RepoRoot, &sess.Mode, &subReposRaw,
+		&sess.ID, &sess.Name, &sess.RepoRoot, &sess.Mode, &sess.Governance, &subReposRaw,
 		&sess.Phase, &sess.Verdict,
 		&sess.PlanJSON, &sess.Status, &sess.CreatedAt, &sess.UpdatedAt,
 		&sess.LatestSeq, &sess.MemberCount, &sess.WorkingCount, &sess.LockOwner, &usesMain,

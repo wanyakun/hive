@@ -38,8 +38,8 @@ func TestMemoryAndTemplatesCLICommands(t *testing.T) {
 	if err := json.Unmarshal(tplBuf.Bytes(), &list); err != nil {
 		t.Fatalf("unmarshal templates json: %v\nraw=%s", err, tplBuf.String())
 	}
-	if len(list) != 3 {
-		t.Fatalf("expected 3 built-in templates, got %d", len(list))
+	if len(list) != 4 {
+		t.Fatalf("expected 4 built-in templates, got %d", len(list))
 	}
 
 	// 2. hive templates writing-editorial (human-readable detail)

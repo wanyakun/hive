@@ -499,9 +499,6 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		if err != nil {
 			return nil, err
 		}
-		if agent == "" {
-			agent = "coord"
-		}
 		var res daemon.SpawnWorkerResult
 		err = s.client.Call(ctx, "worker.spawn", daemon.SpawnWorkerParams{
 			SessionID:     sid,
@@ -515,6 +512,8 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			TTL:           argString(args, "ttl"),
 			PrimaryRepo:   strings.TrimSpace(argString(args, "primary_repo")),
 			RemotePeer:    strings.TrimSpace(argString(args, "peer", "remote_peer")),
+			Lifecycle:     strings.TrimSpace(argString(args, "lifecycle")),
+			ScopePath:     strings.TrimSpace(argString(args, "scope_path")),
 		}, &res)
 		return res, err
 
@@ -522,9 +521,6 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		sid, agent, err := s.resolveIdentity(ctx, args)
 		if err != nil {
 			return nil, err
-		}
-		if agent == "" {
-			agent = "coord"
 		}
 		var m store.Member
 		err = s.client.Call(ctx, "worker.retire", daemon.RetireWorkerParams{
@@ -535,6 +531,30 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			Force:         argBool(args, "force", false),
 		}, &m)
 		return m, err
+
+	case "hive_atlas_read":
+		sid, _, err := s.resolveIdentity(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		var doc memory.AtlasDoc
+		err = s.client.Call(ctx, "atlas.read", daemon.AtlasReadParams{
+			SessionID: sid,
+		}, &doc)
+		return doc, err
+
+	case "hive_atlas_build":
+		sid, _, err := s.resolveIdentity(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		var doc memory.AtlasDoc
+		err = s.client.Call(ctx, "atlas.build", daemon.AtlasBuildParams{
+			SessionID: sid,
+			Deep:      argBool(args, "deep", false),
+			Async:     argBool(args, "async", true),
+		}, &doc)
+		return doc, err
 
 	case "hive_memory_read":
 		sid, _, err := s.resolveIdentity(ctx, args)
@@ -732,7 +752,7 @@ func toolDefinitions() []map[string]any {
 				"properties": map[string]any{
 					"session_id":         map[string]any{"type": "string"},
 					"agent":              map[string]any{"type": "string", "description": "发帖者名称"},
-					"type":               map[string]any{"type": "string", "enum": []string{"BRIEF", "PATCH", "REVIEW", "TELEMETRY", "DECISION", "QUESTION", "HUMAN_STEER", "SYSTEM_ALERT", "PROGRESS"}},
+					"type":               map[string]any{"type": "string", "enum": []string{"BRIEF", "PATCH", "REVIEW", "TELEMETRY", "DECISION", "QUESTION", "HUMAN_STEER", "SYSTEM_ALERT", "PROGRESS", "REPORT"}},
 					"mentions":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"title":              map[string]any{"type": "string"},
 					"body":               map[string]any{"type": "string"},
@@ -800,7 +820,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "hive_worker_spawn",
-			"description": "（仅 @coord）在护栏内按需动态创建新角色（支持多仓 primary_repo 与远端 peer；推荐 worktree 隔离分支；自动建工作树、发首条 BRIEF 并唤醒执行）。",
+			"description": "（@coord 或 Solo 主控）按需动态孵化子 Worker（支持多仓 primary_repo、普通目录 scoped_dir、即用即毁 lifecycle=ephemeral 与远端 peer；自动初始化工作区、发首条 BRIEF 并唤醒执行）。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -810,13 +830,37 @@ func toolDefinitions() []map[string]any {
 					"role":         map[string]any{"type": "string", "enum": []string{"worker", "verifier", "monitor"}},
 					"driver":       map[string]any{"type": "string", "enum": []string{"agy", "codex", "claude", "gemini", "opencode", "acp"}},
 					"model":        map[string]any{"type": "string"},
-					"workspace":    map[string]any{"type": "string", "enum": []string{"worktree", "inherit", "readonly"}},
+					"workspace":    map[string]any{"type": "string", "enum": []string{"worktree", "scoped_dir", "inherit", "readonly"}},
+					"lifecycle":    map[string]any{"type": "string", "enum": []string{"ephemeral", "persistent"}, "description": "ephemeral=一次性任务完成发 REPORT/PATCH 后自动退役释放配额（Solo 默认）；persistent=常驻待命"},
+					"scope_path":   map[string]any{"type": "string", "description": "可选：搭配 workspace=scoped_dir 指定相对子文件夹路径（原生支持非 Git 普通目录隔离）"},
 					"primary_repo": map[string]any{"type": "string", "description": "可选：多仓场景下该成员主攻子仓名称或路径"},
 					"peer":         map[string]any{"type": "string", "description": "可选：远端协作节点名称"},
 					"brief":        map[string]any{"type": "string"},
-					"ttl":          map[string]any{"type": "string", "description": "自动回收 TTL，如 2h / 30m"},
+					"ttl":          map[string]any{"type": "string", "description": "自动回收 TTL，如 20m / 2h"},
 				},
 				"required": []string{"name", "role", "driver", "workspace", "brief"},
+			},
+		},
+		{
+			"name":        "hive_atlas_read",
+			"description": "读取当前项目的工作区拓扑图谱（.hive/ATLAS.md），快速了解多仓/多目录结构、技术栈、文档指针与构建入口。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "可选：目标 Hive Session ID"},
+				},
+			},
+		},
+		{
+			"name":        "hive_atlas_build",
+			"description": "扫描并构建/刷新当前项目的工作区拓扑图谱（L0 零 Token 瞬时扫描；deep=true 时可选异步提炼 L1 语义关系）。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "可选：目标 Hive Session ID"},
+					"deep":       map[string]any{"type": "boolean", "description": "是否在 L0 之后执行 L1 跨模块语义提炼"},
+					"async":      map[string]any{"type": "boolean", "description": "L1 语义提炼是否在后台异步运行（默认 true）"},
+				},
 			},
 		},
 		{

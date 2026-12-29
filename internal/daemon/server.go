@@ -28,6 +28,7 @@ var (
 		"DECISION":     true,
 		"SYSTEM_ALERT": true,
 		"HUMAN_STEER":  true,
+		"REPORT":       true,
 	}
 	coordMilestoneVerdicts = map[string]bool{
 		"READY_FOR_HUMAN_GATE":          true,
@@ -112,6 +113,12 @@ type Server struct {
 	swapInspector      func() int64
 	diskInspector      func(path string) float64
 	lowDiskAlertedAt   map[string]int64
+
+	atlasMu       sync.Mutex
+	atlasBuilding map[string]bool
+
+	waitersMu     sync.Mutex
+	activeWaiters map[string]int
 }
 
 func NewServer(paths config.HomePaths, st *store.Store) *Server {
@@ -492,6 +499,7 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 			Name:        p.Name,
 			RepoRoot:    repoRoot,
 			Mode:        p.Mode,
+			Governance:  p.Governance,
 			SubRepos:    p.SubRepos,
 			Phase:       phase,
 			CoordDriver: coordDriver,
@@ -521,33 +529,38 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 			}
 			res.Session.SubRepos = prepared
 		}
-		// Provision real git worktrees for any member initialized with workspace_mode="worktree".
-		if worktree.IsGitRepo(repoRoot) {
-			for i := range res.Members {
-				m := &res.Members[i]
-				if m.WorkspaceMode == "worktree" {
-					wtPath, br, wtErr := s.createWorktreeWithSharedDirs(repoRoot, res.Session.ID, res.Session.Name, m.Name, cfg.Worktree.SharedDirs)
-					if wtErr != nil {
-						// Roll back created worktrees & session to avoid partial orphan state.
-						for j := 0; j < i; j++ {
-							if res.Members[j].WorktreePath != "" {
-								_ = worktree.Remove(repoRoot, res.Members[j].WorktreePath, res.Members[j].BranchName, true)
-							}
-						}
-						for _, sr := range res.Session.SubRepos {
-							if sr.EffectivePath != "" && worktree.IsManagedWorktreePath(s.paths.Root, sr.EffectivePath) {
-								_ = worktree.Remove(sr.Path, sr.EffectivePath, sr.TargetBranch, true)
-							}
-						}
-						_ = s.store.DeleteSession(ctx, res.Session.ID)
-						return errResp(req.ID, wtErr)
-					}
-					if err := s.store.SetMemberWorktree(ctx, res.Session.ID, m.Name, wtPath, br); err != nil {
-						return errResp(req.ID, err)
-					}
-					m.WorktreePath = wtPath
-					m.BranchName = br
+		// Provision real git worktrees or scoped subdirectories for initial template members.
+		for i := range res.Members {
+			m := &res.Members[i]
+			if m.WorkspaceMode == "scoped_dir" {
+				scopeDir := gate.ResolveMemberRepoWorkDir(&res.Session, m, "")
+				if scopeDir != "" {
+					_ = os.MkdirAll(scopeDir, 0o755)
 				}
+				continue
+			}
+			if m.WorkspaceMode == "worktree" && worktree.IsGitRepo(repoRoot) {
+				wtPath, br, wtErr := s.createWorktreeWithSharedDirs(repoRoot, res.Session.ID, res.Session.Name, m.Name, cfg.Worktree.SharedDirs)
+				if wtErr != nil {
+					// Roll back created worktrees & session to avoid partial orphan state.
+					for j := 0; j < i; j++ {
+						if res.Members[j].WorktreePath != "" {
+							_ = worktree.Remove(repoRoot, res.Members[j].WorktreePath, res.Members[j].BranchName, true)
+						}
+					}
+					for _, sr := range res.Session.SubRepos {
+						if sr.EffectivePath != "" && worktree.IsManagedWorktreePath(s.paths.Root, sr.EffectivePath) {
+							_ = worktree.Remove(sr.Path, sr.EffectivePath, sr.TargetBranch, true)
+						}
+					}
+					_ = s.store.DeleteSession(ctx, res.Session.ID)
+					return errResp(req.ID, wtErr)
+				}
+				if err := s.store.SetMemberWorktree(ctx, res.Session.ID, m.Name, wtPath, br); err != nil {
+					return errResp(req.ID, err)
+				}
+				m.WorktreePath = wtPath
+				m.BranchName = br
 			}
 		}
 		return okResp(req.ID, res)
@@ -609,6 +622,9 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 		})
 		if err != nil {
 			return errResp(req.ID, err)
+		}
+		if res.BackfilledSourceAtlas && strings.TrimSpace(res.SourceProjectRoot) != "" {
+			s.triggerBackgroundAtlasEnrich(res.SourceProjectRoot, "", nil)
 		}
 		return okResp(req.ID, res)
 
@@ -779,6 +795,7 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 			ttl = &exp
 		}
 		storageWS := p.WorkspaceMode
+		scopePath := strings.TrimSpace(p.ScopePath)
 		extPath := strings.TrimSpace(p.WorktreePath)
 		if storageWS == "external" {
 			if extPath == "" {
@@ -800,6 +817,18 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 				storageWS = "worktree"
 			}
 		}
+		// Graceful fallback on non-Git projects: workspace_mode=worktree automatically becomes scoped_dir isolation.
+		if extPath == "" && storageWS == "worktree" {
+			checkRoot := sess.RepoRoot
+			if strings.TrimSpace(p.PrimaryRepo) != "" {
+				if cand := gate.ResolveMemberRepoWorkDir(sess, &store.Member{PrimaryRepo: p.PrimaryRepo}, ""); cand != "" {
+					checkRoot = cand
+				}
+			}
+			if !worktree.IsGitRepo(checkRoot) {
+				storageWS = "scoped_dir"
+			}
+		}
 		m, err := s.store.AddMember(ctx, store.AddMemberInput{
 			SessionID:       p.SessionID,
 			Name:            p.Name,
@@ -812,11 +841,21 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 			TTLExpiresAt:    ttl,
 			PrimaryRepo:     p.PrimaryRepo,
 			RemotePeer:      p.RemotePeer,
+			Lifecycle:       p.Lifecycle,
+			ScopePath:       scopePath,
 		})
 		if err != nil {
 			return errResp(req.ID, err)
 		}
-		if extPath != "" {
+		if m.WorkspaceMode == "scoped_dir" {
+			scopeDir := gate.ResolveMemberRepoWorkDir(sess, m, "")
+			if scopeDir != "" {
+				if mkErr := os.MkdirAll(scopeDir, 0o755); mkErr != nil {
+					_ = s.store.RemoveMember(ctx, p.SessionID, m.Name)
+					return errResp(req.ID, fmt.Errorf("创建隔离目录 %s 失败: %w", scopeDir, mkErr))
+				}
+			}
+		} else if extPath != "" {
 			br := strings.TrimSpace(p.BranchName)
 			if br == "" && worktree.IsGitRepo(extPath) {
 				br = worktree.CurrentBranch(extPath)
@@ -1145,10 +1184,10 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 		}
 		if !post.Silent {
 			s.notifyExternalBridgeIfNeeded(ctx, sess, cfg, post)
-			if coordMember, cerr := s.store.GetMember(ctx, p.SessionID, "coord"); cerr == nil {
-				s.waker.WakeIfNeeded(ctx, sess, coordMember, post)
-			}
-			if gate.ShouldEscalateToHuman(cfg.Gates, post) {
+			s.notifySessionLeadIfReady(ctx, sess, post)
+			effGov := sess.EffectiveGovernance(cfg.Gates.EnforceLockHandoff)
+			enforceEscalation := effGov == "" || effGov == "adversarial"
+			if enforceEscalation && gate.ShouldEscalateToHuman(cfg.Gates, post) {
 				s.postSystemAlert(
 					ctx,
 					p.SessionID,
@@ -1288,7 +1327,7 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return badParams(req.ID, err)
 		}
-		if err := s.requireCoordinatorOrHuman(ctx, p.SessionID, p.Actor); err != nil {
+		if err := s.requireLeadOrCoordinatorOrHuman(ctx, p.SessionID, p.Actor); err != nil {
 			return errResp(req.ID, err)
 		}
 		if err := store.ValidatePlanDAG(p.Threads); err != nil {
@@ -1551,6 +1590,10 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 		resp, _ := s.HandleMemoryRPC(ctx, req)
 		return resp
 
+	case "atlas.read", "atlas.write", "atlas.build":
+		resp, _ := s.HandleAtlasRPC(ctx, req)
+		return resp
+
 	case "notify.get_config":
 		return s.handleNotifyGetConfig(ctx, req)
 
@@ -1590,6 +1633,8 @@ func (s *Server) handleWait(ctx context.Context, p WaitParams) (*WaitResult, err
 	// Subscribe BEFORE checking unread posts so no event is missed in the gap.
 	ch, cancel := s.hub.Subscribe(p.SessionID)
 	defer cancel()
+	s.incActiveWaiter(p.SessionID, m.Name)
+	defer s.decActiveWaiter(p.SessionID, m.Name)
 
 	// Immediate check for offline unread posts.
 	unread, err := s.store.ReadPosts(ctx, store.ReadPostsInput{
@@ -1800,31 +1845,206 @@ func errResp(id string, err error) RPCResponse {
 	return RPCResponse{ID: id, OK: false, Error: &RPCError{Code: code, Message: err.Error()}}
 }
 
-func (s *Server) requireCoordinatorOrHuman(ctx context.Context, sessionID, actor string) error {
+func (s *Server) incActiveWaiter(sessionID, agent string) {
+	key := sessionID + ":" + strings.TrimPrefix(strings.TrimSpace(agent), "@")
+	s.waitersMu.Lock()
+	if s.activeWaiters == nil {
+		s.activeWaiters = make(map[string]int)
+	}
+	s.activeWaiters[key]++
+	s.waitersMu.Unlock()
+}
+
+func (s *Server) decActiveWaiter(sessionID, agent string) {
+	key := sessionID + ":" + strings.TrimPrefix(strings.TrimSpace(agent), "@")
+	s.waitersMu.Lock()
+	if s.activeWaiters != nil {
+		s.activeWaiters[key]--
+		if s.activeWaiters[key] <= 0 {
+			delete(s.activeWaiters, key)
+		}
+	}
+	s.waitersMu.Unlock()
+}
+
+func (s *Server) hasActiveWaiter(sessionID, agent string) bool {
+	key := sessionID + ":" + strings.TrimPrefix(strings.TrimSpace(agent), "@")
+	s.waitersMu.Lock()
+	defer s.waitersMu.Unlock()
+	return s.activeWaiters[key] > 0
+}
+
+func (s *Server) findSessionLead(ctx context.Context, sess *store.Session) *store.Member {
+	if sess == nil {
+		return nil
+	}
+	if !sess.IsSolo() {
+		if coord, err := s.store.GetMember(ctx, sess.ID, "coord"); err == nil && coord != nil {
+			return coord
+		}
+	}
+	members, err := s.store.ListMembers(ctx, sess.ID)
+	if err != nil {
+		return nil
+	}
+	for i := range members {
+		if sess.IsLeadMember(&members[i]) {
+			cp := members[i]
+			return &cp
+		}
+	}
+	return nil
+}
+
+// notifySessionLeadIfReady implements the Batch Wake Bridge for both Team @coord and Elastic Solo Lead.
+// When multiple ephemeral burst workers are still running/pending in the session, non-urgent completion posts
+// are coalesced until the last ephemeral worker settles so the interactive Lead wakes once with all reports.
+func (s *Server) notifySessionLeadIfReady(ctx context.Context, sess *store.Session, post *store.BoardPost) {
+	if sess == nil || post == nil || post.Silent {
+		return
+	}
+	lead := s.findSessionLead(ctx, sess)
+	if lead == nil || post.Author == lead.Name {
+		return
+	}
+
+	isUrgent := post.Type == "QUESTION" || post.Type == "SYSTEM_ALERT" || hasMention(post.Mentions, "human")
+	// Check if post matches wake criteria for this Lead.
+	matched := false
+	if lead.Role == "coordinator" {
+		matched = matchSinglePostForWake(lead, *post, false) != ""
+	} else {
+		matched = isUrgent || hasMention(post.Mentions, lead.Name) || coordMilestoneTypes[post.Type] || post.Type == "PATCH"
+	}
+	if !matched {
+		return
+	}
+
+	// Fan-out batch barrier: non-urgent posts from ephemeral workers are always coalesced into the
+	// post-settle wake (`notifySessionLeadAfterEphemeralSettle`) so each fan-out burst wakes the Lead
+	// exactly once after all ephemeral workers finish and auto-retire.
+	if !isUrgent {
+		if authorM, aerr := s.store.GetMember(ctx, sess.ID, post.Author); aerr == nil && authorM != nil && authorM.IsEphemeral() {
+			return
+		}
+		if s.scheduler != nil && s.scheduler.HasActiveEphemeralWorkers(ctx, sess.ID, post.Author) {
+			return
+		}
+	}
+
+	s.dispatchLeadWake(sess, lead, post, "")
+}
+
+// notifySessionLeadAfterEphemeralSettle releases the batch wake barrier once the last active ephemeral
+// worker in sessionID finishes or retires, waking the interactive Lead with one aggregated notification.
+func (s *Server) notifySessionLeadAfterEphemeralSettle(ctx context.Context, sess *store.Session, settledMember string) {
+	if sess == nil || s.scheduler == nil {
+		return
+	}
+	if s.scheduler.HasActiveEphemeralWorkers(ctx, sess.ID, settledMember) {
+		return
+	}
+	lead := s.findSessionLead(ctx, sess)
+	if lead == nil {
+		return
+	}
+	unread, err := s.store.ReadPosts(ctx, store.ReadPostsInput{
+		SessionID: sess.ID,
+		Agent:     lead.Name,
+		SinceSeq:  lead.LastReadSeq,
+		FullBody:  false,
+	})
+	if err != nil || len(unread) == 0 {
+		return
+	}
+	var reportAuthors []string
+	seen := map[string]bool{}
+	latest := unread[len(unread)-1]
+	for _, p := range unread {
+		if p.Silent || p.Author == lead.Name {
+			continue
+		}
+		if !seen[p.Author] {
+			seen[p.Author] = true
+			reportAuthors = append(reportAuthors, "@"+p.Author)
+		}
+	}
+	if len(reportAuthors) == 0 {
+		return
+	}
+	customPrompt := fmt.Sprintf(
+		"[HIVE 批次任务汇聚 #%d] 派出的临时 Worker（%s）已全部完成并自动退役，请调用 MCP hive_read(session_id=%q, agent=%q, mark_read=true) 一次性读取全部汇总报告并继续。",
+		latest.Seq, strings.Join(reportAuthors, ", "), sess.ID, lead.Name,
+	)
+	s.dispatchLeadWake(sess, lead, &latest, customPrompt)
+}
+
+func (s *Server) dispatchLeadWake(sess *store.Session, lead *store.Member, post *store.BoardPost, customPrompt string) {
+	if sess == nil || lead == nil || post == nil {
+		return
+	}
+	// Channel 2: live interactive terminal bridge (Solo Lead or interactive @coord).
+	// Skip terminal injection when the Lead is actively blocking in `board.wait` (Channel 1) to avoid double-wake.
+	if !s.hasActiveWaiter(sess.ID, lead.Name) && s.termBridge != nil && s.termBridge.HasLiveTerminal(sess.ID, lead.Name) {
+		prompt := customPrompt
+		if prompt == "" {
+			prompt = fmt.Sprintf(
+				"[HIVE 协作唤醒 #%d] 收到 @%s 的 %s 汇报，请调用 MCP hive_read(session_id=%q, agent=%q, mark_read=true) 审阅并汇总。",
+				post.Seq, post.Author, post.Type, sess.ID, lead.Name,
+			)
+		}
+		ev := TerminalWakeEvent{
+			SessionID:  sess.ID,
+			MemberName: lead.Name,
+			TriggerSeq: post.Seq,
+			PostType:   post.Type,
+			Author:     post.Author,
+			Prompt:     prompt,
+			TS:         time.Now().Unix(),
+		}
+		if s.termBridge.DispatchWake(ev) {
+			return
+		}
+	}
+	// Channel 3: Codex reverse-wake queue for bound interactive codex leads.
+	if s.waker != nil {
+		s.waker.WakeIfNeeded(context.Background(), sess, lead, post)
+	}
+}
+
+func (s *Server) requireLeadOrCoordinatorOrHuman(ctx context.Context, sessionID, actor string) error {
 	actor = strings.TrimSpace(strings.TrimPrefix(actor, "@"))
 	if actor == "" || actor == "human" {
 		return nil
+	}
+	sess, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return err
 	}
 	m, err := s.store.GetMember(ctx, sessionID, actor)
 	if err != nil {
 		return fmt.Errorf("%w: unknown actor %q", store.ErrPermissionDenied, actor)
 	}
-	if m.Role != "coordinator" {
-		return fmt.Errorf("%w: 仅 @coord 或 @human 可执行该操作，@%s (%s) 无权调用", store.ErrPermissionDenied, m.Name, m.Role)
+	if !sess.IsLeadMember(m) {
+		return fmt.Errorf("%w: 仅会话主控（@coord / Solo 主智能体）或 @human 可执行该操作，@%s (%s) 无权调用", store.ErrPermissionDenied, m.Name, m.Role)
 	}
 	return nil
 }
 
 func (s *Server) handleSpawnWorker(ctx context.Context, p SpawnWorkerParams) (*SpawnWorkerResult, error) {
-	actor := strings.TrimSpace(strings.TrimPrefix(p.Actor, "@"))
-	if actor == "" {
-		actor = "coord"
-	}
-	if err := s.requireCoordinatorOrHuman(ctx, p.SessionID, actor); err != nil {
-		return nil, err
-	}
 	sess, err := s.store.GetSession(ctx, p.SessionID)
 	if err != nil {
+		return nil, err
+	}
+	actor := strings.TrimSpace(strings.TrimPrefix(p.Actor, "@"))
+	if actor == "" {
+		if lead := s.findSessionLead(ctx, sess); lead != nil {
+			actor = lead.Name
+		} else {
+			actor = "coord"
+		}
+	}
+	if err := s.requireLeadOrCoordinatorOrHuman(ctx, p.SessionID, actor); err != nil {
 		return nil, err
 	}
 	cfg, err := config.LoadRepoConfig(sess.RepoRoot)
@@ -1832,27 +2052,60 @@ func (s *Server) handleSpawnWorker(ctx context.Context, p SpawnWorkerParams) (*S
 		return nil, err
 	}
 
+	lifecycle := strings.ToLower(strings.TrimSpace(p.Lifecycle))
+	if err := config.ValidateLifecycle(lifecycle); err != nil {
+		return nil, err
+	}
+	if lifecycle == "" {
+		if sess.IsSolo() {
+			lifecycle = "ephemeral"
+		} else {
+			lifecycle = "persistent"
+		}
+	}
+
 	ws := strings.TrimSpace(p.WorkspaceMode)
+	scopePath := strings.TrimSpace(p.ScopePath)
 	if ws == "" {
-		ws = "worktree"
+		if scopePath != "" {
+			ws = "scoped_dir"
+		} else {
+			ws = "worktree"
+		}
 	}
 	// If spawning with workspace="inherit" when this session already has an active inherit member,
-	// gracefully downgrade to isolated "worktree" to avoid multiple writers trampling the main tree.
+	// gracefully downgrade to isolated "worktree" (or "scoped_dir" for non-Git repos).
 	if ws == "inherit" {
 		if existingMembers, merr := s.store.ListMembers(ctx, p.SessionID); merr == nil {
 			for _, em := range existingMembers {
-				if em.State != "killed" && em.WorkspaceMode == "inherit" {
+				if em.State != "killed" && em.State != "retired" && em.WorkspaceMode == "inherit" {
 					ws = "worktree"
 					break
 				}
 			}
 		}
 	}
+	// Non-Git fallback: workspace="worktree" becomes scoped_dir isolation instead of falling back to unisolated root.
+	if ws == "worktree" {
+		checkRoot := sess.RepoRoot
+		if strings.TrimSpace(p.PrimaryRepo) != "" {
+			if cand := gate.ResolveMemberRepoWorkDir(sess, &store.Member{PrimaryRepo: p.PrimaryRepo}, ""); cand != "" {
+				checkRoot = cand
+			}
+		}
+		if !worktree.IsGitRepo(checkRoot) {
+			ws = "scoped_dir"
+		}
+	}
 
-	// Hard guardrail: bind TTL (defaulting to .hive.toml default_dynamic_ttl).
+	// Hard guardrail: bind TTL (shorter 20m default for ephemeral burst workers).
 	ttlStr := strings.TrimSpace(p.TTL)
 	if ttlStr == "" {
-		ttlStr = cfg.Limits.DefaultDynamicTTL
+		if lifecycle == "ephemeral" {
+			ttlStr = "20m"
+		} else {
+			ttlStr = cfg.Limits.DefaultDynamicTTL
+		}
 	}
 	if ttlStr == "" {
 		ttlStr = "2h"
@@ -1866,6 +2119,8 @@ func (s *Server) handleSpawnWorker(ctx context.Context, p SpawnWorkerParams) (*S
 	createdBy := "coord"
 	if actor == "human" {
 		createdBy = "human"
+	} else if sess.IsSolo() {
+		createdBy = "lead"
 	}
 	name := strings.TrimSpace(strings.TrimPrefix(p.Name, "@"))
 	addIn := store.AddMemberInput{
@@ -1880,17 +2135,31 @@ func (s *Server) handleSpawnWorker(ctx context.Context, p SpawnWorkerParams) (*S
 		TTLExpiresAt:    &ttlExp,
 		PrimaryRepo:     p.PrimaryRepo,
 		RemotePeer:      p.RemotePeer,
+		Lifecycle:       lifecycle,
+		ScopePath:       scopePath,
 	}
 	m, err := s.store.AddMember(ctx, addIn)
 	if err != nil && ws == "inherit" && errors.Is(err, store.ErrMainTreeOccupied) {
-		// Another active Hive Session occupies this repo's main tree: auto-downgrade to isolated worktree.
-		addIn.WorkspaceMode = "worktree"
+		// Another active Hive Session occupies this repo's main tree: auto-downgrade to isolated worktree/scoped_dir.
+		if worktree.IsGitRepo(sess.RepoRoot) {
+			addIn.WorkspaceMode = "worktree"
+		} else {
+			addIn.WorkspaceMode = "scoped_dir"
+		}
 		m, err = s.store.AddMember(ctx, addIn)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if m.WorkspaceMode == "worktree" {
+	if m.WorkspaceMode == "scoped_dir" {
+		scopeDir := gate.ResolveMemberRepoWorkDir(sess, m, "")
+		if scopeDir != "" {
+			if mkErr := os.MkdirAll(scopeDir, 0o755); mkErr != nil {
+				_ = s.store.RemoveMember(ctx, p.SessionID, m.Name)
+				return nil, fmt.Errorf("创建隔离目录 %s 失败: %w", scopeDir, mkErr)
+			}
+		}
+	} else if m.WorkspaceMode == "worktree" {
 		wtRepo := sess.RepoRoot
 		if strings.TrimSpace(m.PrimaryRepo) != "" {
 			if cand := gate.ResolveMemberRepoWorkDir(sess, m, ""); cand != "" && worktree.IsGitRepo(cand) {
@@ -1915,7 +2184,7 @@ func (s *Server) handleSpawnWorker(ctx context.Context, p SpawnWorkerParams) (*S
 		SessionID:  p.SessionID,
 		Kind:       "member",
 		TS:         time.Now().Unix(),
-		Summary:    fmt.Sprintf("spawned @%s (%s/%s, %s, ttl=%s)", m.Name, m.Role, m.Driver, m.WorkspaceMode, ttlStr),
+		Summary:    fmt.Sprintf("spawned @%s (%s/%s, %s/%s, ttl=%s)", m.Name, m.Role, m.Driver, m.WorkspaceMode, m.Lifecycle, ttlStr),
 		MemberName: m.Name,
 		Member:     m,
 	})
@@ -1923,6 +2192,10 @@ func (s *Server) handleSpawnWorker(ctx context.Context, p SpawnWorkerParams) (*S
 	briefBody := strings.TrimSpace(p.Brief)
 	if briefBody == "" {
 		briefBody = fmt.Sprintf("你已加入 Hive Session %s (%s)，请先查看态势并开始执行任务。", sess.ID, sess.Name)
+	}
+	lockRepo := m.PrimaryRepo
+	if m.WorkspaceMode == "scoped_dir" {
+		lockRepo = gate.ResolveMemberRepoWorkDir(sess, m, "")
 	}
 	post, lease, err := s.store.CreatePost(ctx, store.CreatePostInput{
 		SessionID:          p.SessionID,
@@ -1932,7 +2205,7 @@ func (s *Server) handleSpawnWorker(ctx context.Context, p SpawnWorkerParams) (*S
 		Title:              fmt.Sprintf("动态派单：@%s (%s)", m.Name, m.Role),
 		Body:               briefBody,
 		LockTo:             "keep",
-		LockRepo:           m.PrimaryRepo,
+		LockRepo:           lockRepo,
 		EnforceLockHandoff: cfg.Gates.EnforceLockHandoff,
 	})
 	if err != nil {
@@ -1951,24 +2224,31 @@ func (s *Server) handleSpawnWorker(ctx context.Context, p SpawnWorkerParams) (*S
 }
 
 func (s *Server) handleRetireWorker(ctx context.Context, p RetireWorkerParams) (*store.Member, error) {
+	sess, err := s.store.GetSession(ctx, p.SessionID)
+	if err != nil {
+		return nil, err
+	}
 	actor := strings.TrimSpace(strings.TrimPrefix(p.Actor, "@"))
 	if actor == "" {
-		actor = "coord"
+		if lead := s.findSessionLead(ctx, sess); lead != nil {
+			actor = lead.Name
+		} else {
+			actor = "coord"
+		}
 	}
-	if err := s.requireCoordinatorOrHuman(ctx, p.SessionID, actor); err != nil {
+	if err := s.requireLeadOrCoordinatorOrHuman(ctx, p.SessionID, actor); err != nil {
 		return nil, err
 	}
 	name := strings.TrimSpace(strings.TrimPrefix(p.Name, "@"))
 	if name == "coord" {
 		return nil, fmt.Errorf("%w: 禁止销毁总协调官 @coord", store.ErrPermissionDenied)
 	}
-	sess, err := s.store.GetSession(ctx, p.SessionID)
-	if err != nil {
-		return nil, err
-	}
 	m, err := s.store.GetMember(ctx, p.SessionID, name)
 	if err != nil {
 		return nil, err
+	}
+	if sess.IsLeadMember(m) {
+		return nil, fmt.Errorf("%w: 禁止销毁会话主控 @%s", store.ErrPermissionDenied, m.Name)
 	}
 
 	if m.ActiveTurnPID > 0 {

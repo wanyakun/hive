@@ -39,7 +39,8 @@ use crate::fs_browser::{
 };
 use crate::llm_quota::{LlmQuotaSnapshot, fetch_all_llm_quotas};
 use crate::models::{
-    BoardPost, CreateProjectTabMode, CreateWorktreeProjectInput, DecisionOption, DiffLineComment,
+    AtlasDocDto, BoardPost, CreateProjectTabMode, CreateWorktreeProjectInput, DecisionOption,
+    DiffLineComment,
     DiffViewMode, GitContext, ListeningPort, Member, MemoryDocDto, NavRailMode, PeerDto,
     PlanThread, ProjectGroup, QuickCommand, RepoWorktreePlan, RoleSoulItemDto, SavedSessionTabs,
     SavedTabDescriptor, Session, SessionStatus, SettingsCategory, StreamEvent, SubRepoSpec,
@@ -772,7 +773,39 @@ pub fn cleanup_linked_worktrees(
             if let Ok(rd) = std::fs::read_dir(root) {
                 for ent in rd.flatten() {
                     let fname = ent.file_name().to_string_lossy().to_string();
-                    if fname != ".DS_Store" {
+                    let p = ent.path();
+                    let removable = if fname == ".DS_Store" {
+                        true
+                    } else if fname == "AGENTS.md" && p.is_file() {
+                        std::fs::read_to_string(&p)
+                            .map(|s| {
+                                s.starts_with(
+                                    "# Workspace Context Entry (Hive Multi-Repo Workspace)",
+                                )
+                            })
+                            .unwrap_or(false)
+                    } else if fname == ".hive" && p.is_dir() {
+                        std::fs::read_dir(&p)
+                            .map(|sub| {
+                                sub.flatten().all(|se| {
+                                    matches!(
+                                        se.file_name().to_string_lossy().as_ref(),
+                                        ".DS_Store"
+                                            | "origin.json"
+                                            | "ATLAS.md"
+                                            | "MEMORY.md"
+                                            | "atlas.meta.json"
+                                            | "roles"
+                                    )
+                                })
+                            })
+                            .unwrap_or(false)
+                    } else if fname == ".hive.toml" && p.is_file() {
+                        root.join(".hive").join("origin.json").is_file()
+                    } else {
+                        false
+                    };
+                    if !removable {
                         only_junk = false;
                         break;
                     }
@@ -832,6 +865,7 @@ pub enum ModalState {
         repo_root: String,
         name_input: Entity<TextField>,
         mode: String,
+        governance: String,
         template_id: String,
         templates: Vec<TeamTemplateDto>,
         driver: String,
@@ -887,6 +921,8 @@ pub enum ModalState {
         model_input: Entity<TextField>,
         workspace_mode: String,
         ext_path_input: Entity<TextField>,
+        scope_path_input: Entity<TextField>,
+        lifecycle: String,
         primary_repo: String,
         remote_peer: String,
         peers: Vec<PeerDto>,
@@ -1069,6 +1105,7 @@ pub struct WorkspaceApp {
     pub board_memory_drawer_open: bool,
     pub board_triggers_drawer_open: bool,
     pub memory_doc: Option<MemoryDocDto>,
+    pub atlas_doc: Option<AtlasDocDto>,
     pub role_souls: Vec<RoleSoulItemDto>,
     pub memory_append_input: Entity<TextField>,
     pub session_triggers: Vec<TriggerDto>,
@@ -1529,6 +1566,7 @@ impl WorkspaceApp {
             board_memory_drawer_open: false,
             board_triggers_drawer_open: false,
             memory_doc: None,
+            atlas_doc: None,
             role_souls: Vec::new(),
             memory_append_input,
             session_triggers: Vec::new(),
@@ -1932,6 +1970,7 @@ impl WorkspaceApp {
             self.turn_events.clear();
             self.session_triggers.clear();
             self.memory_doc = None;
+            self.atlas_doc = None;
             self.role_souls.clear();
             self.selected_lock_repo.clear();
             self.refresh_git_context_now(cx);
@@ -3241,6 +3280,7 @@ impl WorkspaceApp {
         self.selected_lock_repo.clear();
         self.session_triggers.clear();
         self.memory_doc = None;
+        self.atlas_doc = None;
         self.role_souls.clear();
         self.plan_add_thread_open = false;
         self.diff_comment_input.update(cx, |f, cx| f.clear(cx));
@@ -6051,7 +6091,7 @@ impl WorkspaceApp {
                                         }
                                     }
                                     let work_dir = mem.effective_work_dir(&sess_meta.repo_root);
-                                    let bridge_cfg = if !mem.is_coord() && !sess_meta.is_solo() {
+                                    let bridge_cfg = if !mem.is_coord() || sess_meta.is_solo() {
                                         Some((
                                             self.daemon.clone(),
                                             sess_meta.id.clone(),
@@ -8691,7 +8731,7 @@ impl WorkspaceApp {
             source_label: String::new(),
             rows: Vec::new(),
             init_submodules: false,
-            link_shared: false,
+            link_shared: true,
             fetching: false,
             creating: false,
             status_note: String::new(),
@@ -9525,6 +9565,7 @@ impl WorkspaceApp {
         let repo = self.active_memory_repo_root();
         if sid.is_empty() && repo.trim().is_empty() {
             self.memory_doc = None;
+            self.atlas_doc = None;
             self.role_souls.clear();
             return;
         }
@@ -9543,9 +9584,124 @@ impl WorkspaceApp {
                 });
             }
         }
+        if let Ok(adoc) = self.daemon.read_atlas(&sid, &repo) {
+            self.atlas_doc = Some(adoc);
+        } else if !repo.trim().is_empty() {
+            let atlas_path = Path::new(&repo).join(".hive").join("ATLAS.md");
+            if let Ok(content) = std::fs::read_to_string(&atlas_path) {
+                let byte_size = content.len();
+                self.atlas_doc = Some(AtlasDocDto {
+                    exists: true,
+                    level: "L0".to_string(),
+                    content,
+                    path: atlas_path.to_string_lossy().to_string(),
+                    updated_at: 0,
+                    byte_size,
+                    source_project: String::new(),
+                    building: false,
+                });
+            } else {
+                self.atlas_doc = None;
+            }
+        }
         if let Ok(souls) = self.daemon.list_role_souls(&sid, &repo) {
             self.role_souls = souls;
         }
+    }
+
+    pub fn build_project_atlas(
+        &mut self,
+        explicit_repo: Option<String>,
+        deep: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let repo = explicit_repo
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.active_memory_repo_root());
+        if repo.trim().is_empty() {
+            self.set_toast("当前未绑定项目目录，无法生成拓扑图谱 (ATLAS.md)", true, cx);
+            return;
+        }
+        let sub_repos: Vec<SubRepoSpec> = self
+            .active_session()
+            .filter(|s| paths_refer_same_dir(&s.repo_root, &repo))
+            .map(|s| s.sub_repos.clone())
+            .unwrap_or_default();
+        self.set_toast(
+            format!("正在生成项目拓扑图谱 ({})…", self.project_display_name(&repo)),
+            false,
+            cx,
+        );
+        let daemon = self.daemon.clone();
+        let repo_bg = repo.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { daemon.build_atlas(&repo_bg, &sub_repos, deep, true) })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(doc) => {
+                    let lvl = if doc.level.trim().is_empty() {
+                        "L0".to_string()
+                    } else {
+                        doc.level.clone()
+                    };
+                    let suffix = if doc.building {
+                        " · 后台 L1 深度精炼进行中"
+                    } else {
+                        ""
+                    };
+                    let bytes = doc.byte_size;
+                    if paths_refer_same_dir(&app.active_memory_repo_root(), &repo) {
+                        app.atlas_doc = Some(doc);
+                    }
+                    app.set_toast(
+                        format!("已生成项目拓扑图谱 ({lvl} · {bytes} B{suffix})"),
+                        false,
+                        cx,
+                    );
+                    cx.notify();
+                }
+                Err(err) => {
+                    app.set_toast(format!("生成拓扑图谱失败: {err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_atlas_file_in_editor(
+        &mut self,
+        explicit_repo: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let repo = explicit_repo
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.active_memory_repo_root());
+        if repo.trim().is_empty() {
+            self.set_toast("当前未绑定项目目录，无法打开 ATLAS.md", true, cx);
+            return;
+        }
+        let atlas_path = Path::new(&repo).join(".hive").join("ATLAS.md");
+        if !atlas_path.is_file() {
+            let sub_repos: Vec<SubRepoSpec> = self
+                .active_session()
+                .filter(|s| paths_refer_same_dir(&s.repo_root, &repo))
+                .map(|s| s.sub_repos.clone())
+                .unwrap_or_default();
+            if let Ok(doc) = self.daemon.build_atlas(&repo, &sub_repos, false, false) {
+                if paths_refer_same_dir(&self.active_memory_repo_root(), &repo) {
+                    self.atlas_doc = Some(doc);
+                }
+            } else {
+                self.set_toast("尚未生成 .hive/ATLAS.md，请先点击「生成拓扑图谱」", true, cx);
+                return;
+            }
+        }
+        self.refresh_memory_and_souls_quiet();
+        self.open_file_tab(repo, ".hive/ATLAS.md".to_string(), cx);
     }
 
     pub fn refresh_memory_and_souls(&mut self, cx: &mut Context<Self>) {
@@ -9861,7 +10017,7 @@ impl WorkspaceApp {
             source_label: String::new(),
             rows: Vec::new(),
             init_submodules: false,
-            link_shared: false,
+            link_shared: true,
             fetching: false,
             creating: false,
             status_note: String::new(),
@@ -10362,7 +10518,7 @@ impl WorkspaceApp {
                                             }
                                         }
                                     }
-                                    "submodules" | "link_shared" => {
+                                    "submodules" | "link_shared" | "atlas_sync" => {
                                         if let Some(idx) = idx_opt {
                                             if let Some(it) = cp.items.get_mut(idx) {
                                                 it.stage = RepoProvisionStage::Running;
@@ -10420,6 +10576,17 @@ impl WorkspaceApp {
                                             }
                                         }
                                     }
+                                }
+                                if created.backfilled_source_atlas
+                                    && !created.source_project_root.trim().is_empty()
+                                {
+                                    let bg_daemon = app.daemon.clone();
+                                    let bg_src = created.source_project_root.clone();
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            let _ = bg_daemon.build_atlas(&bg_src, &[], true, true);
+                                        })
+                                        .detach();
                                 }
                                 app.finalize_add_project_in_group(
                                     created.project_root,
@@ -10911,6 +11078,7 @@ impl WorkspaceApp {
                 repo_root,
                 name_input,
                 mode: "solo".to_string(),
+                governance: "cooperative".to_string(),
                 template_id: String::new(),
                 templates,
                 driver: default_driver,
@@ -10933,6 +11101,8 @@ impl WorkspaceApp {
         let name_input = cx.new(|cx| TextField::new("角色名 (如 gpt / verifier)", p, cx));
         let model_input = cx.new(|cx| TextField::new("模型 (留空默认)", p, cx));
         let ext_path_input = cx.new(|cx| TextField::new("仅 external 模式需填外部路径", p, cx));
+        let scope_path_input =
+            cx.new(|cx| TextField::new("相对项目根的子目录（如 services/api 或 chapter-1）", p, cx));
         let peers = self.daemon.list_peers().unwrap_or_default();
         let sub_repos: Vec<String> = self
             .active_session()
@@ -10967,6 +11137,8 @@ impl WorkspaceApp {
                 model_input,
                 workspace_mode: "inherit".to_string(),
                 ext_path_input,
+                scope_path_input,
+                lifecycle: "persistent".to_string(),
                 primary_repo: String::new(),
                 remote_peer: String::new(),
                 peers,
@@ -14188,7 +14360,8 @@ mod tests {
     #[test]
     fn test_merge_team_templates_with_fallbacks() {
         let fallback = merge_team_templates_with_fallbacks(Vec::new());
-        assert_eq!(fallback.len(), 3);
+        assert_eq!(fallback.len(), 4);
+        assert!(fallback.iter().any(|t| t.id == "multirepo-cooperative"));
         assert!(fallback.iter().any(|t| t.id == "fullstack-redblue"));
         assert!(fallback.iter().any(|t| t.id == "writing-editorial"));
         assert!(fallback.iter().any(|t| t.id == "research-synthesis"));

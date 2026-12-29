@@ -15,6 +15,7 @@ import (
 	"github.com/wanyakun/hive/internal/memory"
 	"github.com/wanyakun/hive/internal/store"
 	"github.com/wanyakun/hive/internal/sysproc"
+	"github.com/wanyakun/hive/internal/worktree"
 )
 
 type activeTurnEntry struct {
@@ -216,6 +217,43 @@ func (sc *Scheduler) NotifyPost(sessionID string, post *store.BoardPost, lease *
 	}
 }
 
+// HasActiveEphemeralWorkers reports whether sessionID has any other ephemeral worker currently
+// running a turn or queued in pending (used by Batch Wake Bridge to coalesce fan-out wakes).
+func (sc *Scheduler) HasActiveEphemeralWorkers(ctx context.Context, sessionID, excludeMember string) bool {
+	exclude := strings.TrimPrefix(strings.TrimSpace(excludeMember), "@")
+	members, err := sc.srv.store.ListMembers(ctx, sessionID)
+	if err != nil {
+		return false
+	}
+	sc.mu.Lock()
+	pendSet := sc.pending[sessionID]
+	activeSnapshot := make(map[string]bool, len(sc.activeTurns))
+	prefix := sessionID + ":"
+	for k := range sc.activeTurns {
+		if strings.HasPrefix(k, prefix) {
+			activeSnapshot[strings.TrimPrefix(k, prefix)] = true
+		}
+	}
+	pendingSnapshot := make(map[string]bool, len(pendSet))
+	for k := range pendSet {
+		pendingSnapshot[k] = true
+	}
+	sc.mu.Unlock()
+
+	for _, m := range members {
+		if m.Name == exclude || !m.IsEphemeral() {
+			continue
+		}
+		if m.State == "killed" || m.State == "retired" || m.State == "failed" || m.State == "hibernated" {
+			continue
+		}
+		if m.State == "working" || activeSnapshot[m.Name] || pendingSnapshot[m.Name] {
+			return true
+		}
+	}
+	return false
+}
+
 func (sc *Scheduler) drainSession(sessionID string) {
 	ctx := context.Background()
 	sess, err := sc.srv.store.GetSession(ctx, sessionID)
@@ -253,7 +291,7 @@ func (sc *Scheduler) drainSession(sessionID string) {
 			sc.removePending(sessionID, name)
 			continue
 		}
-		if m.Role == "coordinator" || m.State == "hibernated" || m.State == "killed" {
+		if m.Role == "coordinator" || sess.IsLeadMember(m) || m.State == "hibernated" || m.State == "killed" || m.State == "retired" {
 			sc.removePending(sessionID, name)
 			continue
 		}
@@ -447,10 +485,16 @@ func (sc *Scheduler) runMemberTurn(
 
 	workDir := gate.ResolveMemberRepoWorkDir(sess, &member, "")
 	soulContent := memory.LoadMemberSoul(sess.RepoRoot, member.Name, member.Role)
+	var atlasContent string
+	if atlasDoc, aerr := memory.ReadAtlas(sess.RepoRoot); aerr == nil && atlasDoc != nil && atlasDoc.Exists {
+		atlasContent = memory.PromptAtlasExcerpt(atlasDoc.Content)
+	}
 	var memoryContent string
 	if memDoc, merr := memory.ReadMemory(sess.RepoRoot); merr == nil && memDoc != nil {
 		memoryContent = memory.PromptExcerpt(memDoc.Content)
 	}
+	effGov := sess.EffectiveGovernance(cfg.Gates.EnforceLockHandoff)
+	forceFixOnReview := (effGov == "" || effGov == "adversarial") && gate.ShouldForceFixOnReview(cfg.Gates, reviewRound)
 	prompt := driver.BuildTurnPrompt(driver.PromptInput{
 		Session:          *sess,
 		Member:           member,
@@ -458,11 +502,12 @@ func (sc *Scheduler) runMemberTurn(
 		WorkDir:          workDir,
 		CharterRules:     cfg.Charter.Rules,
 		SoulContent:      soulContent,
+		AtlasContent:     atlasContent,
 		MemoryContent:    memoryContent,
 		UnreadPosts:      unread,
 		ReviewRound:      reviewRound,
 		Gates:            cfg.Gates,
-		ForceFixOnReview: gate.ShouldForceFixOnReview(cfg.Gates, reviewRound),
+		ForceFixOnReview: forceFixOnReview,
 	})
 
 	req := driver.TurnRequest{
@@ -634,6 +679,18 @@ func (sc *Scheduler) runMemberTurn(
 		sc.srv.postSystemAlert(bgCtx, sess.ID, alertTitle, alertBody, "")
 	}
 
+	// Ephemeral burst-worker auto-retire state machine:
+	// When an ephemeral worker finishes cleanly after posting a deliverable/report (and no pending QUESTION),
+	// automatically retire it, release its path lease & quota slot, clean up any clean managed worktree,
+	// and trigger the Lead Batch Wake Bridge once the whole burst settles.
+	if member.IsEphemeral() {
+		if finishIn.Status == "ok" && updatedMember != nil && updatedMember.State == "waiting" {
+			sc.maybeAutoRetireEphemeral(bgCtx, sess, updatedMember, triggerSeq)
+		}
+		sc.srv.notifySessionLeadAfterEphemeralSettle(bgCtx, sess, member.Name)
+		return
+	}
+
 	// If turn succeeded, check whether new unread posts mentioning this member arrived while running.
 	if finishIn.Status == "ok" && updatedMember != nil && updatedMember.State == "waiting" {
 		if freshUnread, err := sc.srv.store.ReadPosts(bgCtx, store.ReadPostsInput{
@@ -648,6 +705,75 @@ func (sc *Scheduler) runMemberTurn(
 			sc.pending[sess.ID][member.Name] = true
 			sc.mu.Unlock()
 		}
+	}
+}
+
+func (sc *Scheduler) maybeAutoRetireEphemeral(ctx context.Context, sess *store.Session, m *store.Member, sinceSeq int) {
+	if sess == nil || m == nil || !m.IsEphemeral() {
+		return
+	}
+	posts, err := sc.srv.store.ReadPosts(ctx, store.ReadPostsInput{
+		SessionID: sess.ID,
+		SinceSeq:  sinceSeq,
+		Limit:     50,
+		FullBody:  false,
+	})
+	if err != nil {
+		return
+	}
+	hasDeliverable := false
+	hasPendingQuestion := false
+	for _, p := range posts {
+		if p.Author != m.Name || p.Silent {
+			continue
+		}
+		switch p.Type {
+		case "REPORT", "PATCH", "DECISION", "TELEMETRY", "REVIEW":
+			hasDeliverable = true
+		case "QUESTION":
+			if strings.TrimSpace(p.AnsweredOption) == "" {
+				hasPendingQuestion = true
+			}
+		}
+	}
+	if !hasDeliverable || hasPendingQuestion {
+		return
+	}
+
+	// Protect any unmerged work in a managed Git worktree before retiring.
+	if m.WorktreePath != "" && worktree.IsManagedWorktreePath(sc.srv.paths.Root, m.WorktreePath) {
+		wtRepo := sess.RepoRoot
+		if strings.TrimSpace(m.PrimaryRepo) != "" {
+			if cand := gate.ResolveMemberRepoWorkDir(sess, m, ""); cand != "" && worktree.IsGitRepo(cand) {
+				wtRepo = cand
+			}
+		}
+		dirty, unmerged, inspErr := worktree.InspectStatus(wtRepo, m.WorktreePath, m.BranchName)
+		if inspErr == nil && (dirty || unmerged > 0) {
+			if hib, herr := sc.srv.store.SetMemberState(ctx, sess.ID, m.Name, "hibernated", "ephemeral_pending_merge"); herr == nil && hib != nil {
+				sc.srv.hub.Publish(StreamEvent{
+					SessionID:  sess.ID,
+					Kind:       "member",
+					TS:         time.Now().Unix(),
+					Summary:    fmt.Sprintf("⚡ @%s 临时工作树存在待合并产出，已保留目录等待主控合并", m.Name),
+					MemberName: m.Name,
+					Member:     hib,
+				})
+			}
+			return
+		}
+		_ = worktree.Remove(wtRepo, m.WorktreePath, m.BranchName, false)
+	}
+
+	if retired, rerr := sc.srv.store.RetireMember(ctx, sess.ID, m.Name, "auto_retired"); rerr == nil && retired != nil {
+		sc.srv.hub.Publish(StreamEvent{
+			SessionID:  sess.ID,
+			Kind:       "member",
+			TS:         time.Now().Unix(),
+			Summary:    fmt.Sprintf("⚡ @%s 临时任务完成已自动退役并释放配额", retired.Name),
+			MemberName: retired.Name,
+			Member:     retired,
+		})
 	}
 }
 

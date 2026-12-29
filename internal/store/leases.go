@@ -5,10 +5,126 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 )
+
+// ResolveScopePath resolves a relative or contained absolute subdirectory path strictly within baseRoot,
+// rejecting path traversal outside baseRoot.
+func ResolveScopePath(baseRoot, scopePath string) (string, error) {
+	base := normalizeRepoPath(baseRoot)
+	raw := strings.TrimSpace(scopePath)
+	if base == "" {
+		return "", fmt.Errorf("base root is required for scope_path")
+	}
+	if raw == "" || raw == "." {
+		return base, nil
+	}
+	var candidate string
+	if filepath.IsAbs(raw) {
+		candidate = filepath.Clean(raw)
+	} else {
+		candidate = filepath.Clean(filepath.Join(base, raw))
+	}
+	rel, err := filepath.Rel(base, candidate)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%w: scope_path %q 超出项目根目录 %s 边界", ErrPermissionDenied, scopePath, base)
+	}
+	return candidate, nil
+}
+
+func isStrictPathDescendant(inner, outer string) bool {
+	ni := normalizeRepoPath(inner)
+	no := normalizeRepoPath(outer)
+	if ni == "" || no == "" || sameRepoPath(ni, no) {
+		return false
+	}
+	if ri, ei := filepath.EvalSymlinks(ni); ei == nil {
+		ni = filepath.Clean(ri)
+	}
+	if ro, eo := filepath.EvalSymlinks(no); eo == nil {
+		no = filepath.Clean(ro)
+	}
+	if ni == no {
+		return false
+	}
+	sep := string(filepath.Separator)
+	if no == sep {
+		return strings.HasPrefix(ni, sep)
+	}
+	return strings.HasPrefix(ni, no+sep)
+}
+
+func checkHierarchicalScopeConflictTx(
+	ctx context.Context,
+	q queryRower,
+	sessionID string,
+	primaryRepo string,
+	subRepos []SubRepoSpec,
+	targetScope string,
+	targetOwner string,
+) error {
+	target := normalizeRepoPath(targetScope)
+	if target == "" {
+		return nil
+	}
+	subRepoSet := make(map[string]bool, len(subRepos))
+	for _, sr := range subRepos {
+		if p := subRepoEffectivePath(sr); p != "" && !sameRepoPath(p, primaryRepo) {
+			subRepoSet[p] = true
+		}
+	}
+	isSubRepo := func(p string) bool {
+		np := normalizeRepoPath(p)
+		if subRepoSet[np] {
+			return true
+		}
+		for sr := range subRepoSet {
+			if sameRepoPath(np, sr) {
+				return true
+			}
+		}
+		return false
+	}
+
+	rows, err := q.QueryContext(
+		ctx,
+		`SELECT repo_root, owner_member FROM write_leases
+		 WHERE session_id = ? AND status != 'released' AND owner_member != '' AND owner_member != ?`,
+		sessionID, targetOwner,
+	)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var heldRoot, heldOwner string
+		if scanErr := rows.Scan(&heldRoot, &heldOwner); scanErr != nil {
+			return scanErr
+		}
+		if sameRepoPath(heldRoot, target) {
+			continue
+		}
+		if isStrictPathDescendant(target, heldRoot) {
+			if sameRepoPath(heldRoot, primaryRepo) && isSubRepo(target) {
+				continue
+			}
+			return fmt.Errorf("%w: 目标目录 %s 与父目录写锁 %s（当前由 @%s 持有）存在层级路径冲突",
+				ErrLockViolation, target, heldRoot, heldOwner)
+		}
+		if isStrictPathDescendant(heldRoot, target) {
+			if sameRepoPath(target, primaryRepo) && isSubRepo(heldRoot) {
+				continue
+			}
+			return fmt.Errorf("%w: 目标目录 %s 包含已被 @%s 锁定的子目录 %s，存在层级路径冲突",
+				ErrLockViolation, target, heldOwner, heldRoot)
+		}
+	}
+	return rows.Err()
+}
 
 func normalizeRepoPath(p string) string {
 	p = strings.TrimSpace(p)
@@ -153,6 +269,42 @@ func resolveLeaseRepoRoot(ctx context.Context, q queryRower, sessionID, selector
 	if len(baseMatches) == 1 {
 		return primaryRepo, baseMatches[0], true, nil
 	}
+
+	// Pass 4: support scoped_dir subdirectory paths under primaryRepo (when existing on disk
+	// or declared on any member's scope_path within this session).
+	if sel != "" && primaryRepo != "" {
+		if cand, serr := ResolveScopePath(primaryRepo, sel); serr == nil && cand != "" {
+			if fi, statErr := os.Stat(cand); statErr == nil && fi.IsDir() {
+				return primaryRepo, cand, true, nil
+			}
+			var scopeMatch int
+			if mErr := q.QueryRowContext(
+				ctx,
+				`SELECT COUNT(*) FROM members WHERE session_id = ? AND scope_path != ''`,
+				sessionID,
+			).Scan(&scopeMatch); mErr == nil && scopeMatch > 0 {
+				mRows, qErr := q.QueryContext(ctx, `SELECT scope_path, COALESCE(primary_repo, '') FROM members WHERE session_id = ? AND scope_path != ''`, sessionID)
+				if qErr == nil {
+					for mRows.Next() {
+						var sp, pr string
+						if mRows.Scan(&sp, &pr) == nil {
+							base := primaryRepo
+							if pr != "" {
+								if r, ok := resolveRepoTarget(primaryRepo, subRepos, pr); ok && r != "" {
+									base = r
+								}
+							}
+							if resolvedMemberScope, rErr := ResolveScopePath(base, sp); rErr == nil && sameRepoPath(resolvedMemberScope, cand) {
+								mRows.Close()
+								return primaryRepo, cand, true, nil
+							}
+						}
+					}
+					mRows.Close()
+				}
+			}
+		}
+	}
 	return primaryRepo, resolved, false, nil
 }
 
@@ -259,13 +411,34 @@ func (s *Store) TransferRepoLock(ctx context.Context, sessionID, repoRoot, actor
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, targetRepo, matched, err := resolveLeaseRepoRoot(ctx, tx, sessionID, repoRoot)
+	primaryRepo, targetRepo, matched, err := resolveLeaseRepoRoot(ctx, tx, sessionID, repoRoot)
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(repoRoot) != "" && !matched {
 		return nil, fmt.Errorf("%w: 仓库 %q 不属于当前 Hive Session %s", ErrLockViolation, repoRoot, sessionID)
 	}
+
+	var sessMode, sessGov, subReposRaw string
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT COALESCE(mode, 'team'), COALESCE(governance, ''), COALESCE(sub_repos_json, '[]') FROM hive_sessions WHERE id = ?`,
+		sessionID,
+	).Scan(&sessMode, &sessGov, &subReposRaw); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, ErrSessionNotFound
+		}
+		return nil, err
+	}
+	var subRepos []SubRepoSpec
+	if strings.TrimSpace(subReposRaw) != "" && subReposRaw != "[]" {
+		_ = json.Unmarshal([]byte(subReposRaw), &subRepos)
+	}
+	effGov := strings.ToLower(strings.TrimSpace(sessGov))
+	if effGov == "" && strings.EqualFold(strings.TrimSpace(sessMode), "solo") {
+		effGov = "autonomous"
+	}
+	allowCoordLock := effGov == "cooperative" || effGov == "autonomous" || effGov == "open"
 
 	var lease WriteLease
 	var usesMain int
@@ -313,24 +486,31 @@ func (s *Store) TransferRepoLock(ctx context.Context, sessionID, repoRoot, actor
 		}
 		return nil, err
 	}
-	if targetRole != "worker" && targetRole != "verifier" {
+	if targetRole != "worker" && targetRole != "verifier" && !(allowCoordLock && targetRole == "coordinator") {
 		return nil, fmt.Errorf("%w: 严禁将写锁赋予 %s 角色 (@%s)", ErrLockViolation, targetRole, toMember)
 	}
 
 	if actor != "human" {
-		var actorRole string
+		var actorRole, actorCreatedBy, actorLifecycle string
 		if err := tx.QueryRowContext(
 			ctx,
-			`SELECT role FROM members WHERE session_id = ? AND name = ?`,
+			`SELECT role, COALESCE(created_by, ''), COALESCE(lifecycle, 'persistent') FROM members WHERE session_id = ? AND name = ?`,
 			sessionID, actor,
-		).Scan(&actorRole); err != nil {
+		).Scan(&actorRole, &actorCreatedBy, &actorLifecycle); err != nil {
 			if err == sql.ErrNoRows {
 				return nil, fmt.Errorf("%w: actor @%s", ErrMemberNotFound, actor)
 			}
 			return nil, err
 		}
-		if actorRole != "coordinator" && actor != lease.OwnerMember && lease.OwnerMember != "" {
+		isLeadActor := actorRole == "coordinator" || (strings.EqualFold(strings.TrimSpace(sessMode), "solo") && actorCreatedBy == "human" && !strings.EqualFold(actorLifecycle, "ephemeral"))
+		if !isLeadActor && actor != lease.OwnerMember && lease.OwnerMember != "" {
 			return nil, fmt.Errorf("%w: 仓库 %s 当前写锁归 @%s 持有，@%s 无权调拨", ErrLockViolation, lease.RepoRoot, lease.OwnerMember, actor)
+		}
+	}
+
+	if effGov != "open" {
+		if err := checkHierarchicalScopeConflictTx(ctx, tx, sessionID, primaryRepo, subRepos, lease.RepoRoot, toMember); err != nil {
+			return nil, err
 		}
 	}
 

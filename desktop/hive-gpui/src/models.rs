@@ -147,6 +147,10 @@ pub struct CreateWorktreeProjectResult {
     pub single_repo: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub sub_repos: Vec<SubRepoSpec>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub source_project_root: String,
+    #[serde(default)]
+    pub backfilled_source_atlas: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -321,6 +325,8 @@ pub struct Session {
     #[serde(default)]
     pub mode: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub governance: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub sub_repos: Vec<SubRepoSpec>,
     #[serde(default)]
     pub phase: String,
@@ -356,6 +362,18 @@ impl Session {
 
     pub fn is_solo(&self) -> bool {
         self.mode.trim().eq_ignore_ascii_case("solo")
+    }
+
+    pub fn effective_governance(&self) -> &str {
+        let g = self.governance.trim();
+        if !g.is_empty() {
+            return g;
+        }
+        if self.is_solo() {
+            "autonomous"
+        } else {
+            "cooperative"
+        }
     }
 
     /// Returns only genuine child Git repositories or explicitly linked folders associated with
@@ -462,6 +480,10 @@ pub struct Member {
     pub primary_repo: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub remote_peer: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub lifecycle: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub scope_path: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -481,6 +503,10 @@ impl Member {
 
     pub fn is_coord(&self) -> bool {
         self.role == "coordinator" || self.name == "coord"
+    }
+
+    pub fn is_ephemeral(&self) -> bool {
+        self.lifecycle.trim().eq_ignore_ascii_case("ephemeral")
     }
 
     pub fn is_retired(&self) -> bool {
@@ -1147,6 +1173,10 @@ pub struct TemplateRoleDto {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub primary_repo: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub scope_path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub lifecycle: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub soul_prompt: String,
 }
 
@@ -1161,20 +1191,47 @@ pub struct TeamTemplateDto {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mode: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub governance: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub charter_rules: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub roles: Vec<TemplateRoleDto>,
 }
 
 impl TeamTemplateDto {
-    /// Offline fallback presets matching the 3 built-in Go backend templates.
+    /// Offline fallback presets matching the 4 built-in Go backend templates.
     pub fn builtin_fallbacks() -> Vec<Self> {
         vec![
+            Self {
+                id: "multirepo-cooperative".into(),
+                name: "多模块协同分治组".into(),
+                description: "非对抗平行分治：scout 只读并发探测定位，builder 按模块或子目录独立落盘实现。".into(),
+                mode: "team".into(),
+                governance: "cooperative".into(),
+                charter_rules: vec![],
+                roles: vec![
+                    TemplateRoleDto {
+                        name: "scout".into(),
+                        role: "worker".into(),
+                        driver: "agy".into(),
+                        workspace: "readonly".into(),
+                        ..Default::default()
+                    },
+                    TemplateRoleDto {
+                        name: "builder".into(),
+                        role: "worker".into(),
+                        driver: "codex".into(),
+                        workspace: "inherit".into(),
+                        ..Default::default()
+                    },
+                ],
+            },
             Self {
                 id: "fullstack-redblue".into(),
                 name: "全栈红蓝对抗组".into(),
                 description: "coder 负责最小化实现与单测，verifier 在独立 worktree 审校阻断回归。".into(),
                 mode: "team".into(),
+                governance: "adversarial".into(),
                 charter_rules: vec![],
                 roles: vec![
                     TemplateRoleDto {
@@ -1198,6 +1255,7 @@ impl TeamTemplateDto {
                 name: "多智能体写作编审组".into(),
                 description: "writer 执笔成稿，fact-checker 事实核查，humanizer 去 AI 味自然润色。".into(),
                 mode: "writing".into(),
+                governance: "cooperative".into(),
                 charter_rules: vec![],
                 roles: vec![
                     TemplateRoleDto {
@@ -1228,6 +1286,7 @@ impl TeamTemplateDto {
                 name: "并行调研综合组".into(),
                 description: "双路独立调研员交叉取证避免确认偏差，synthesizer 综合输出研报。".into(),
                 mode: "research".into(),
+                governance: "cooperative".into(),
                 charter_rules: vec![],
                 roles: vec![
                     TemplateRoleDto {
@@ -1255,6 +1314,26 @@ impl TeamTemplateDto {
             },
         ]
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AtlasDocDto {
+    #[serde(default)]
+    pub exists: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub level: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub content: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub updated_at: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub byte_size: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub source_project: String,
+    #[serde(default)]
+    pub building: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1897,12 +1976,54 @@ mod tests {
         assert_eq!(tmpl.roles[0].soul_prompt, "# Coder");
 
         let fallbacks = TeamTemplateDto::builtin_fallbacks();
-        assert_eq!(fallbacks.len(), 3);
-        assert_eq!(fallbacks[0].id, "fullstack-redblue");
-        assert_eq!(fallbacks[1].id, "writing-editorial");
-        assert_eq!(fallbacks[1].mode, "writing");
-        assert_eq!(fallbacks[2].id, "research-synthesis");
-        assert_eq!(fallbacks[2].mode, "research");
+        assert_eq!(fallbacks.len(), 4);
+        assert_eq!(fallbacks[0].id, "multirepo-cooperative");
+        assert_eq!(fallbacks[0].mode, "team");
+        assert_eq!(fallbacks[0].governance, "cooperative");
+        assert_eq!(fallbacks[1].id, "fullstack-redblue");
+        assert_eq!(fallbacks[1].governance, "adversarial");
+        assert_eq!(fallbacks[2].id, "writing-editorial");
+        assert_eq!(fallbacks[2].mode, "writing");
+        assert_eq!(fallbacks[3].id, "research-synthesis");
+        assert_eq!(fallbacks[3].mode, "research");
+
+        let atlas: AtlasDocDto = serde_json::from_str(
+            r##"{
+                "exists": true,
+                "level": "L1",
+                "content": "# Workspace Atlas",
+                "path": "/repo/.hive/ATLAS.md",
+                "updated_at": 1735000300,
+                "byte_size": 17,
+                "source_project": "/src",
+                "building": false
+            }"##,
+        )
+        .unwrap();
+        assert!(atlas.exists);
+        assert_eq!(atlas.level, "L1");
+        assert_eq!(atlas.source_project, "/src");
+        assert!(!atlas.building);
+
+        let sess_solo: Session = serde_json::from_str(r#"{"id":"hs_s","mode":"solo"}"#).unwrap();
+        assert_eq!(sess_solo.effective_governance(), "autonomous");
+        let sess_coop: Session =
+            serde_json::from_str(r#"{"id":"hs_c","mode":"team","governance":"cooperative"}"#)
+                .unwrap();
+        assert_eq!(sess_coop.effective_governance(), "cooperative");
+        let mem_eph: Member = serde_json::from_str(
+            r#"{"name":"scout-1","lifecycle":"ephemeral","workspace_mode":"scoped_dir","scope_path":"services/api"}"#,
+        )
+        .unwrap();
+        assert!(mem_eph.is_ephemeral());
+        assert_eq!(mem_eph.scope_path, "services/api");
+
+        let wt_res: CreateWorktreeProjectResult = serde_json::from_str(
+            r#"{"project_root":"/wt/p","single_repo":false,"source_project_root":"/src/p","backfilled_source_atlas":true}"#,
+        )
+        .unwrap();
+        assert!(wt_res.backfilled_source_atlas);
+        assert_eq!(wt_res.source_project_root, "/src/p");
 
         let mem_json = r###"{
             "version": 4,

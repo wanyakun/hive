@@ -45,8 +45,8 @@ soul_prompt = "专注回归验收。"
 	if err := json.Unmarshal(resp.Result, &templates); err != nil {
 		t.Fatalf("unmarshal templates: %v", err)
 	}
-	if len(templates) != 4 {
-		t.Fatalf("expected 4 templates, got %d", len(templates))
+	if len(templates) != 5 {
+		t.Fatalf("expected 5 templates, got %d", len(templates))
 	}
 
 	// 2. applyTemplateToCreateSession seeds mode, roster templates, and .hive/roles/*.md SOUL files.

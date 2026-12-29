@@ -24,15 +24,18 @@ type RoleSpec struct {
 	Model       string `toml:"model" json:"model,omitempty"`
 	Workspace   string `toml:"workspace" json:"workspace"`
 	PrimaryRepo string `toml:"primary_repo" json:"primary_repo,omitempty"`
+	ScopePath   string `toml:"scope_path" json:"scope_path,omitempty"`
+	Lifecycle   string `toml:"lifecycle" json:"lifecycle,omitempty"`
 	SoulPrompt  string `toml:"soul_prompt" json:"soul_prompt,omitempty"`
 }
 
-// TeamTemplate defines a reusable multi-agent team preset (mode, charter rules, and initial roles).
+// TeamTemplate defines a reusable multi-agent team preset (mode, governance, charter rules, and initial roles).
 type TeamTemplate struct {
 	ID           string     `toml:"id" json:"id"`
 	Name         string     `toml:"name" json:"name"`
 	Description  string     `toml:"description" json:"description"`
 	Mode         string     `toml:"mode" json:"mode"`
+	Governance   string     `toml:"governance" json:"governance,omitempty"`
 	CharterRules []string   `toml:"charter_rules" json:"charter_rules,omitempty"`
 	Roles        []RoleSpec `toml:"roles" json:"roles"`
 	Builtin      bool       `toml:"-" json:"builtin"`
@@ -52,17 +55,20 @@ func (t TeamTemplate) ToMemberTemplates() []config.MemberTemplate {
 			ws = "worktree"
 		}
 		out = append(out, config.MemberTemplate{
-			Name:      strings.TrimSpace(r.Name),
-			Role:      strings.TrimSpace(r.Role),
-			Driver:    strings.TrimSpace(r.Driver),
-			Model:     strings.TrimSpace(r.Model),
-			Workspace: ws,
+			Name:        strings.TrimSpace(r.Name),
+			Role:        strings.TrimSpace(r.Role),
+			Driver:      strings.TrimSpace(r.Driver),
+			Model:       strings.TrimSpace(r.Model),
+			Workspace:   ws,
+			PrimaryRepo: strings.TrimSpace(r.PrimaryRepo),
+			ScopePath:   strings.TrimSpace(r.ScopePath),
+			Lifecycle:   strings.TrimSpace(r.Lifecycle),
 		})
 	}
 	return out
 }
 
-// Validate checks that a TeamTemplate has valid mode and role definitions.
+// Validate checks that a TeamTemplate has valid mode, governance, and role definitions.
 func (t TeamTemplate) Validate() error {
 	if strings.TrimSpace(t.ID) == "" {
 		return fmt.Errorf("template id must not be empty")
@@ -72,6 +78,9 @@ func (t TeamTemplate) Validate() error {
 	case "", "solo", "team", "writing", "research":
 	default:
 		return fmt.Errorf("template %q: unsupported mode %q (allowed: solo, team, writing, research)", t.ID, t.Mode)
+	}
+	if err := config.ValidateGovernance(t.Governance); err != nil {
+		return fmt.Errorf("template %q: governance: %w", t.ID, err)
 	}
 	seen := map[string]bool{"coord": true}
 	for i, r := range t.Roles {
@@ -95,19 +104,69 @@ func (t TeamTemplate) Validate() error {
 		if err := config.ValidateWorkspace(r.Workspace); err != nil {
 			return fmt.Errorf("template %q: roles[%d].workspace: %w", t.ID, i, err)
 		}
+		if err := config.ValidateLifecycle(r.Lifecycle); err != nil {
+			return fmt.Errorf("template %q: roles[%d].lifecycle: %w", t.ID, i, err)
+		}
 	}
 	return nil
 }
 
-// BuiltinTemplates returns fresh copies of the 3 out-of-the-box Hive team templates:
-// fullstack-redblue, writing-editorial, and research-synthesis.
+// BuiltinTemplates returns fresh copies of the out-of-the-box Hive team templates:
+// multirepo-cooperative, fullstack-redblue, writing-editorial, and research-synthesis.
 func BuiltinTemplates() []TeamTemplate {
 	return []TeamTemplate{
+		{
+			ID:          "multirepo-cooperative",
+			Name:        "多模块 / 多目录协同分治团队",
+			Description: "非对抗式高效协同（默认推荐）：coord 统筹 Task DAG，scout 跨仓/跨目录只读快速探路，builder 按子仓或普通子文件夹并行落地（原生兼容 Git 多仓与非 Git 普通目录）。",
+			Mode:        "team",
+			Governance:  "cooperative",
+			Builtin:     true,
+			CharterRules: []string{
+				"采用协同分治而非强制红蓝对抗：各角色围绕 Task DAG 与职责目录高效交付，产出后发布 REPORT 或 PATCH 通知 @coord。",
+				"跨 2 个及以上子仓库/独立目录的未知定位优先由只读探针并发取证并仅回传精简结构化摘要，严控主控上下文体积。",
+				"严禁在日志、留言板或提交中写入任何密钥、Token 或 .env 敏感内容。",
+				"任务因果链闭环即收敛汇报；若发现需大规模外围普查或超范围重构，先通过结构化决策卡请示 @human。",
+			},
+			Roles: []RoleSpec{
+				{
+					Name:      "scout",
+					Role:      "worker",
+					Driver:    "agy",
+					Workspace: "readonly",
+					SoulPrompt: `# 角色灵魂：跨区只读侦察官 (@scout)
+
+## 核心职责
+- 基于 .hive/ATLAS.md 拓扑地图对指定子仓库或目录开展高速只读排查、调用链梳理与影响面定界。
+- 输出高信息密度的结构化证据包（精确文件路径、行号、关键符号与结论），控制在 1500 字以内发 REPORT 帖回传 @coord。
+
+## 行为红线
+- 严禁修改任何业务源码；避免无意义通读无关仓库文档，定位闭环即刻汇报。
+`,
+				},
+				{
+					Name:      "builder",
+					Role:      "worker",
+					Driver:    "codex",
+					Workspace: "inherit",
+					SoulPrompt: `# 角色灵魂：协同实现官 (@builder)
+
+## 核心职责
+- 依据 @coord 与 @scout 收敛后的明确方案，在负责的仓库或子目录中完成最小化、可维护的修改与定向验证。
+- 完成后通过 REPORT 或 PATCH 帖汇总变更文件、验证命令与真实结果通知 @coord。
+
+## 行为红线
+- 严禁改动未授权范围文件；遇到设计分歧或超范围风险及时发 QUESTION 决策卡请示。
+`,
+				},
+			},
+		},
 		{
 			ID:          "fullstack-redblue",
 			Name:        "全栈红蓝对抗工程团队",
 			Description: "经典双角色红蓝工程协作：coder 主导实现与测试，verifier 在隔离 worktree 独立审校与阻断回归。",
 			Mode:        "team",
+			Governance:  "adversarial",
 			Builtin:     true,
 			CharterRules: []string{
 				"红蓝职责分离：@coder 负责最小化改动、补齐单测并本地 git commit；@verifier 负责边界条件、并发竞态与回归审校。",
@@ -157,6 +216,7 @@ func BuiltinTemplates() []TeamTemplate {
 			Name:        "内容创作与编辑审校团队",
 			Description: "面向长文、技术文档与报告写作：writer 执笔成稿，fact-checker 核查事实引用，humanizer 去 AI 味自然润色。",
 			Mode:        "writing",
+			Governance:  "cooperative",
 			Builtin:     true,
 			CharterRules: []string{
 				"所有数据、时间线、引用来源与技术名词必须可溯源，严禁杜撰事实、文献或统计数字。",
@@ -219,6 +279,7 @@ func BuiltinTemplates() []TeamTemplate {
 			Name:        "多路并行调研与综合审校团队",
 			Description: "双路独立并行取证避免确认偏差：researcher-a 与 researcher-b 分头调研，synthesizer 交叉审校并输出综合研报。",
 			Mode:        "research",
+			Governance:  "cooperative",
 			Builtin:     true,
 			CharterRules: []string{
 				"严格区分一手事实证据、二手转述与主观推论，每条关键结论均标注证据来源与置信度。",

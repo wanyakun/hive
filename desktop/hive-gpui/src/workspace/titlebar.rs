@@ -2162,6 +2162,8 @@ impl WorkspaceApp {
             ContextMenuKind::Project { repo_root } => {
                 let folder = self.project_display_name(&repo_root);
                 let root_new = repo_root.clone();
+                let root_atlas_build = repo_root.clone();
+                let root_atlas_open = repo_root.clone();
                 let root_shell = repo_root.clone();
                 let root_rename = repo_root.clone();
                 let root_hide = repo_root.clone();
@@ -2190,6 +2192,32 @@ impl WorkspaceApp {
                         cx.listener(move |app, _, window, cx| {
                             app.close_context_menu(cx);
                             app.open_new_session_modal(root_new.clone(), window, cx);
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(popover_menu_row(
+                        "ctx-p-atlas-build",
+                        UiIcon::RefreshCw,
+                        "生成 / 刷新拓扑图谱 (Atlas)",
+                        "",
+                        p.accent,
+                        p,
+                        cx.listener(move |app, _, _, cx| {
+                            app.close_context_menu(cx);
+                            app.build_project_atlas(Some(root_atlas_build.clone()), true, cx);
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(popover_menu_row(
+                        "ctx-p-atlas-open",
+                        UiIcon::FileText,
+                        "查看 / 编辑拓扑图谱 (ATLAS.md)",
+                        "",
+                        p.text_primary,
+                        p,
+                        cx.listener(move |app, _, _, cx| {
+                            app.close_context_menu(cx);
+                            app.open_atlas_file_in_editor(Some(root_atlas_open.clone()), cx);
                             cx.stop_propagation();
                         }),
                     ))

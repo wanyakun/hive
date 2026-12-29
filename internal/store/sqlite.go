@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS hive_sessions (
     name           TEXT NOT NULL,
     repo_root      TEXT NOT NULL,
     mode           TEXT NOT NULL DEFAULT 'team',
+    governance     TEXT NOT NULL DEFAULT '',
     sub_repos_json TEXT NOT NULL DEFAULT '[]',
     phase          TEXT NOT NULL DEFAULT 'PLANNING',
     verdict        TEXT NOT NULL DEFAULT 'IN_PROGRESS',
@@ -37,21 +38,23 @@ CREATE TABLE IF NOT EXISTS members (
     model              TEXT NOT NULL DEFAULT '',
     native_session_id  TEXT UNIQUE,
     checkin_token      TEXT NOT NULL DEFAULT '',
-    workspace_mode     TEXT NOT NULL CHECK (workspace_mode IN ('readonly', 'inherit', 'worktree')),
+    workspace_mode     TEXT NOT NULL CHECK (workspace_mode IN ('readonly', 'inherit', 'worktree', 'scoped_dir', 'external')),
     worktree_path      TEXT NOT NULL DEFAULT '',
     branch_name        TEXT NOT NULL DEFAULT '',
     state              TEXT NOT NULL DEFAULT 'waiting'
-                       CHECK (state IN ('waiting', 'working', 'hibernated', 'attached', 'failed', 'killed')),
+                       CHECK (state IN ('waiting', 'working', 'hibernated', 'attached', 'failed', 'killed', 'retired')),
     state_reason       TEXT NOT NULL DEFAULT '',
     last_read_seq      INTEGER NOT NULL DEFAULT 0,
     active_turn_id     TEXT NOT NULL DEFAULT '',
     active_turn_pid    INTEGER NOT NULL DEFAULT 0,
-    created_by         TEXT NOT NULL DEFAULT 'human' CHECK (created_by IN ('human', 'coord', 'template')),
+    created_by         TEXT NOT NULL DEFAULT 'human' CHECK (created_by IN ('human', 'coord', 'template', 'lead')),
     ttl_expires_at     INTEGER,
     last_heartbeat_at  INTEGER NOT NULL,
     created_at         INTEGER NOT NULL,
     primary_repo       TEXT NOT NULL DEFAULT '',
     remote_peer        TEXT NOT NULL DEFAULT '',
+    lifecycle          TEXT NOT NULL DEFAULT 'persistent',
+    scope_path         TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (session_id, name)
 );
 
@@ -62,7 +65,7 @@ CREATE TABLE IF NOT EXISTS board_posts (
     mentions_json    TEXT NOT NULL DEFAULT '[]',
     type             TEXT NOT NULL CHECK (type IN (
                          'BRIEF', 'PATCH', 'REVIEW', 'TELEMETRY',
-                         'DECISION', 'QUESTION', 'HUMAN_STEER', 'SYSTEM_ALERT', 'PROGRESS'
+                         'DECISION', 'QUESTION', 'HUMAN_STEER', 'SYSTEM_ALERT', 'PROGRESS', 'REPORT'
                      )),
     title            TEXT NOT NULL,
     body             TEXT NOT NULL,
@@ -251,6 +254,11 @@ func migrateSessionsModeAndSubRepos(db *sql.DB) error {
 			return err
 		}
 	}
+	if _, ok := cols["governance"]; !ok {
+		if _, err := db.Exec(`ALTER TABLE hive_sessions ADD COLUMN governance TEXT NOT NULL DEFAULT '';`); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -267,7 +275,10 @@ func migrateMembersSchema(db *sql.DB) error {
 	needsRebuild := !strings.Contains(tableSQL, "'claude'") ||
 		!strings.Contains(tableSQL, "'gemini'") ||
 		!strings.Contains(tableSQL, "'opencode'") ||
-		!strings.Contains(tableSQL, "'acp'")
+		!strings.Contains(tableSQL, "'acp'") ||
+		!strings.Contains(tableSQL, "'scoped_dir'") ||
+		!strings.Contains(tableSQL, "'retired'") ||
+		!strings.Contains(tableSQL, "'lead'")
 
 	if !needsRebuild {
 		if _, ok := cols["primary_repo"]; !ok {
@@ -277,6 +288,16 @@ func migrateMembersSchema(db *sql.DB) error {
 		}
 		if _, ok := cols["remote_peer"]; !ok {
 			if _, err := db.Exec(`ALTER TABLE members ADD COLUMN remote_peer TEXT NOT NULL DEFAULT '';`); err != nil {
+				return err
+			}
+		}
+		if _, ok := cols["lifecycle"]; !ok {
+			if _, err := db.Exec(`ALTER TABLE members ADD COLUMN lifecycle TEXT NOT NULL DEFAULT 'persistent';`); err != nil {
+				return err
+			}
+		}
+		if _, ok := cols["scope_path"]; !ok {
+			if _, err := db.Exec(`ALTER TABLE members ADD COLUMN scope_path TEXT NOT NULL DEFAULT '';`); err != nil {
 				return err
 			}
 		}
@@ -302,6 +323,14 @@ func migrateMembersSchema(db *sql.DB) error {
 	if _, ok := cols["remote_peer"]; ok {
 		remotePeerExpr = "COALESCE(remote_peer, '')"
 	}
+	lifecycleExpr := "'persistent'"
+	if _, ok := cols["lifecycle"]; ok {
+		lifecycleExpr = "COALESCE(NULLIF(lifecycle, ''), 'persistent')"
+	}
+	scopePathExpr := "''"
+	if _, ok := cols["scope_path"]; ok {
+		scopePathExpr = "COALESCE(scope_path, '')"
+	}
 
 	stmts := []string{
 		`CREATE TABLE members_migrated (
@@ -312,34 +341,36 @@ func migrateMembersSchema(db *sql.DB) error {
     model              TEXT NOT NULL DEFAULT '',
     native_session_id  TEXT UNIQUE,
     checkin_token      TEXT NOT NULL DEFAULT '',
-    workspace_mode     TEXT NOT NULL CHECK (workspace_mode IN ('readonly', 'inherit', 'worktree')),
+    workspace_mode     TEXT NOT NULL CHECK (workspace_mode IN ('readonly', 'inherit', 'worktree', 'scoped_dir', 'external')),
     worktree_path      TEXT NOT NULL DEFAULT '',
     branch_name        TEXT NOT NULL DEFAULT '',
     state              TEXT NOT NULL DEFAULT 'waiting'
-                       CHECK (state IN ('waiting', 'working', 'hibernated', 'attached', 'failed', 'killed')),
+                       CHECK (state IN ('waiting', 'working', 'hibernated', 'attached', 'failed', 'killed', 'retired')),
     state_reason       TEXT NOT NULL DEFAULT '',
     last_read_seq      INTEGER NOT NULL DEFAULT 0,
     active_turn_id     TEXT NOT NULL DEFAULT '',
     active_turn_pid    INTEGER NOT NULL DEFAULT 0,
-    created_by         TEXT NOT NULL DEFAULT 'human' CHECK (created_by IN ('human', 'coord', 'template')),
+    created_by         TEXT NOT NULL DEFAULT 'human' CHECK (created_by IN ('human', 'coord', 'template', 'lead')),
     ttl_expires_at     INTEGER,
     last_heartbeat_at  INTEGER NOT NULL,
     created_at         INTEGER NOT NULL,
     primary_repo       TEXT NOT NULL DEFAULT '',
     remote_peer        TEXT NOT NULL DEFAULT '',
+    lifecycle          TEXT NOT NULL DEFAULT 'persistent',
+    scope_path         TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (session_id, name)
 );`,
 		fmt.Sprintf(`INSERT INTO members_migrated (
     session_id, name, role, driver, model, native_session_id, checkin_token,
     workspace_mode, worktree_path, branch_name, state, state_reason,
     last_read_seq, active_turn_id, active_turn_pid, created_by, ttl_expires_at,
-    last_heartbeat_at, created_at, primary_repo, remote_peer
+    last_heartbeat_at, created_at, primary_repo, remote_peer, lifecycle, scope_path
 ) SELECT
     session_id, name, role, driver, model, native_session_id, checkin_token,
     workspace_mode, worktree_path, branch_name, state, state_reason,
     last_read_seq, active_turn_id, active_turn_pid, created_by, ttl_expires_at,
-    last_heartbeat_at, created_at, %s, %s
-FROM members;`, primaryRepoExpr, remotePeerExpr),
+    last_heartbeat_at, created_at, %s, %s, %s, %s
+FROM members;`, primaryRepoExpr, remotePeerExpr, lifecycleExpr, scopePathExpr),
 		`DROP TABLE members;`,
 		`ALTER TABLE members_migrated RENAME TO members;`,
 	}
@@ -437,7 +468,7 @@ func migrateBoardPostsSchema(db *sql.DB) error {
 		{"untrusted_source", "TEXT NOT NULL DEFAULT ''", "''"},
 	}
 
-	needsRebuild := !strings.Contains(tableSQL, "'PROGRESS'")
+	needsRebuild := !strings.Contains(tableSQL, "'PROGRESS'") || !strings.Contains(tableSQL, "'REPORT'")
 	if !needsRebuild {
 		for _, ec := range extraCols {
 			if _, ok := cols[ec.name]; !ok {
@@ -480,7 +511,7 @@ func migrateBoardPostsSchema(db *sql.DB) error {
     mentions_json    TEXT NOT NULL DEFAULT '[]',
     type             TEXT NOT NULL CHECK (type IN (
                          'BRIEF', 'PATCH', 'REVIEW', 'TELEMETRY',
-                         'DECISION', 'QUESTION', 'HUMAN_STEER', 'SYSTEM_ALERT', 'PROGRESS'
+                         'DECISION', 'QUESTION', 'HUMAN_STEER', 'SYSTEM_ALERT', 'PROGRESS', 'REPORT'
                      )),
     title            TEXT NOT NULL,
     body             TEXT NOT NULL,

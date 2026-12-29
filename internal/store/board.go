@@ -22,6 +22,7 @@ var validPostTypes = map[string]bool{
 	"HUMAN_STEER":  true,
 	"SYSTEM_ALERT": true,
 	"PROGRESS":     true,
+	"REPORT":       true,
 }
 
 type CreatePostInput struct {
@@ -119,12 +120,12 @@ func (s *Store) CreatePost(ctx context.Context, in CreatePostInput) (*BoardPost,
 	defer func() { _ = tx.Rollback() }()
 
 	// Verify session exists and load metadata.
-	var sessRepoRoot, subReposRaw, curPhase, curVerdict string
+	var sessRepoRoot, sessMode, sessGov, subReposRaw, curPhase, curVerdict string
 	if err := tx.QueryRowContext(
 		ctx,
-		`SELECT repo_root, COALESCE(sub_repos_json, '[]'), phase, verdict FROM hive_sessions WHERE id = ?`,
+		`SELECT repo_root, COALESCE(mode, 'team'), COALESCE(governance, ''), COALESCE(sub_repos_json, '[]'), phase, verdict FROM hive_sessions WHERE id = ?`,
 		in.SessionID,
-	).Scan(&sessRepoRoot, &subReposRaw, &curPhase, &curVerdict); err != nil {
+	).Scan(&sessRepoRoot, &sessMode, &sessGov, &subReposRaw, &curPhase, &curVerdict); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil, ErrSessionNotFound
 		}
@@ -137,18 +138,24 @@ func (s *Store) CreatePost(ctx context.Context, in CreatePostInput) (*BoardPost,
 
 	memberRoles := map[string]string{}
 	memberPrimaryRepos := map[string]string{}
-	rows, err := tx.QueryContext(ctx, `SELECT name, role, COALESCE(primary_repo, '') FROM members WHERE session_id = ?`, in.SessionID)
+	memberScopePaths := map[string]string{}
+	memberCreatedBy := map[string]string{}
+	memberLifecycle := map[string]string{}
+	rows, err := tx.QueryContext(ctx, `SELECT name, role, COALESCE(primary_repo, ''), COALESCE(scope_path, ''), COALESCE(created_by, ''), COALESCE(lifecycle, 'persistent') FROM members WHERE session_id = ?`, in.SessionID)
 	if err != nil {
 		return nil, nil, err
 	}
 	for rows.Next() {
-		var n, r, pr string
-		if err := rows.Scan(&n, &r, &pr); err != nil {
+		var n, r, pr, sp, cb, lc string
+		if err := rows.Scan(&n, &r, &pr, &sp, &cb, &lc); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
 		memberRoles[n] = r
 		memberPrimaryRepos[n] = strings.TrimSpace(pr)
+		memberScopePaths[n] = strings.TrimSpace(sp)
+		memberCreatedBy[n] = strings.TrimSpace(cb)
+		memberLifecycle[n] = strings.TrimSpace(lc)
 	}
 	rows.Close()
 
@@ -167,8 +174,22 @@ func (s *Store) CreatePost(ctx context.Context, in CreatePostInput) (*BoardPost,
 		}
 	}
 
-	// Resolve target repository write lease: explicit LockRepo -> author's PrimaryRepo -> session RepoRoot.
+	// Resolve target repository/directory write lease:
+	// explicit LockRepo -> author's ScopePath -> author's PrimaryRepo -> session RepoRoot.
 	repoSelector := strings.TrimSpace(in.LockRepo)
+	if repoSelector == "" {
+		if sp := memberScopePaths[in.Author]; sp != "" {
+			base := sessRepoRoot
+			if pr := memberPrimaryRepos[in.Author]; pr != "" {
+				if r, ok := resolveRepoTarget(sessRepoRoot, subRepos, pr); ok && r != "" {
+					base = r
+				}
+			}
+			if resolvedScope, serr := ResolveScopePath(base, sp); serr == nil && resolvedScope != "" {
+				repoSelector = resolvedScope
+			}
+		}
+	}
 	if repoSelector == "" {
 		repoSelector = memberPrimaryRepos[in.Author]
 	}
@@ -219,7 +240,19 @@ func (s *Store) CreatePost(ctx context.Context, in CreatePostInput) (*BoardPost,
 	}
 	lease.UsesMainTree = usesMain == 1
 
-	// Resolve requested lock transfer with hard governance checks on targetRepoRoot.
+	// Compute effective governance policy for lock handoff & lock ownership rules.
+	effGov := (Session{Mode: sessMode, Governance: sessGov}).EffectiveGovernance(in.EnforceLockHandoff)
+	allowCoordLock := effGov == "cooperative" || effGov == "autonomous" || effGov == "open"
+	effectiveEnforceHandoff := in.EnforceLockHandoff
+	switch effGov {
+	case "adversarial":
+		effectiveEnforceHandoff = true
+		allowCoordLock = false
+	case "cooperative", "autonomous", "open":
+		effectiveEnforceHandoff = false
+	}
+
+	// Resolve requested lock transfer with governance-aware checks on targetRepoRoot.
 	reqLock := strings.TrimSpace(strings.TrimPrefix(in.LockTo, "@"))
 	if reqLock == "" {
 		reqLock = "keep"
@@ -233,13 +266,19 @@ func (s *Store) CreatePost(ctx context.Context, in CreatePostInput) (*BoardPost,
 		if !ok {
 			return nil, nil, fmt.Errorf("%w: 写锁目标 %q 不存在于当前 Hive Session", ErrLockViolation, reqLock)
 		}
-		if targetRole != "worker" && targetRole != "verifier" {
+		if targetRole != "worker" && targetRole != "verifier" && !(allowCoordLock && targetRole == "coordinator") {
 			return nil, nil, fmt.Errorf("%w: 严禁将代码写锁移交给 %s 角色 (@%s)", ErrLockViolation, targetRole, reqLock)
 		}
 		if reqLock != lease.OwnerMember {
-			canChange := in.Author == "human" || authorRole == "coordinator" || in.Author == lease.OwnerMember || lease.OwnerMember == ""
+			isLeadAuthor := authorRole == "coordinator" || (strings.EqualFold(strings.TrimSpace(sessMode), "solo") && memberCreatedBy[in.Author] == "human" && !strings.EqualFold(memberLifecycle[in.Author], "ephemeral"))
+			canChange := in.Author == "human" || isLeadAuthor || in.Author == lease.OwnerMember || lease.OwnerMember == ""
 			if !canChange {
 				return nil, nil, fmt.Errorf("%w: 仓库 %s 当前写锁归 @%s 持有，@%s 无权将其改为 @%s", ErrLockViolation, lease.RepoRoot, lease.OwnerMember, in.Author, reqLock)
+			}
+			if effGov != "open" {
+				if err := checkHierarchicalScopeConflictTx(ctx, tx, in.SessionID, sessRepoRoot, subRepos, lease.RepoRoot, reqLock); err != nil {
+					return nil, nil, err
+				}
 			}
 		}
 		newOwner = reqLock
@@ -247,7 +286,7 @@ func (s *Store) CreatePost(ctx context.Context, in CreatePostInput) (*BoardPost,
 
 	// Enforce mandatory lock handoff when dev peer (worker/verifier) mentions another peer on the SAME repository
 	// during PATCH or REVIEW(CHANGES_REQUESTED). Peers bound to a different sub-repo are never forced into cross-repo lock conflict.
-	if in.EnforceLockHandoff && (authorRole == "worker" || authorRole == "verifier") {
+	if effectiveEnforceHandoff && (authorRole == "worker" || authorRole == "verifier") {
 		targetNorm := normalizeRepoPath(lease.RepoRoot)
 		var mentionedSameRepoPeers []string
 		for _, m := range mentions {

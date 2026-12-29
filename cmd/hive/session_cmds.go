@@ -22,6 +22,7 @@ func newNewSessionCmd() *cobra.Command {
 		coordModel  string
 		repoDir     string
 		mode        string
+		governance  string
 		templateID  string
 		phase       string
 		empty       bool
@@ -58,6 +59,7 @@ func newNewSessionCmd() *cobra.Command {
 				Name:        name,
 				RepoRoot:    repoDir,
 				Mode:        normMode,
+				Governance:  strings.ToLower(strings.TrimSpace(governance)),
 				Template:    strings.TrimSpace(templateID),
 				CoordDriver: coordDriver,
 				CoordModel:  coordModel,
@@ -105,7 +107,8 @@ func newNewSessionCmd() *cobra.Command {
 	cmd.Flags().StringVar(&coordModel, "model", "", "Coordinator 默认模型")
 	cmd.Flags().StringVar(&repoDir, "repo", "", "目标 Git 仓库路径（默认为当前目录）")
 	cmd.Flags().StringVar(&mode, "mode", "", "会话模式（solo | team | writing | research，默认 team）")
-	cmd.Flags().StringVar(&templateID, "template", "", "团队预设模板 ID（如 fullstack-redblue | writing-editorial | research-synthesis，自动初始化角色与 SOUL.md）")
+	cmd.Flags().StringVar(&governance, "governance", "", "协作治理策略（cooperative 协同分治 | adversarial 红蓝对抗 | open 自由研讨 | autonomous 自主弹性）")
+	cmd.Flags().StringVar(&templateID, "template", "", "团队预设模板 ID（如 multirepo-cooperative | fullstack-redblue | writing-editorial | research-synthesis）")
 	cmd.Flags().StringVar(&phase, "phase", "", "初始阶段名称（默认读取 .hive.toml）")
 	cmd.Flags().BoolVar(&empty, "empty", false, "跳过 .hive.toml 模板，仅创建 @coord")
 	cmd.Flags().BoolVar(&launch, "launch", false, "创建后直接 exec 进入原生 @coord 对话")
@@ -189,7 +192,7 @@ func newStatusCmd() *cobra.Command {
 				return printJSON(st)
 			}
 
-			fmt.Printf("Hive Session: %s (%s) [%s / mode=%s]\n", st.Session.ID, st.Session.Name, st.Session.Status, emptyDash(st.Session.Mode))
+			fmt.Printf("Hive Session: %s (%s) [%s / mode=%s / governance=%s]\n", st.Session.ID, st.Session.Name, st.Session.Status, emptyDash(st.Session.Mode), emptyDash(st.Session.EffectiveGovernance(false)))
 			fmt.Printf("仓库路径:     %s\n", st.Session.RepoRoot)
 			fmt.Printf("阶段 / 判定:  %s / %s | 最新帖: #%d\n", st.Session.Phase, st.Session.Verdict, st.Session.LatestSeq)
 			fmt.Printf("写锁状态:     owner=%s | main_tree=%v | status=%s\n",

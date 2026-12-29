@@ -13,7 +13,8 @@ use std::time::Duration;
 use std::os::unix::net::UnixStream;
 
 use crate::models::{
-    BoardPost, CreateSessionResult, CreateWorktreeProjectInput, CreateWorktreeProjectResult,
+    AtlasDocDto, BoardPost, CreateSessionResult, CreateWorktreeProjectInput,
+    CreateWorktreeProjectResult,
     DecisionOption, GitCommitSummary, GitContext, GitFileStatus, Member, MemoryDocDto, PeerDto,
     PlanThread, RepoBranchInfo, RoleSoulItemDto, RoleSoulReadDto, RoleSoulWriteDto, Session,
     SessionStatus,
@@ -248,12 +249,37 @@ impl DaemonClient {
         template: &str,
         sub_repos: &[SubRepoSpec],
     ) -> Result<CreateSessionResult> {
+        self.create_session_full(
+            name,
+            repo_root,
+            coord_driver,
+            coord_model,
+            mode,
+            "",
+            template,
+            sub_repos,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_full(
+        &self,
+        name: &str,
+        repo_root: &str,
+        coord_driver: &str,
+        coord_model: &str,
+        mode: &str,
+        governance: &str,
+        template: &str,
+        sub_repos: &[SubRepoSpec],
+    ) -> Result<CreateSessionResult> {
         self.call(
             "session.create",
             Some(json!({
                 "name": name,
                 "repo_root": repo_root,
                 "mode": mode,
+                "governance": governance.trim(),
                 "template": template.trim(),
                 "sub_repos": sub_repos,
                 "coord_driver": coord_driver,
@@ -833,6 +859,51 @@ impl DaemonClient {
         )
     }
 
+    pub fn read_atlas(&self, session_id: &str, repo_root: &str) -> Result<AtlasDocDto> {
+        self.call(
+            "atlas.read",
+            Some(json!({
+                "session_id": session_id,
+                "repo_root": repo_root
+            })),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn write_atlas(
+        &self,
+        session_id: &str,
+        repo_root: &str,
+        content: &str,
+    ) -> Result<AtlasDocDto> {
+        self.call(
+            "atlas.write",
+            Some(json!({
+                "session_id": session_id,
+                "repo_root": repo_root,
+                "content": content
+            })),
+        )
+    }
+
+    pub fn build_atlas(
+        &self,
+        repo_root: &str,
+        sub_repos: &[SubRepoSpec],
+        deep: bool,
+        async_run: bool,
+    ) -> Result<AtlasDocDto> {
+        self.call(
+            "atlas.build",
+            Some(json!({
+                "repo_root": repo_root,
+                "sub_repos": sub_repos,
+                "deep": deep,
+                "async": async_run
+            })),
+        )
+    }
+
     pub fn write_memory_append(
         &self,
         session_id: &str,
@@ -1026,6 +1097,36 @@ impl DaemonClient {
         primary_repo: &str,
         remote_peer: &str,
     ) -> Result<Member> {
+        self.add_worker_ext(
+            session_id,
+            name,
+            role,
+            driver,
+            model,
+            workspace_mode,
+            worktree_path,
+            primary_repo,
+            remote_peer,
+            "",
+            "",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_worker_ext(
+        &self,
+        session_id: &str,
+        name: &str,
+        role: &str,
+        driver: &str,
+        model: &str,
+        workspace_mode: &str,
+        worktree_path: &str,
+        primary_repo: &str,
+        remote_peer: &str,
+        lifecycle: &str,
+        scope_path: &str,
+    ) -> Result<Member> {
         self.call(
             "worker.add",
             Some(json!({
@@ -1038,6 +1139,8 @@ impl DaemonClient {
                 "worktree_path": worktree_path,
                 "primary_repo": primary_repo.trim(),
                 "remote_peer": remote_peer.trim(),
+                "lifecycle": lifecycle.trim(),
+                "scope_path": scope_path.trim(),
                 "created_by": "human"
             })),
         )

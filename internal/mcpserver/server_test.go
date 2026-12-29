@@ -111,8 +111,8 @@ func TestMCPToolsAndFourLayerAntiCrossTalk(t *testing.T) {
 
 	listResp := sendRPC(t, inW, br, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 	tools := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 14 {
-		t.Fatalf("expected 14 MCP tools, got %d", len(tools))
+	if len(tools) != 16 {
+		t.Fatalf("expected 16 MCP tools, got %d", len(tools))
 	}
 
 	var coordToken string

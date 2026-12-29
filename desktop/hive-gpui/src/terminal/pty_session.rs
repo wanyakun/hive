@@ -809,6 +809,18 @@ impl TerminalSession {
             ),
             ("HIVE_AGENT_NAME".to_string(), member.name.clone()),
             (
+                "HIVE_GOVERNANCE".to_string(),
+                session.effective_governance().to_string(),
+            ),
+            (
+                "HIVE_ATLAS_PATH".to_string(),
+                std::path::Path::new(&session.repo_root)
+                    .join(".hive")
+                    .join("ATLAS.md")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            (
                 "HIVE_CHECKIN_TOKEN".to_string(),
                 member.checkin_token.clone(),
             ),
@@ -816,7 +828,7 @@ impl TerminalSession {
         if !extra_dirs.is_empty() {
             env_pairs.push(("HIVE_EXTRA_DIRS".to_string(), extra_dirs.join(":")));
         }
-        let bridge_cfg = if !member.is_coord() && !session.is_solo() {
+        let bridge_cfg = if !member.is_coord() || session.is_solo() {
             Some((daemon.clone(), session.id.clone(), member.name.clone()))
         } else {
             None
@@ -2065,10 +2077,16 @@ fn build_agent_argv(session: &Session, member: &Member) -> Result<Vec<String>> {
                 args.push("--resume".to_string());
                 args.push(native_id.to_string());
             } else if !is_solo && member.is_coord() {
+                let gov = session.effective_governance();
+                let gov_hint = match gov {
+                    "adversarial" => "当前治理策略：adversarial（红蓝对抗）— 实行单写锁串行移交与 REVIEW/PASS 门控。",
+                    "open" => "当前治理策略：open（自由研讨）— 无写锁移交与洁净树阻断，适合方案脑暴与自由调研。",
+                    _ => "当前治理策略：cooperative（协同分治）— 默认非对抗并行分治，互不重叠的子仓或子目录（scoped_dir）可并行修改，无需强制红蓝对抗。",
+                };
                 args.push("--prompt-interactive".to_string());
                 args.push(format!(
-                    "你是 Hive Session {} ({}) 的协调官 @{}。请调用 hive_board_read 与 hive_session_status 查看最新任务并在留言板用简体中文协调团队。",
-                    session.id, session.name, member.name
+                    "你是 Hive Session {} ({}) 的协调官 @{}。{} 启动后请优先读取 .hive/ATLAS.md（或调用 hive_atlas_read）掌握工作区拓扑，再调用 hive_board_read 与 hive_session_status 查看任务。跨模块未知定位或大日志检索优先用 hive_worker_spawn(workspace_mode=\"readonly\", lifecycle=\"ephemeral\") 并发派生即用即毁探针汇总精简报告，严控自身上下文体积，并用简体中文协调团队。",
+                    session.id, session.name, member.name, gov_hint
                 ));
             }
             if !model.is_empty() {

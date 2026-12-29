@@ -273,10 +273,10 @@ func (m *BoardModel) nextAvailableSessionNameForRepo(repoRoot string) string {
 }
 
 func (m *BoardModel) createSessionForRepoCmd(repoRoot, name, coordDriver, coordModel string, openCoord bool) tea.Cmd {
-	return m.createSessionWithOptionsCmd(repoRoot, name, "", "", coordDriver, coordModel, openCoord)
+	return m.createSessionWithOptionsCmd(repoRoot, name, "", "", "", coordDriver, coordModel, openCoord)
 }
 
-func (m *BoardModel) createSessionWithOptionsCmd(repoRoot, name, mode, template, coordDriver, coordModel string, openCoord bool) tea.Cmd {
+func (m *BoardModel) createSessionWithOptionsCmd(repoRoot, name, mode, governance, template, coordDriver, coordModel string, openCoord bool) tea.Cmd {
 	targetRepo := strings.TrimSpace(repoRoot)
 	if targetRepo == "" {
 		targetRepo = m.effectiveRepoRoot()
@@ -289,6 +289,7 @@ func (m *BoardModel) createSessionWithOptionsCmd(repoRoot, name, mode, template,
 			Name:        name,
 			RepoRoot:    targetRepo,
 			Mode:        strings.TrimSpace(mode),
+			Governance:  strings.TrimSpace(governance),
 			Template:    strings.TrimSpace(template),
 			CoordDriver: coordDriver,
 			CoordModel:  coordModel,
@@ -996,14 +997,28 @@ func (m *BoardModel) createWorktreeProjectCmd(rawSrc, name, rawParent, action, t
 				CoordDriver: defaultDrv,
 				CoordModel:  defaultModel,
 				Mode:        "solo",
+				Governance:  "autonomous",
 				SubRepos:    res.SubRepos,
 			}, &created)
 			cancel()
+			if res.BackfilledSourceAtlas && strings.TrimSpace(res.SourceProjectRoot) != "" {
+				bgCtx, bgCancel := context.WithTimeout(context.Background(), 4*time.Second)
+				_ = client.Call(bgCtx, "atlas.build", daemon.AtlasBuildParams{
+					RepoRoot: res.SourceProjectRoot,
+					Deep:     true,
+					Async:    true,
+				}, nil)
+				bgCancel()
+			}
+		}
+		notice := fmt.Sprintf("已创建 Worktree 项目 %s（分支 %s · %d 仓）", filepath.Base(norm), targetBranch, len(expanded))
+		if res.BackfilledSourceAtlas {
+			notice += " · 已自动补齐并继承源项目 Atlas"
 		}
 		return projectsUpdatedMsg{
 			projects: list,
 			addedDir: norm,
-			notice:   fmt.Sprintf("已创建 Worktree 项目 %s（分支 %s · %d 仓）", filepath.Base(norm), targetBranch, len(expanded)),
+			notice:   notice,
 		}
 	}
 }

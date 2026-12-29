@@ -42,6 +42,8 @@ func newWorkerAddCmd() *cobra.Command {
 		branchName   string
 		primaryRepo  string
 		peer         string
+		lifecycle    string
+		scopePath    string
 		ttlStr       string
 		createdBy    string
 	)
@@ -84,6 +86,8 @@ func newWorkerAddCmd() *cobra.Command {
 				TTLSeconds:    ttlSecs,
 				PrimaryRepo:   strings.TrimSpace(primaryRepo),
 				RemotePeer:    strings.TrimSpace(peer),
+				Lifecycle:     strings.TrimSpace(lifecycle),
+				ScopePath:     strings.TrimSpace(scopePath),
 			}, &m)
 			if err != nil {
 				return err
@@ -109,11 +113,13 @@ func newWorkerAddCmd() *cobra.Command {
 	cmd.Flags().StringVar(&role, "role", "worker", "成员角色（worker | verifier | monitor）")
 	cmd.Flags().StringVar(&driver, "driver", "codex", "底层 CLI 驱动（agy | codex | claude | gemini | opencode | acp）")
 	cmd.Flags().StringVar(&model, "model", "", "绑定模型名（留空使用 CLI 默认）")
-	cmd.Flags().StringVar(&workspace, "workspace", "inherit", "工作区模式（inherit 原地目录 | worktree 新建分支 | external 已有目录 | readonly 只读）")
+	cmd.Flags().StringVar(&workspace, "workspace", "inherit", "工作区模式（inherit 原地目录 | scoped_dir 子目录隔离 | worktree 新建分支 | external 已有目录 | readonly 只读）")
 	cmd.Flags().StringVar(&worktreePath, "worktree-path", "", "可选：绑定外部已有目录/Worktree（搭配 --workspace external 使用，不新建且防误删）")
 	cmd.Flags().StringVar(&branchName, "branch", "", "可选：指定外部目录分支名（留空自动读取真实 HEAD 分支）")
 	cmd.Flags().StringVar(&primaryRepo, "primary-repo", "", "可选：多仓场景下主攻子仓名称或路径")
 	cmd.Flags().StringVar(&peer, "peer", "", "可选：远端协作节点标识")
+	cmd.Flags().StringVar(&lifecycle, "lifecycle", "persistent", "成员生命周期（persistent 常驻 | ephemeral 即用即毁自动退役）")
+	cmd.Flags().StringVar(&scopePath, "scope-path", "", "可选：搭配 --workspace scoped_dir 指定相对子目录路径（原生支持非 Git 目录隔离）")
 	cmd.Flags().StringVar(&ttlStr, "ttl", "", "动态成员自动回收 TTL，例如 2h / 30m")
 	cmd.Flags().StringVar(&createdBy, "created-by", "human", "创建来源（human | coord）")
 	return cmd

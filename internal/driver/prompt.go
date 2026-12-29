@@ -19,6 +19,8 @@ const (
 	MaxTurnPromptBytes = 48 * 1024
 	// MaxPromptSoulBytes caps the SOUL.md block injected on a member's first turn (6 KiB).
 	MaxPromptSoulBytes = 6 * 1024
+	// MaxPromptAtlasBytes caps the ATLAS.md block injected on a member's first turn (4 KiB).
+	MaxPromptAtlasBytes = 4 * 1024
 	// MaxPromptMemoryBytes caps the MEMORY.md block injected on a member's first turn (6 KiB).
 	MaxPromptMemoryBytes = 6 * 1024
 
@@ -39,6 +41,7 @@ type PromptInput struct {
 	WorkDir          string
 	CharterRules     []string
 	SoulContent      string
+	AtlasContent     string
 	MemoryContent    string
 	UnreadPosts      []store.BoardPost
 	ReviewRound      int
@@ -71,16 +74,26 @@ func BuildTurnPrompt(in PromptInput) string {
 			header.WriteString(boundPromptSoulBlock(soul, MaxPromptSoulBytes))
 			header.WriteString("\n")
 		}
+		if atlas := strings.TrimSpace(in.AtlasContent); atlas != "" {
+			header.WriteString("\n## 工作区拓扑图谱 (WORKSPACE ATLAS)\n")
+			header.WriteString(boundPromptSoulBlock(atlas, MaxPromptAtlasBytes))
+			header.WriteString("\n")
+		}
 		if mem := strings.TrimSpace(in.MemoryContent); mem != "" {
 			header.WriteString("\n## 项目长期记忆沉淀 (MEMORY)\n")
 			header.WriteString(boundPromptMemoryBlock(mem, MaxPromptMemoryBytes))
 			header.WriteString("\n")
 		}
 		header.WriteString("\n## 协作工具协议\n")
-		header.WriteString("- 优先使用已绑定的 MCP 工具（`hive_status`、`hive_read`、`hive_post`、`hive_lock_transfer`）；\n")
+		header.WriteString("- 优先使用已绑定的 MCP 工具（`hive_status`、`hive_read`、`hive_post`、`hive_lock_transfer`、`hive_atlas_read`）；\n")
 		fmt.Fprintf(&header, "- 若 MCP 工具暂不可用，可回退执行 CLI：`hive post -s %s --from %s --mention <targets> --type <TYPE> --title \"...\" --body \"...\" --lock-to <target|keep>`。\n",
 			in.Session.ID, in.Member.Name)
-		if in.Member.Role == "worker" || in.Member.Role == "verifier" {
+		effGov := in.Session.EffectiveGovernance(in.Gates.EnforceLockHandoff)
+		if in.Member.IsEphemeral() {
+			header.WriteString("- 你是一次性临时任务成员（`lifecycle=ephemeral`）：聚焦完成本轮派单任务后，使用 `hive_post(type=\"REPORT\" 或 \"PATCH\")` 回传精简结构化结论（带精确文件路径与行号），系统将在你回传完成后自动办理退役并唤醒主控。\n")
+		} else if effGov == "cooperative" || effGov == "autonomous" || effGov == "open" {
+			header.WriteString("- 当前会话采用非对抗协同模式：无需强制红蓝交锁乒乓，完成负责模块/目录产出后直接发布 `REPORT` 或 `PATCH` 汇报即可。\n")
+		} else if in.Member.Role == "worker" || in.Member.Role == "verifier" {
 			header.WriteString("- 发 `PATCH` 前必须先在本地完成 `git commit` 并携带 `--commit <sha>`，同时将 `--lock-to` 原子移交给被点名的复审对象。\n")
 		}
 		header.WriteString("\n")
@@ -415,8 +428,17 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 // BuildCoordBootstrapPrompt builds the concise initial check-in prompt passed to native interactive `agy` / `codex` @coord.
 func BuildCoordBootstrapPrompt(sess store.Session, coord store.Member) string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "你是当前 Hive Session `%s` (%s) 的总协调官 `@coord`（仅统筹规划、按需派单与写锁调拨，严禁直接持写锁改业务代码）。\n\n",
-		sess.ID, sess.Name)
+	gov := strings.ToLower(strings.TrimSpace(sess.Governance))
+	if gov == "" {
+		gov = "cooperative"
+	}
+	if gov == "adversarial" {
+		fmt.Fprintf(&sb, "你是当前 Hive Session `%s` (%s) 的总协调官 `@coord`（红蓝对抗治理模式：仅统筹规划、按需派单与写锁调拨，严禁直接持写锁改业务代码）。\n\n",
+			sess.ID, sess.Name)
+	} else {
+		fmt.Fprintf(&sb, "你是当前 Hive Session `%s` (%s) 的总协调官 `@coord`（治理模式：`%s` · 协同分治与 Task DAG 推进，无强制红蓝乒乓）。\n\n",
+			sess.ID, sess.Name, gov)
+	}
 	sb.WriteString("请先静默完成 1 步签到，然后仅用 1-2 句简短简体中文向用户确认就位并等待指令：\n")
 	if coord.Driver == "agy" {
 		if coord.CheckinToken != "" {
@@ -426,7 +448,7 @@ func BuildCoordBootstrapPrompt(sess store.Session, coord store.Member) string {
 			fmt.Fprintf(&sb, "1. 调用 `hive_checkin`：参数 `session_id=\"%s\"`, `agent=\"coord\"`, `checkin_token=\"\"`, `native_session_id=\"<你系统上下文 user_information 中的 Conversation ID>\"`。\n",
 				sess.ID)
 		}
-		fmt.Fprintf(&sb, "2. 新建 Session 默认仅包含 `@coord` 单角色；收到任务后按需调用 `hive_worker_spawn` 创建角色，派单后可用后台命令 `hive wait --session %s --agent coord` 等待里程碑回调。\n", sess.ID)
+		fmt.Fprintf(&sb, "2. 弹性分治准则：先查阅 `.hive/ATLAS.md`（可调 `hive_atlas_read`）；凡跨 2 个及以上子仓/子目录的未知检索，主动调用 `hive_worker_spawn(workspace=\"readonly\", lifecycle=\"ephemeral\")` 并行派只读探针汇总（用完自动退役），保护自身上下文精简；并行写入可按 `primary_repo` 或非 Git 普通目录 `workspace=\"scoped_dir\"` 分片；派单后可用后台命令 `hive wait --session %s --agent coord` 等待汇聚回调。\n", sess.ID)
 	} else {
 		if coord.CheckinToken != "" {
 			fmt.Fprintf(&sb, "1. 调用 `hive_checkin`：参数 `session_id=\"%s\"`, `agent=\"coord\"`, `checkin_token=\"%s\"`（如知晓 `$CODEX_THREAD_ID` 可一并填入 `native_session_id`，否则可省略由 MCP 自动补全）。\n",
@@ -434,7 +456,7 @@ func BuildCoordBootstrapPrompt(sess store.Session, coord store.Member) string {
 		} else {
 			fmt.Fprintf(&sb, "1. 调用 `hive_status(session_id=\"%s\")` 同步当前 Session 状态。\n", sess.ID)
 		}
-		fmt.Fprintf(&sb, "2. 新建 Session 默认仅包含 `@coord` 单角色；收到任务后按需调用 `hive_worker_spawn` 创建角色，后台里程碑将自动唤醒你（收到后调 `hive_read(session_id=\"%s\", agent=\"coord\", mark_read=true)` 审阅汇报）。\n", sess.ID)
+		fmt.Fprintf(&sb, "2. 弹性分治准则：先查阅 `.hive/ATLAS.md`（可调 `hive_atlas_read`）；跨仓/跨目录检索主动调用 `hive_worker_spawn(workspace=\"readonly\", lifecycle=\"ephemeral\")` 并发扇出探针（任务完自动退役），后台汇聚完成后会自动唤醒你（收到后调 `hive_read(session_id=\"%s\", agent=\"coord\", mark_read=true)` 审阅汇报）。\n", sess.ID)
 	}
 	sb.WriteString("3. 完成签到后不要输出长篇说明，简短告知用户已就位即可。")
 	return sb.String()

@@ -76,17 +76,18 @@ type SubRepoSpec struct {
 }
 
 type Session struct {
-	ID        string        `json:"id"`
-	Name      string        `json:"name"`
-	RepoRoot  string        `json:"repo_root"`
-	Mode      string        `json:"mode,omitempty"`
-	SubRepos  []SubRepoSpec `json:"sub_repos,omitempty"`
-	Phase     string        `json:"phase"`
-	Verdict   string        `json:"verdict"`
-	PlanJSON  string        `json:"plan_json"`
-	Status    string        `json:"status"`
-	CreatedAt int64         `json:"created_at"`
-	UpdatedAt int64         `json:"updated_at"`
+	ID         string        `json:"id"`
+	Name       string        `json:"name"`
+	RepoRoot   string        `json:"repo_root"`
+	Mode       string        `json:"mode,omitempty"`
+	Governance string        `json:"governance,omitempty"`
+	SubRepos   []SubRepoSpec `json:"sub_repos,omitempty"`
+	Phase      string        `json:"phase"`
+	Verdict    string        `json:"verdict"`
+	PlanJSON   string        `json:"plan_json"`
+	Status     string        `json:"status"`
+	CreatedAt  int64         `json:"created_at"`
+	UpdatedAt  int64         `json:"updated_at"`
 	// Enriched summary fields for ls/status responses.
 	LatestSeq    int    `json:"latest_seq,omitempty"`
 	MemberCount  int    `json:"member_count,omitempty"`
@@ -95,7 +96,7 @@ type Session struct {
 	UsesMainTree bool   `json:"uses_main_tree,omitempty"`
 }
 
-// IsSolo reports whether this session runs in lightweight direct single-agent mode.
+// IsSolo reports whether this session runs in lightweight elastic single-lead mode.
 func (s Session) IsSolo() bool {
 	return strings.EqualFold(strings.TrimSpace(s.Mode), "solo")
 }
@@ -104,6 +105,36 @@ func (s Session) IsSolo() bool {
 func (s Session) IsWritingOrResearch() bool {
 	m := strings.ToLower(strings.TrimSpace(s.Mode))
 	return m == "writing" || m == "research"
+}
+
+// EffectiveGovernance resolves the session's governance policy while preserving legacy `.hive.toml`
+// behavior when Governance is empty on traditional team sessions.
+func (s Session) EffectiveGovernance(legacyEnforceHandoff bool) string {
+	g := strings.ToLower(strings.TrimSpace(s.Governance))
+	if g != "" {
+		return g
+	}
+	if s.IsSolo() {
+		return "autonomous"
+	}
+	if strings.EqualFold(strings.TrimSpace(s.Mode), "research") {
+		return "cooperative"
+	}
+	if !legacyEnforceHandoff {
+		return "cooperative"
+	}
+	return ""
+}
+
+// IsLeadMember reports whether m holds session-lead authority (team @coord or solo human-created primary agent).
+func (s Session) IsLeadMember(m *Member) bool {
+	if m == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(m.Role), "coordinator") {
+		return true
+	}
+	return s.IsSolo() && strings.EqualFold(strings.TrimSpace(m.CreatedBy), "human") && !m.IsEphemeral()
 }
 
 // EffectiveExtraDirs returns deduplicated extra sub-repository directories attached to this session.
@@ -152,6 +183,13 @@ type Member struct {
 	LiveTerminals   int    `json:"live_terminals,omitempty"`
 	PrimaryRepo     string `json:"primary_repo,omitempty"`
 	RemotePeer      string `json:"remote_peer,omitempty"`
+	Lifecycle       string `json:"lifecycle,omitempty"`
+	ScopePath       string `json:"scope_path,omitempty"`
+}
+
+// IsEphemeral reports whether this member is a one-shot burst worker that auto-retires upon deliverable completion.
+func (m Member) IsEphemeral() bool {
+	return strings.EqualFold(strings.TrimSpace(m.Lifecycle), "ephemeral")
 }
 
 type BoardPost struct {

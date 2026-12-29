@@ -75,11 +75,22 @@ func ResolveMemberWorkDir(repoRoot string, m *store.Member) string {
 	if m != nil && m.WorkspaceMode == "worktree" && strings.TrimSpace(m.WorktreePath) != "" {
 		return m.WorktreePath
 	}
+	if m != nil && m.WorkspaceMode == "scoped_dir" {
+		scope := strings.TrimSpace(m.ScopePath)
+		if scope == "" && strings.TrimSpace(m.SessionID) != "" && strings.TrimSpace(m.Name) != "" {
+			scope = filepath.Join(".hive", "workspaces", m.SessionID, m.Name)
+		}
+		if scope != "" && strings.TrimSpace(repoRoot) != "" {
+			if resolved, err := store.ResolveScopePath(repoRoot, scope); err == nil && resolved != "" {
+				return resolved
+			}
+		}
+	}
 	return repoRoot
 }
 
 // ResolveMemberRepoWorkDir resolves the effective working directory for a member considering
-// an optional repo selector (e.g. LockRepo), the member's PrimaryRepo, and attached SubRepos.
+// an optional repo selector (e.g. LockRepo), the member's PrimaryRepo, ScopePath (scoped_dir), and attached SubRepos.
 func ResolveMemberRepoWorkDir(sess *store.Session, m *store.Member, repoSelector string) string {
 	if sess == nil {
 		return ResolveMemberWorkDir("", m)
@@ -88,20 +99,30 @@ func ResolveMemberRepoWorkDir(sess *store.Session, m *store.Member, repoSelector
 	if sel == "" && m != nil {
 		sel = strings.TrimSpace(m.PrimaryRepo)
 	}
+	baseDir := sess.RepoRoot
 	if sel != "" {
 		if dir, ok := resolveSessionRepoDir(sess, sel); ok {
-			if filepath.Clean(dir) == filepath.Clean(sess.RepoRoot) {
-				return ResolveMemberWorkDir(sess.RepoRoot, m)
-			}
-			if m != nil && m.WorkspaceMode == "worktree" && strings.TrimSpace(m.WorktreePath) != "" {
-				if isWorktreeOfRepo(m.WorktreePath, dir) {
-					return m.WorktreePath
-				}
-			}
-			return dir
+			baseDir = dir
 		}
 	}
-	return ResolveMemberWorkDir(sess.RepoRoot, m)
+	if m != nil && m.WorkspaceMode == "scoped_dir" {
+		scope := strings.TrimSpace(m.ScopePath)
+		if scope == "" {
+			scope = filepath.Join(".hive", "workspaces", sess.ID, m.Name)
+		}
+		if resolved, err := store.ResolveScopePath(baseDir, scope); err == nil && resolved != "" {
+			return resolved
+		}
+	}
+	if filepath.Clean(baseDir) == filepath.Clean(sess.RepoRoot) {
+		return ResolveMemberWorkDir(sess.RepoRoot, m)
+	}
+	if m != nil && m.WorkspaceMode == "worktree" && strings.TrimSpace(m.WorktreePath) != "" {
+		if isWorktreeOfRepo(m.WorktreePath, baseDir) {
+			return m.WorktreePath
+		}
+	}
+	return baseDir
 }
 
 func resolveSessionRepoDir(sess *store.Session, selector string) (string, bool) {
@@ -442,7 +463,24 @@ func ValidateMultiRepoPatchSubmission(
 ) (string, map[string]string, error) {
 	workDir := ResolveMemberRepoWorkDir(sess, authorMember, "")
 
-	if sess != nil && sess.IsWritingOrResearch() {
+	var effGov string
+	if sess != nil {
+		effGov = sess.EffectiveGovernance(gatesCfg.EnforceLockHandoff)
+	}
+
+	if effGov == "open" {
+		// Open board governance skips blocking PATCH gates; canonicalize commit SHA only if explicitly supplied on a Git repo.
+		if strings.TrimSpace(commitSHA) != "" && workDir != "" && worktree.IsGitRepo(workDir) {
+			if shaOut, err := runGit(ctx, workDir, "rev-parse", "--verify", strings.TrimSpace(commitSHA)+"^{commit}"); err == nil {
+				return strings.TrimSpace(shaOut), commitsMap, nil
+			}
+		}
+		return strings.TrimSpace(commitSHA), commitsMap, nil
+	}
+
+	isGitScope := workDir != "" && worktree.IsGitRepo(workDir)
+
+	if (sess != nil && sess.IsWritingOrResearch()) || (!isGitScope && (effGov == "cooperative" || effGov == "autonomous" || effGov == "adversarial")) {
 		explicitFiles, fallbackBody := extractExplicitFilesAndBody(workDir, commitSHA, commitsMap, bodyOrFiles)
 		docHash, err := ValidateWritingDeliverable(workDir, explicitFiles, fallbackBody)
 		if err != nil {
@@ -456,6 +494,12 @@ func ValidateMultiRepoPatchSubmission(
 			}
 		}
 		return docHash, outCommits, nil
+	}
+
+	// Cooperative / autonomous mode on a Git scope: non-blocking when no commit SHA is supplied;
+	// validates & canonicalizes SHAs if explicitly provided.
+	if (effGov == "cooperative" || effGov == "autonomous") && strings.TrimSpace(commitSHA) == "" && len(commitsMap) == 0 {
+		return "", nil, nil
 	}
 
 	// Multi-repo Git validation path when commitsMap is provided.

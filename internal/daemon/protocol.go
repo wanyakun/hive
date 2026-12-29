@@ -58,6 +58,7 @@ type CreateSessionParams struct {
 	Name        string              `json:"name"`
 	RepoRoot    string              `json:"repo_root"`
 	Mode        string              `json:"mode,omitempty"`
+	Governance  string              `json:"governance,omitempty"`
 	Template    string              `json:"template,omitempty"`
 	SubRepos    []store.SubRepoSpec `json:"sub_repos,omitempty"`
 	CoordDriver string              `json:"coord_driver"`
@@ -99,6 +100,8 @@ type AddWorkerParams struct {
 	TTLSeconds    int64  `json:"ttl_seconds,omitempty"`
 	PrimaryRepo   string `json:"primary_repo,omitempty"`
 	RemotePeer    string `json:"remote_peer,omitempty"`
+	Lifecycle     string `json:"lifecycle,omitempty"`
+	ScopePath     string `json:"scope_path,omitempty"`
 }
 
 type GitContextParams struct {
@@ -248,6 +251,8 @@ type SpawnWorkerParams struct {
 	TTL           string `json:"ttl,omitempty"`
 	PrimaryRepo   string `json:"primary_repo,omitempty"`
 	RemotePeer    string `json:"remote_peer,omitempty"`
+	Lifecycle     string `json:"lifecycle,omitempty"`
+	ScopePath     string `json:"scope_path,omitempty"`
 }
 
 type SpawnWorkerResult struct {

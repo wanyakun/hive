@@ -202,6 +202,18 @@ type memoryLoadedMsg struct {
 	err      error
 }
 
+type atlasLoadedMsg struct {
+	doc      memory.AtlasDoc
+	repoRoot string
+	err      error
+}
+
+type atlasBuiltMsg struct {
+	doc      memory.AtlasDoc
+	repoRoot string
+	err      error
+}
+
 type triggersLoadedMsg struct {
 	sessionID string
 	triggers  []store.Trigger
@@ -261,6 +273,7 @@ type BoardModel struct {
 	addDriverIdx      int
 	addModelIdx       int
 	addWorkspaceIdx   int
+	addLifecycleIdx   int
 	addPrimaryRepoIdx int
 	addRemotePeerIdx  int
 	addPeerList       []remote.PeerConfig
@@ -268,6 +281,7 @@ type BoardModel struct {
 	addNameInput      textinput.Model
 	addModelInput     textinput.Model
 	addPathInput      textinput.Model
+	addScopePathInput textinput.Model
 	addAutoPrefilled  string
 
 	infoModalTitle     string
@@ -1056,6 +1070,30 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.openMemoryInfoModal(msg.doc, msg.repoRoot)
+		return m, nil
+
+	case atlasLoadedMsg:
+		if msg.err != nil {
+			m.setNotice("读取项目拓扑图谱失败: "+msg.err.Error(), true)
+			return m, nil
+		}
+		m.openAtlasInfoModal(msg.doc, msg.repoRoot)
+		return m, nil
+
+	case atlasBuiltMsg:
+		if msg.err != nil {
+			m.setNotice("生成项目拓扑图谱失败: "+msg.err.Error(), true)
+			return m, nil
+		}
+		lvl := msg.doc.Level
+		if lvl == "" {
+			lvl = "L0"
+		}
+		extra := ""
+		if msg.doc.Building {
+			extra = " · 后台 L1 深度精炼进行中"
+		}
+		m.setNotice(fmt.Sprintf("已生成项目拓扑图谱 (%s · %d B%s)", lvl, msg.doc.ByteSize, extra), false)
 		return m, nil
 
 	case triggersLoadedMsg:
@@ -2862,6 +2900,75 @@ func (m *BoardModel) loadMemoryForViewerCmd() tea.Cmd {
 	}
 }
 
+func (m *BoardModel) loadAtlasForViewerCmd(explicitRepo string) tea.Cmd {
+	repoRoot := strings.TrimSpace(explicitRepo)
+	if repoRoot == "" {
+		repoRoot = m.activeProjectRoot()
+	}
+	if repoRoot == "" {
+		m.setNotice("当前未关联项目目录，无法读取 .hive/ATLAS.md", true)
+		return nil
+	}
+	return func() tea.Msg {
+		if m.client != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			var doc memory.AtlasDoc
+			err := m.client.Call(ctx, "atlas.read", daemon.AtlasReadParams{
+				SessionID: m.sessionID,
+				RepoRoot:  repoRoot,
+			}, &doc)
+			if err == nil {
+				return atlasLoadedMsg{doc: doc, repoRoot: repoRoot}
+			}
+		}
+		doc, err := memory.ReadAtlas(repoRoot)
+		var val memory.AtlasDoc
+		if doc != nil {
+			val = *doc
+		}
+		return atlasLoadedMsg{doc: val, repoRoot: repoRoot, err: err}
+	}
+}
+
+func (m *BoardModel) buildAtlasCmd(explicitRepo string, deep bool) tea.Cmd {
+	repoRoot := strings.TrimSpace(explicitRepo)
+	if repoRoot == "" {
+		repoRoot = m.activeProjectRoot()
+	}
+	if repoRoot == "" {
+		m.setNotice("当前未关联项目目录，无法生成 .hive/ATLAS.md", true)
+		return nil
+	}
+	subRepos := m.status.Session.SubRepos
+	if normalizeProjectDir(repoRoot) != normalizeProjectDir(m.status.Session.RepoRoot) {
+		subRepos = nil
+	}
+	m.setNotice("正在生成项目拓扑图谱 (L0 静态扫描 + 异步 L1 精炼)...", false)
+	return func() tea.Msg {
+		if m.client != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			var doc memory.AtlasDoc
+			err := m.client.Call(ctx, "atlas.build", daemon.AtlasBuildParams{
+				RepoRoot: repoRoot,
+				SubRepos: subRepos,
+				Deep:     deep,
+				Async:    true,
+			}, &doc)
+			if err == nil {
+				return atlasBuiltMsg{doc: doc, repoRoot: repoRoot}
+			}
+		}
+		doc, err := memory.BuildL0Atlas(repoRoot, subRepos)
+		var val memory.AtlasDoc
+		if doc != nil {
+			val = *doc
+		}
+		return atlasBuiltMsg{doc: val, repoRoot: repoRoot, err: err}
+	}
+}
+
 func (m *BoardModel) loadTriggersForViewerCmd() tea.Cmd {
 	if m.client == nil {
 		return nil
@@ -2906,13 +3013,13 @@ func (m *BoardModel) openCoordWithLayoutCmd(layout bootstrap.LaunchLayout, force
 	}
 	var coord *store.Member
 	for i := range m.status.Members {
-		if m.status.Members[i].Name == "coord" || m.status.Members[i].Role == "coordinator" {
+		if m.status.Session.IsLeadMember(&m.status.Members[i]) {
 			coord = &m.status.Members[i]
 			break
 		}
 	}
 	if coord == nil {
-		m.setNotice("当前 Session 未找到 @coord 成员", true)
+		m.setNotice("当前 Session 未找到主控成员", true)
 		return nil
 	}
 	if m.isCockpitLeft() && layout == bootstrap.LayoutSplit && !forceInPlace {
@@ -2927,8 +3034,10 @@ func (m *BoardModel) openCoordWithLayoutCmd(layout bootstrap.LaunchLayout, force
 		marker := "hive-coord:" + m.sessionID
 		extraEnv := map[string]string{
 			"HIVE_SESSION_ID": m.sessionID,
-			"HIVE_AGENT_NAME": "coord",
-			"HIVE_AGENT":      "coord",
+			"HIVE_AGENT_NAME": coord.Name,
+			"HIVE_AGENT":      coord.Name,
+			"HIVE_GOVERNANCE": m.status.Session.EffectiveGovernance(false),
+			"HIVE_ATLAS_PATH": memory.AtlasPath(m.status.Session.RepoRoot),
 		}
 		plan := bootstrap.PlanPaneOrTabWithEnv(
 			[]string{exe, "coord", "-s", m.sessionID},
@@ -2941,11 +3050,11 @@ func (m *BoardModel) openCoordWithLayoutCmd(layout bootstrap.LaunchLayout, force
 			m.setNotice(plan.ManualGuide+"（或按 O 在当前窗口进入）", false)
 			return nil
 		}
-		m.setNotice("正在打开原生分屏 @coord...", false)
+		m.setNotice("正在打开原生分屏 @"+coord.Name+"...", false)
 		return func() tea.Msg {
 			res, launchErr := bootstrap.LaunchPaneOrTab(plan)
 			return paneLaunchedMsg{
-				target:  "@coord",
+				target:  "@" + coord.Name,
 				backend: plan.Backend,
 				layout:  layout,
 				result:  res,
@@ -2971,11 +3080,13 @@ func (m *BoardModel) openCoordWithLayoutCmd(layout bootstrap.LaunchLayout, force
 	}
 	cmd.Env = append(os.Environ(),
 		"HIVE_SESSION_ID="+m.sessionID,
-		"HIVE_AGENT_NAME=coord",
-		"HIVE_AGENT=coord",
+		"HIVE_AGENT_NAME="+coord.Name,
+		"HIVE_AGENT="+coord.Name,
+		"HIVE_GOVERNANCE="+m.status.Session.EffectiveGovernance(false),
+		"HIVE_ATLAS_PATH="+memory.AtlasPath(m.status.Session.RepoRoot),
 	)
 	return tea.ExecProcess(cmd, func(execErr error) tea.Msg {
-		return attachFinishedMsg{memberName: "coord", isCoord: true, err: execErr}
+		return attachFinishedMsg{memberName: coord.Name, isCoord: true, err: execErr}
 	})
 }
 
@@ -3343,6 +3454,10 @@ func (m *BoardModel) addWorkerWithPathCmd(name, role, drv, ws, model, extPath st
 }
 
 func (m *BoardModel) addWorkerWithOptionsCmd(name, role, drv, ws, model, extPath, primaryRepo, remotePeer string) tea.Cmd {
+	return m.addWorkerFullCmd(name, role, drv, ws, model, extPath, primaryRepo, remotePeer, "", "")
+}
+
+func (m *BoardModel) addWorkerFullCmd(name, role, drv, ws, model, extPath, primaryRepo, remotePeer, lifecycle, scopePath string) tea.Cmd {
 	sid := m.sessionID
 	if role == "" {
 		role = "worker"
@@ -3364,6 +3479,8 @@ func (m *BoardModel) addWorkerWithOptionsCmd(name, role, drv, ws, model, extPath
 			Model:         model,
 			WorkspaceMode: ws,
 			WorktreePath:  strings.TrimSpace(extPath),
+			ScopePath:     strings.TrimSpace(scopePath),
+			Lifecycle:     strings.TrimSpace(lifecycle),
 			CreatedBy:     "human",
 			PrimaryRepo:   strings.TrimSpace(primaryRepo),
 			RemotePeer:    strings.TrimSpace(remotePeer),
@@ -3488,6 +3605,8 @@ func (m *BoardModel) openMemberWithLayoutCmd(mem store.Member, layout bootstrap.
 			"HIVE_SESSION_ID": m.sessionID,
 			"HIVE_AGENT_NAME": mem.Name,
 			"HIVE_AGENT":      mem.Name,
+			"HIVE_GOVERNANCE": m.status.Session.EffectiveGovernance(false),
+			"HIVE_ATLAS_PATH": memory.AtlasPath(m.status.Session.RepoRoot),
 		}
 		plan := bootstrap.PlanPaneOrTabWithEnv(
 			[]string{exe, "open", "-s", m.sessionID, mem.Name},

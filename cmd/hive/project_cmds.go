@@ -13,6 +13,7 @@ import (
 
 	"github.com/wanyakun/hive/internal/config"
 	"github.com/wanyakun/hive/internal/daemon"
+	"github.com/wanyakun/hive/internal/memory"
 	"github.com/wanyakun/hive/internal/tui"
 	"github.com/wanyakun/hive/internal/worktree"
 )
@@ -20,12 +21,118 @@ import (
 func newProjectCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "project",
-		Short: "管理单仓/多仓项目与基于分支批量创建 Git Worktree 项目",
+		Short: "管理单仓/多仓项目、工作区拓扑图谱与基于分支批量创建 Git Worktree 项目",
 	}
 	cmd.AddCommand(
 		newProjectInspectBranchesCmd(),
 		newProjectCreateWorktreeCmd(),
+		newProjectAtlasCmd(),
 	)
+	return cmd
+}
+
+func newProjectAtlasCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "atlas",
+		Short: "查看或构建项目工作区拓扑图谱（.hive/ATLAS.md）",
+	}
+	cmd.AddCommand(
+		newProjectAtlasShowCmd(),
+		newProjectAtlasBuildCmd(),
+	)
+	return cmd
+}
+
+func newProjectAtlasShowCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "show [dir]",
+		Short: "查看项目当前的 Workspace Atlas (.hive/ATLAS.md)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir := ""
+			if len(args) > 0 {
+				dir = strings.TrimSpace(args[0])
+			}
+			if dir == "" {
+				var err error
+				dir, err = os.Getwd()
+				if err != nil {
+					return err
+				}
+			}
+			resolved, err := worktree.ResolveRepoRoot(dir)
+			if err != nil {
+				return err
+			}
+			doc, err := memory.ReadAtlas(resolved)
+			if err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(doc)
+			}
+			if !doc.Exists {
+				fmt.Printf("项目 %s 尚未生成拓扑图谱，可执行：hive project atlas build %s\n", resolved, resolved)
+				return nil
+			}
+			fmt.Print(doc.Content)
+			if !strings.HasSuffix(doc.Content, "\n") {
+				fmt.Println()
+			}
+			return nil
+		},
+	}
+}
+
+func newProjectAtlasBuildCmd() *cobra.Command {
+	var deep bool
+	cmd := &cobra.Command{
+		Use:   "build [dir]",
+		Short: "扫描并生成项目工作区拓扑图谱（默认瞬时 L0；--deep 异步/深度提炼 L1）",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir := ""
+			if len(args) > 0 {
+				dir = strings.TrimSpace(args[0])
+			}
+			if dir == "" {
+				var err error
+				dir, err = os.Getwd()
+				if err != nil {
+					return err
+				}
+			}
+			resolved, err := worktree.ResolveRepoRoot(dir)
+			if err != nil {
+				return err
+			}
+			if deep {
+				ctx := context.Background()
+				if client, cerr := ensureClient(ctx); cerr == nil {
+					var doc memory.AtlasDoc
+					if err := client.Call(ctx, "atlas.build", daemon.AtlasBuildParams{
+						RepoRoot: resolved,
+						Deep:     true,
+						Async:    false,
+					}, &doc); err == nil {
+						if flagJSON {
+							return printJSON(doc)
+						}
+						fmt.Printf("✓ 已生成工作区拓扑图谱 [%s]: %s (%d B)\n", doc.Level, doc.Path, doc.ByteSize)
+						return nil
+					}
+				}
+			}
+			doc, err := memory.BuildL0Atlas(resolved, nil)
+			if err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(doc)
+			}
+			fmt.Printf("✓ 已生成工作区拓扑图谱 [%s]: %s (%d B)\n", doc.Level, doc.Path, doc.ByteSize)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&deep, "deep", false, "在 L0 静态扫描后执行 L1 跨模块语义提炼")
 	return cmd
 }
 
@@ -205,6 +312,9 @@ func newProjectCreateWorktreeCmd() *cobra.Command {
 				return printJSON(res)
 			}
 			fmt.Printf("✓ 已创建 Worktree 项目: %s\n", res.ProjectRoot)
+			if res.BackfilledSourceAtlas && res.SourceProjectRoot != "" {
+				fmt.Printf("  已为源项目自动补齐并共享拓扑图谱 (ATLAS.md): %s\n", res.SourceProjectRoot)
+			}
 			if res.SingleRepo {
 				fmt.Printf("  模式: 单仓独立 Worktree (分支: %s)\n", worktree.CurrentBranch(res.ProjectRoot))
 			} else {

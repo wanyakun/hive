@@ -230,19 +230,21 @@ func TestMemoryAppendRollingEvictionKeepsNewestAndValidUTF8(t *testing.T) {
 
 func TestBuiltinAndCustomTemplatesAndRoleSoulLoading(t *testing.T) {
 	builtins := BuiltinTemplates()
-	if len(builtins) != 3 {
-		t.Fatalf("expected 3 builtin templates, got %d", len(builtins))
+	if len(builtins) != 4 {
+		t.Fatalf("expected 4 builtin templates, got %d", len(builtins))
 	}
 
 	expectedModes := map[string]string{
-		"fullstack-redblue":  "team",
-		"writing-editorial":  "writing",
-		"research-synthesis": "research",
+		"fullstack-redblue":     "team",
+		"multirepo-cooperative": "team",
+		"writing-editorial":     "writing",
+		"research-synthesis":    "research",
 	}
 	expectedRoles := map[string][]string{
-		"fullstack-redblue":  {"coder", "verifier"},
-		"writing-editorial":  {"writer", "fact-checker", "humanizer"},
-		"research-synthesis": {"researcher-a", "researcher-b", "synthesizer"},
+		"fullstack-redblue":     {"coder", "verifier"},
+		"multirepo-cooperative": {"scout", "builder"},
+		"writing-editorial":     {"writer", "fact-checker", "humanizer"},
+		"research-synthesis":    {"researcher-a", "researcher-b", "synthesizer"},
 	}
 
 	for _, tpl := range builtins {
@@ -311,8 +313,8 @@ soul_prompt = "定制主笔风格。"
 	if err != nil {
 		t.Fatalf("ListTemplates failed: %v", err)
 	}
-	if len(merged) != 4 {
-		t.Fatalf("expected 4 merged templates (3 builtin slots + 1 custom), got %d", len(merged))
+	if len(merged) != 5 {
+		t.Fatalf("expected 5 merged templates (4 builtin slots + 1 custom), got %d", len(merged))
 	}
 
 	customTpl, err := GetTemplate(hiveHome, "security-audit")

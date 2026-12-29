@@ -55,14 +55,16 @@ type CreateWorktreeProjectInput struct {
 
 // CreateWorktreeProjectResult returns the newly created project root and attached sub-repos.
 type CreateWorktreeProjectResult struct {
-	ProjectRoot string              `json:"project_root"`
-	SingleRepo  bool                `json:"single_repo"`
-	SubRepos    []store.SubRepoSpec `json:"sub_repos,omitempty"`
+	ProjectRoot           string              `json:"project_root"`
+	SingleRepo            bool                `json:"single_repo"`
+	SubRepos              []store.SubRepoSpec `json:"sub_repos,omitempty"`
+	SourceProjectRoot     string              `json:"source_project_root,omitempty"`
+	BackfilledSourceAtlas bool                `json:"backfilled_source_atlas,omitempty"`
 }
 
 // WorktreeProgressEvent describes a streaming progress milestone while creating a Worktree project.
 type WorktreeProgressEvent struct {
-	Phase      string `json:"phase"`      // "prepare" | "repo_start" | "submodules" | "link_shared" | "repo_done" | "rollback" | "complete"
+	Phase      string `json:"phase"`      // "prepare" | "repo_start" | "submodules" | "link_shared" | "repo_done" | "atlas_sync" | "rollback" | "complete"
 	RepoIndex  int    `json:"repo_index"` // 0-based index in Repos (-1 for global phases)
 	TotalRepos int    `json:"total_repos"`
 	RepoName   string `json:"repo_name,omitempty"`
@@ -317,7 +319,7 @@ func CreateWorktreeProjectWithProgress(
 
 	sharedDirs := in.SharedDirs
 	if len(sharedDirs) == 0 && in.LinkShared {
-		sharedDirs = []string{".venv", "node_modules"}
+		sharedDirs = []string{".venv", "venv", "node_modules"}
 	}
 
 	// Determine single-repo vs multi-repo directory layout:
@@ -490,10 +492,13 @@ func CreateWorktreeProjectWithProgress(
 				Branch:     finalBranch,
 				Message:    fmt.Sprintf("正在软链 %s 的共享依赖缓存...", repoName),
 			})
-			if _, linkErr := LinkSharedDirs(normSrc, wtDir, sharedDirs); linkErr != nil {
+			linked, linkErr := LinkSharedDirs(normSrc, wtDir, sharedDirs)
+			if linkErr != nil {
 				rollback(idx, repoName)
 				return nil, fmt.Errorf("仓库 %s 软链依赖目录失败: %w", repoName, linkErr)
 			}
+			EnsureLinkedSharedExcluded(wtDir, linked)
+			_ = LinkGitIgnoredEnvFiles(normSrc, wtDir)
 		}
 
 		if !singleWorktree {
@@ -524,6 +529,21 @@ func CreateWorktreeProjectWithProgress(
 		projectDir = normProjDir
 	}
 
+	sourceProjectRoot := InferSourceProjectRoot(in.Repos, singleWorktree)
+	emit(WorktreeProgressEvent{
+		Phase:      "atlas_sync",
+		RepoIndex:  totalRepos,
+		TotalRepos: totalRepos,
+		Message:    "正在同步源项目拓扑图谱（Atlas）与工作区记忆...",
+	})
+	var backfilledSourceAtlas bool
+	if heritage, herr := ApplyWorkspaceHeritage(sourceProjectRoot, projectDir, singleWorktree, subRepos); herr == nil && heritage != nil {
+		backfilledSourceAtlas = heritage.BackfilledSourceAtlas
+		if heritage.SourceProjectRoot != "" {
+			sourceProjectRoot = heritage.SourceProjectRoot
+		}
+	}
+
 	emit(WorktreeProgressEvent{
 		Phase:      "complete",
 		RepoIndex:  totalRepos,
@@ -532,9 +552,11 @@ func CreateWorktreeProjectWithProgress(
 	})
 
 	return &CreateWorktreeProjectResult{
-		ProjectRoot: projectDir,
-		SingleRepo:  singleWorktree,
-		SubRepos:    subRepos,
+		ProjectRoot:           projectDir,
+		SingleRepo:            singleWorktree,
+		SubRepos:              subRepos,
+		SourceProjectRoot:     sourceProjectRoot,
+		BackfilledSourceAtlas: backfilledSourceAtlas,
 	}, nil
 }
 
@@ -994,7 +1016,7 @@ func CleanupLinkedWorktrees(projectRoot string, info ProjectWorktreeDeleteInfo) 
 		if rd, rerr := os.ReadDir(projectRoot); rerr == nil {
 			onlyJunk := true
 			for _, ent := range rd {
-				if ent.Name() != ".DS_Store" {
+				if !isCleanupRemovableOuterEntry(projectRoot, ent) {
 					onlyJunk = false
 					break
 				}
@@ -1005,4 +1027,34 @@ func CleanupLinkedWorktrees(projectRoot string, info ProjectWorktreeDeleteInfo) 
 		}
 	}
 	return removed, errs
+}
+
+func isCleanupRemovableOuterEntry(projectRoot string, ent os.DirEntry) bool {
+	name := ent.Name()
+	if name == ".DS_Store" {
+		return true
+	}
+	if name == "AGENTS.md" && !ent.IsDir() {
+		raw, err := os.ReadFile(filepath.Join(projectRoot, name))
+		return err == nil && strings.HasPrefix(string(raw), outerAgentsEntryHeader)
+	}
+	if name == ".hive" && ent.IsDir() {
+		entries, err := os.ReadDir(filepath.Join(projectRoot, name))
+		if err != nil {
+			return false
+		}
+		for _, sub := range entries {
+			switch sub.Name() {
+			case ".DS_Store", "origin.json", "ATLAS.md", "MEMORY.md", "atlas.meta.json", "roles":
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	if name == ".hive.toml" && !ent.IsDir() {
+		_, err := os.Stat(filepath.Join(projectRoot, ".hive", "origin.json"))
+		return err == nil
+	}
+	return false
 }

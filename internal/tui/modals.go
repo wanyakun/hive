@@ -64,10 +64,11 @@ type paletteItem struct {
 }
 
 type launchPresetOption struct {
-	label    string
-	mode     string
-	template string
-	desc     string
+	label      string
+	mode       string
+	governance string
+	template   string
+	desc       string
 }
 
 type labeledOption struct {
@@ -84,8 +85,10 @@ const (
 	addFieldName
 	addFieldModel
 	addFieldExternalPath
+	addFieldScopePath
 	addFieldPrimaryRepo
 	addFieldRemotePeer
+	addFieldLifecycle
 )
 
 var (
@@ -100,11 +103,12 @@ var (
 	}
 
 	launchPresetChoices = []launchPresetOption{
-		{label: "标准团队 (team)", mode: "team", template: "", desc: "默认仅创建 @coord，随时按需孵化角色"},
-		{label: "全栈红蓝组 (fullstack-redblue)", mode: "team", template: "fullstack-redblue", desc: "自动初始化 @coder + @verifier 红蓝协作"},
-		{label: "写作编审组 (writing-editorial)", mode: "writing", template: "writing-editorial", desc: "文档快照门控 · @writer + @fact-checker + @humanizer"},
-		{label: "调研综合组 (research-synthesis)", mode: "research", template: "research-synthesis", desc: "双路取证 · @researcher-a + @researcher-b + @synthesizer"},
-		{label: "单人原生 (solo)", mode: "solo", template: "", desc: "轻量单人原生会话模式"},
+		{label: "协同分治团队 (team · cooperative)", mode: "team", governance: "cooperative", template: "", desc: "默认仅创建 @coord，非对抗自由分治，随时按需孵化角色"},
+		{label: "多模块协同预设 (multirepo-cooperative)", mode: "team", governance: "cooperative", template: "multirepo-cooperative", desc: "跨仓/多目录协作 · @scout 只读探针 + @builder 实现"},
+		{label: "红蓝对抗团队 (fullstack-redblue · adversarial)", mode: "team", governance: "adversarial", template: "fullstack-redblue", desc: "自动初始化 @coder + @verifier 红蓝对抗验收"},
+		{label: "写作编审组 (writing-editorial)", mode: "writing", governance: "cooperative", template: "writing-editorial", desc: "文档快照门控 · @writer + @fact-checker + @humanizer"},
+		{label: "调研综合组 (research-synthesis)", mode: "research", governance: "cooperative", template: "research-synthesis", desc: "双路取证 · @researcher-a + @researcher-b + @synthesizer"},
+		{label: "弹性单主控 (solo)", mode: "solo", governance: "autonomous", template: "", desc: "轻量单主控原生会话，复杂任务可随时派生即用即毁探针"},
 	}
 
 	addRoleChoices      = []string{"worker", "verifier", "monitor"}
@@ -112,8 +116,10 @@ var (
 	addRoleDefaultNames = []string{"coder", "verifier", "monitor"}
 
 	addDriverChoices    = []string{"codex", "agy", "claude", "gemini", "opencode", "acp"}
-	addWorkspaceChoices = []string{"inherit", "worktree", "external", "readonly"}
-	addWorkspaceLabels  = []string{"inherit 原地目录", "worktree 独立分支", "external 已有目录", "readonly 只读"}
+	addWorkspaceChoices = []string{"inherit", "worktree", "scoped_dir", "external", "readonly"}
+	addWorkspaceLabels  = []string{"inherit 原地目录", "worktree 独立分支", "scoped_dir 子目录隔离", "external 已有目录", "readonly 只读"}
+	addLifecycleChoices = []string{"persistent", "ephemeral"}
+	addLifecycleLabels  = []string{"persistent 常驻", "ephemeral 即用即毁"}
 )
 
 func newTextInput(placeholder string) textinput.Model {
@@ -205,7 +211,7 @@ func (m *BoardModel) openAddProjectModal() {
 	m.addProjFocus = 0
 	m.addProjBranchModeIdx = 0
 	m.addProjInitSubmodules = false
-	m.addProjLinkShared = false
+	m.addProjLinkShared = true
 	m.addProjCandidateIdx = 0
 	m.addProjBranchInfos = nil
 	m.addProjBranchHint = ""
@@ -425,6 +431,8 @@ func (m *BoardModel) rebuildPaletteItems() {
 		actions := []paletteItem{
 			{kind: "action", badge: "ACT", label: "打开当前角色 Shell 终端 (T)", detail: m.activeWorkspaceDir(), actionID: "open_shell"},
 			{kind: "action", badge: "ACT", label: "新建 Hive Session (N)", detail: m.effectiveRepoRoot(), actionID: "new_session"},
+			{kind: "action", badge: "ACT", label: "生成 / 刷新项目拓扑图谱 (ATLAS.md)", detail: "零 Token L0 静态扫描 + 异步 L1 深度语义精炼", actionID: "build_atlas"},
+			{kind: "action", badge: "ACT", label: "查看项目拓扑图谱 (.hive/ATLAS.md)", detail: "阅读项目模块拓扑、技术栈与关键入口", actionID: "view_atlas"},
 			{kind: "action", badge: "ACT", label: "查看项目长期记忆 (.hive/MEMORY.md)", detail: "阅读跨会话项目记忆与踩坑沉淀", actionID: "view_memory"},
 			{kind: "action", badge: "ACT", label: "查看当前会话自动触发器 (Triggers)", detail: "条件等待与定时 Cron 巡检任务", actionID: "view_triggers"},
 			{kind: "action", badge: "ACT", label: "查看远端配对节点 (Peers)", detail: "跨机器分布式执行节点列表", actionID: "view_peers"},
@@ -588,13 +596,18 @@ func (m *BoardModel) addWorkerFields() []addWorkerField {
 		addFieldName,
 		addFieldModel,
 	}
-	if m.addWorkspaceIdx >= 0 && m.addWorkspaceIdx < len(addWorkspaceChoices) && addWorkspaceChoices[m.addWorkspaceIdx] == "external" {
-		fields = append(fields, addFieldExternalPath)
+	if m.addWorkspaceIdx >= 0 && m.addWorkspaceIdx < len(addWorkspaceChoices) {
+		switch addWorkspaceChoices[m.addWorkspaceIdx] {
+		case "external":
+			fields = append(fields, addFieldExternalPath)
+		case "scoped_dir":
+			fields = append(fields, addFieldScopePath)
+		}
 	}
 	if len(m.status.Session.SubRepos) > 0 {
 		fields = append(fields, addFieldPrimaryRepo)
 	}
-	fields = append(fields, addFieldRemotePeer)
+	fields = append(fields, addFieldRemotePeer, addFieldLifecycle)
 	return fields
 }
 
@@ -651,6 +664,7 @@ func (m *BoardModel) openAddWorkerModal() tea.Cmd {
 	}
 	m.addModelIdx = 0
 	m.addWorkspaceIdx = 0
+	m.addLifecycleIdx = 0
 	m.addPrimaryRepoIdx = 0
 	m.addRemotePeerIdx = 0
 
@@ -668,6 +682,9 @@ func (m *BoardModel) openAddWorkerModal() tea.Cmd {
 	m.addPathInput = newTextInput("外部目录路径（Tab 补全下钻 /）")
 	m.addPathInput.SetValue("")
 	m.addPathInput.Blur()
+	m.addScopePathInput = newTextInput("相对项目根的子目录（如 services/api 或 chapter-1）")
+	m.addScopePathInput.SetValue("")
+	m.addScopePathInput.Blur()
 	m.pathCandidateIdx = 0
 	m.refreshPathCompletion("")
 
@@ -719,6 +736,61 @@ func (m *BoardModel) openMemoryInfoModal(doc memory.MemoryDoc, repoRoot string) 
 				lines = append(lines, ln)
 			}
 		}
+	}
+	m.infoModalLines = lines
+}
+
+func (m *BoardModel) openAtlasInfoModal(doc memory.AtlasDoc, repoRoot string) {
+	m.modal = modalInfoViewer
+	m.infoModalKind = "atlas"
+	m.infoModalTitle = "项目拓扑图谱 (.hive/ATLAS.md)"
+	m.infoModalScroll = 0
+	m.infoModalRepoRoot = strings.TrimSpace(repoRoot)
+	if m.infoModalRepoRoot == "" && strings.TrimSpace(doc.Path) != "" {
+		m.infoModalRepoRoot = filepath.Dir(filepath.Dir(doc.Path))
+	}
+	m.infoModalMemExists = doc.Exists && strings.TrimSpace(doc.Content) != ""
+
+	var lines []string
+	lvl := doc.Level
+	if lvl == "" {
+		lvl = "未生成"
+	}
+	meta := fmt.Sprintf("等级: %s  ·  体积: %d B / 8 KiB", lvl, doc.ByteSize)
+	if doc.Building {
+		meta += "  ·  L1 精炼进行中..."
+	}
+	if doc.UpdatedAt > 0 {
+		meta += "  ·  更新: " + time.Unix(doc.UpdatedAt, 0).Format("2006-01-02 15:04")
+	}
+	lines = append(lines, styleHeaderMeta.Render(meta))
+	pathLabel := doc.Path
+	if pathLabel == "" && m.infoModalRepoRoot != "" {
+		pathLabel = memory.AtlasPath(m.infoModalRepoRoot)
+	}
+	if pathLabel != "" {
+		lines = append(lines, styleMuted.Render("路径: "+pathLabel))
+	}
+	if doc.SourceProject != "" {
+		lines = append(lines, styleMuted.Render("继承源项目: "+doc.SourceProject))
+	}
+	lines = append(lines, "")
+	if !doc.Exists || strings.TrimSpace(doc.Content) == "" {
+		lines = append(lines,
+			styleMuted.Render("当前项目尚未生成拓扑图谱 (.hive/ATLAS.md)。"),
+			styleMuted.Render("按 r 立即触发零 Token L0 扫描 + 异步 L1 精炼，或在项目菜单选择「生成 / 刷新项目拓扑图谱」。"),
+		)
+	} else {
+		for _, ln := range strings.Split(strings.ReplaceAll(doc.Content, "\r\n", "\n"), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(ln), "## ") {
+				lines = append(lines, styleSectionTitle.Render(ln))
+			} else if strings.HasPrefix(strings.TrimSpace(ln), "# ") {
+				lines = append(lines, styleBrand.Render(ln))
+			} else {
+				lines = append(lines, ln)
+			}
+		}
+		lines = append(lines, "", styleMuted.Render("提示: 按 r 刷新图谱  │  按 e 在中间列打开 .hive/ATLAS.md"))
 	}
 	m.infoModalLines = lines
 }
@@ -941,6 +1013,8 @@ func (m *BoardModel) openProjectMenuModal(node treeNode) {
 	m.contextRepoRoot = node.repoRoot
 	m.memberMenuItems = []memberMenuItem{
 		{id: "proj_new_sess", label: "➕ 在此项目目录新建 Hive Session (n)"},
+		{id: "proj_atlas_build", label: "🗺 生成 / 刷新项目拓扑图谱 (ATLAS.md)"},
+		{id: "proj_atlas_view", label: "🗺 查看项目拓扑图谱 (.hive/ATLAS.md)"},
 		{id: "proj_shell", label: "⌨ 在此项目目录打开中列 Shell 终端 (T)"},
 		{id: "proj_toggle", label: "📁 展开 / 折叠项目节点"},
 		{id: "proj_remove", label: "✕ 从项目列表移除（不删除磁盘文件）"},
@@ -975,6 +1049,11 @@ func (m *BoardModel) syncAddWorkerFocus() {
 		m.refreshPathCompletion(m.addPathInput.Value())
 	} else {
 		m.addPathInput.Blur()
+	}
+	if curField == addFieldScopePath {
+		m.addScopePathInput.Focus()
+	} else {
+		m.addScopePathInput.Blur()
 	}
 }
 
@@ -1033,10 +1112,23 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 			m.modal = modalNone
 			return nil
 		case "e":
-			if !m.isPopupMode() && m.infoModalKind == "memory" && m.infoModalMemExists && m.infoModalRepoRoot != "" {
+			if !m.isPopupMode() && m.infoModalMemExists && m.infoModalRepoRoot != "" {
+				root := m.infoModalRepoRoot
+				if m.infoModalKind == "memory" {
+					m.modal = modalNone
+					return m.openFilePreviewCmd(root, ".hive/MEMORY.md", "file", true)
+				}
+				if m.infoModalKind == "atlas" {
+					m.modal = modalNone
+					return m.openFilePreviewCmd(root, ".hive/ATLAS.md", "file", true)
+				}
+			}
+			return nil
+		case "r":
+			if m.infoModalKind == "atlas" && m.infoModalRepoRoot != "" {
 				root := m.infoModalRepoRoot
 				m.modal = modalNone
-				return m.openFilePreviewCmd(root, ".hive/MEMORY.md", "file", true)
+				return m.buildAtlasCmd(root, true)
 			}
 			return nil
 		case "up", "k":
@@ -1423,7 +1515,7 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 				m.modal = modalNone
 			}
 			m.setNotice("正在创建 Hive Session...", false)
-			return m.createSessionWithOptionsCmd(targetRepo, name, preset.mode, preset.template, drv, chosenModel, openCoord)
+			return m.createSessionWithOptionsCmd(targetRepo, name, preset.mode, preset.governance, preset.template, drv, chosenModel, openCoord)
 		}
 		if m.launchFocus == 0 {
 			var cmd tea.Cmd
@@ -1535,6 +1627,9 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 			case addFieldRemotePeer:
 				m.addRemotePeerIdx = (m.addRemotePeerIdx + len(peerOpts) - 1) % len(peerOpts)
 				return nil
+			case addFieldLifecycle:
+				m.addLifecycleIdx = (m.addLifecycleIdx + len(addLifecycleChoices) - 1) % len(addLifecycleChoices)
+				return nil
 			}
 		case "right", " ":
 			switch curField {
@@ -1563,6 +1658,9 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 			case addFieldRemotePeer:
 				m.addRemotePeerIdx = (m.addRemotePeerIdx + 1) % len(peerOpts)
 				return nil
+			case addFieldLifecycle:
+				m.addLifecycleIdx = (m.addLifecycleIdx + 1) % len(addLifecycleChoices)
+				return nil
 			}
 		case "enter":
 			name := strings.TrimSpace(strings.TrimPrefix(m.addNameInput.Value(), "@"))
@@ -1579,6 +1677,14 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 			if ws == "external" {
 				extPath = strings.TrimSpace(m.addPathInput.Value())
 			}
+			scopePath := ""
+			if ws == "scoped_dir" {
+				scopePath = strings.TrimSpace(m.addScopePathInput.Value())
+			}
+			lifecycle := addLifecycleChoices[0]
+			if m.addLifecycleIdx >= 0 && m.addLifecycleIdx < len(addLifecycleChoices) {
+				lifecycle = addLifecycleChoices[m.addLifecycleIdx]
+			}
 			primaryRepo := ""
 			if len(m.status.Session.SubRepos) > 0 && m.addPrimaryRepoIdx >= 0 && m.addPrimaryRepoIdx < len(primaryOpts) {
 				primaryRepo = primaryOpts[m.addPrimaryRepoIdx].value
@@ -1591,7 +1697,7 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 				m.modal = modalNone
 			}
 			m.setNotice(fmt.Sprintf("正在创建角色 @%s (%s/%s)...", name, role, drv), false)
-			return m.addWorkerWithOptionsCmd(name, role, drv, ws, model, extPath, primaryRepo, remotePeer)
+			return m.addWorkerFullCmd(name, role, drv, ws, model, extPath, primaryRepo, remotePeer, lifecycle, scopePath)
 		}
 		if curField == addFieldName {
 			var cmd tea.Cmd
@@ -1608,6 +1714,11 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 			m.addPathInput, cmd = m.addPathInput.Update(msg)
 			m.pathCandidateIdx = 0
 			m.refreshPathCompletion(m.addPathInput.Value())
+			return cmd
+		}
+		if curField == addFieldScopePath {
+			var cmd tea.Cmd
+			m.addScopePathInput, cmd = m.addScopePathInput.Update(msg)
 			return cmd
 		}
 		return nil
@@ -1942,6 +2053,10 @@ func (m *BoardModel) executeProjectMenuAction(action string) tea.Cmd {
 	switch action {
 	case "proj_new_sess":
 		return m.openLaunchpadAction(repo)
+	case "proj_atlas_build":
+		return m.buildAtlasCmd(repo, true)
+	case "proj_atlas_view":
+		return m.loadAtlasForViewerCmd(repo)
 	case "proj_shell":
 		return m.activateShellForDirCmd(repo, filepath.Base(repo))
 	case "proj_toggle":
@@ -1981,6 +2096,10 @@ func (m *BoardModel) executePaletteItem(item paletteItem) tea.Cmd {
 		case "new_session":
 			m.openLaunchpadModalForRepo(m.activeProjectRoot())
 			return nil
+		case "build_atlas":
+			return m.buildAtlasCmd(m.activeProjectRoot(), true)
+		case "view_atlas":
+			return m.loadAtlasForViewerCmd(m.activeProjectRoot())
 		case "view_memory":
 			return m.loadMemoryForViewerCmd()
 		case "view_triggers":
@@ -2414,6 +2533,7 @@ func (m *BoardModel) renderModal(width, height int) string {
 		m.addNameInput.Width = maxInt(18, innerW-16)
 		m.addModelInput.Width = maxInt(18, innerW-16)
 		m.addPathInput.Width = maxInt(18, innerW-16)
+		m.addScopePathInput.Width = maxInt(18, innerW-16)
 
 		clis := m.supportedCLIChoices()
 		if m.addDriverIdx >= len(clis) {
@@ -2475,6 +2595,9 @@ func (m *BoardModel) renderModal(width, height int) string {
 				}
 			}
 		}
+		if addWorkspaceChoices[m.addWorkspaceIdx] == "scoped_dir" {
+			lines = append(lines, pfxField(addFieldScopePath)+styleHeaderMeta.Render("隔离目录: ")+renderSafeTextInput(m.addScopePathInput))
+		}
 		if len(m.status.Session.SubRepos) > 0 {
 			curRepo := primaryOpts[m.addPrimaryRepoIdx]
 			repoRow := pfxField(addFieldPrimaryRepo) + styleHeaderMeta.Render("主责子仓: ") + styleFooterKey.Render("◀ "+curRepo.label+" ▶")
@@ -2489,6 +2612,10 @@ func (m *BoardModel) renderModal(width, height int) string {
 		}
 		peerRow := pfxField(addFieldRemotePeer) + styleHeaderMeta.Render("执行节点: ") + styleFooterKey.Render("◀ "+curPeer.label+" ▶") + peerSuffix
 		lines = append(lines, truncateANSI(peerRow, innerW))
+		if m.addLifecycleIdx < 0 || m.addLifecycleIdx >= len(addLifecycleLabels) {
+			m.addLifecycleIdx = 0
+		}
+		lines = append(lines, renderWrappedRadioGroup(pfxField(addFieldLifecycle)+styleHeaderMeta.Render("生命周期: "), addLifecycleLabels, m.addLifecycleIdx, innerW)...)
 		lines = append(lines,
 			"",
 			truncateANSI(styleOK.Render("任意行 Enter 创建")+styleMuted.Render(" │ ↑/↓ 换行 │ ←/→ 切驱动/模型/子仓/节点 │ Esc 取消"), innerW),

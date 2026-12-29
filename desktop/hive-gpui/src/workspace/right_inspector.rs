@@ -2747,6 +2747,21 @@ impl WorkspaceApp {
 
         // Memory & SOUL collapsible drawer
         let memory_drawer = mem_open.then(|| {
+            let atlas_exists = self.atlas_doc.as_ref().map(|d| d.exists).unwrap_or(false);
+            let atlas_level = self
+                .atlas_doc
+                .as_ref()
+                .map(|d| d.level.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| if atlas_exists { "L0".into() } else { "未生成".into() });
+            let atlas_bytes = self.atlas_doc.as_ref().map(|d| d.byte_size).unwrap_or(0);
+            let atlas_building = self.atlas_doc.as_ref().map(|d| d.building).unwrap_or(false);
+            let atlas_source = self
+                .atlas_doc
+                .as_ref()
+                .map(|d| d.source_project.trim().to_string())
+                .unwrap_or_default();
+
             let mem_ver = self.memory_doc.as_ref().map(|d| d.version).unwrap_or(0);
             let mem_bytes = self.memory_doc.as_ref().map(|d| d.byte_size).unwrap_or(0);
             let mem_content = self
@@ -2843,11 +2858,124 @@ impl WorkspaceApp {
                 .flex_col()
                 .gap_1p5()
                 .p_2()
-                .max_h(px(320.0))
+                .max_h(px(360.0))
                 .overflow_y_scroll()
                 .bg(p.bg_elevated)
                 .border_b_1()
                 .border_color(p.border)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_1p5()
+                        .rounded(px(5.0))
+                        .bg(p.bg_sidebar)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_size(crate::theme::ui_px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.text_primary)
+                                                .child("🗺 拓扑图谱 (Atlas)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1()
+                                                .rounded(px(3.0))
+                                                .bg(if atlas_exists { p.success_bg } else { p.bg_elevated })
+                                                .font_family(SharedString::from("Menlo"))
+                                                .text_size(crate::theme::ui_px(9.0))
+                                                .text_color(if atlas_exists { p.success } else { p.text_muted })
+                                                .child(if atlas_building {
+                                                    format!("{atlas_level} · L1精炼中")
+                                                } else {
+                                                    atlas_level.clone()
+                                                }),
+                                        )
+                                        .when(atlas_exists, |el| {
+                                            el.child(
+                                                div()
+                                                    .font_family(SharedString::from("Menlo"))
+                                                    .text_size(crate::theme::ui_px(9.0))
+                                                    .text_color(p.text_muted)
+                                                    .child(format!("{atlas_bytes} B")),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id("bp-build-atlas")
+                                                .px_1p5()
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .cursor(CursorStyle::PointingHand)
+                                                .bg(p.bg_elevated)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .text_size(crate::theme::ui_px(9.5))
+                                                .text_color(p.text_primary)
+                                                .hover(move |s| s.bg(p.bg_hover).border_color(p.accent))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|app, _, _, cx| {
+                                                        app.build_project_atlas(None, true, cx);
+                                                    }),
+                                                )
+                                                .child(if atlas_exists { "刷新" } else { "生成" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("bp-open-atlas-editor")
+                                                .px_1p5()
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .cursor(CursorStyle::PointingHand)
+                                                .bg(p.accent_bg)
+                                                .border_1()
+                                                .border_color(p.accent)
+                                                .text_size(crate::theme::ui_px(9.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.accent)
+                                                .hover(move |s| s.bg(p.bg_hover))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|app, _, _, cx| {
+                                                        app.open_atlas_file_in_editor(None, cx);
+                                                    }),
+                                                )
+                                                .child("ATLAS.md"),
+                                        ),
+                                ),
+                        )
+                        .when(!atlas_source.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(crate::theme::ui_px(9.0))
+                                    .text_color(p.text_muted)
+                                    .truncate()
+                                    .child(format!("继承源项目: {atlas_source}")),
+                            )
+                        }),
+                )
                 .child(
                     div()
                         .flex()

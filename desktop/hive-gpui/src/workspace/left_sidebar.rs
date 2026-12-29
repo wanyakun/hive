@@ -1695,11 +1695,14 @@ impl WorkspaceApp {
         };
         let show_branch = !is_retired && !branch_badge.is_empty();
         let repo_badge = compact_repo_basename(&member.primary_repo);
+        let scope_badge = compact_repo_basename(&member.scope_path);
         let peer_badge = member.remote_peer.trim().to_string();
         let show_repo = !is_retired && !repo_badge.is_empty();
+        let show_scope = !is_retired && !scope_badge.is_empty();
+        let show_ephemeral = !is_retired && member.is_ephemeral();
         let show_peer = !is_retired && !peer_badge.is_empty();
         let has_secondary_line =
-            abnormal_reason.is_some() || show_branch || show_repo || show_peer;
+            abnormal_reason.is_some() || show_branch || show_repo || show_scope || show_peer;
 
         let left_margin = if is_abnormal || is_retired {
             px(22.0)
@@ -1814,7 +1817,20 @@ impl WorkspaceApp {
                                     })
                                     .truncate()
                                     .child(format!("@{}", member.name)),
-                            ),
+                            )
+                            .when(show_ephemeral, |el| {
+                                el.child(
+                                    div()
+                                        .id(("mem-eph", row_id))
+                                        .px_1()
+                                        .rounded(px(3.0))
+                                        .bg(p.warning_bg)
+                                        .text_size(crate::theme::ui_px(9.0))
+                                        .text_color(p.warning)
+                                        .tooltip(ui_tooltip("即用即毁临时 Worker", "任务完成投递报告后自动退役释放配额", p))
+                                        .child("⚡"),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1891,6 +1907,20 @@ impl WorkspaceApp {
                                     .max_w(px(110.0))
                                     .truncate()
                                     .child(format!("[仓:{repo_badge}]")),
+                            )
+                        })
+                        .when(show_scope, |el| {
+                            el.child(
+                                div()
+                                    .px_1()
+                                    .rounded(px(3.0))
+                                    .bg(p.accent_bg)
+                                    .font_family(gpui::SharedString::from("Menlo"))
+                                    .text_size(crate::theme::ui_px(8.5))
+                                    .text_color(p.accent)
+                                    .max_w(px(110.0))
+                                    .truncate()
+                                    .child(format!("📁{scope_badge}")),
                             )
                         })
                         .when(show_peer, |el| {

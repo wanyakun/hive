@@ -21,6 +21,7 @@ import (
 	"github.com/wanyakun/hive/internal/config"
 	"github.com/wanyakun/hive/internal/daemon"
 	"github.com/wanyakun/hive/internal/mcpserver"
+	"github.com/wanyakun/hive/internal/memory"
 	"github.com/wanyakun/hive/internal/ptyhost"
 	"github.com/wanyakun/hive/internal/store"
 	"github.com/wanyakun/hive/internal/tui"
@@ -224,6 +225,8 @@ func newOpenCmd() *cobra.Command {
 						"HIVE_SESSION_ID": sess.ID,
 						"HIVE_AGENT_NAME": target.Name,
 						"HIVE_AGENT":      target.Name,
+						"HIVE_GOVERNANCE": st.Session.EffectiveGovernance(false),
+						"HIVE_ATLAS_PATH": memory.AtlasPath(st.Session.RepoRoot),
 					}
 					fmt.Fprintf(os.Stderr, "\033[36m── HIVE @%s │ 会话: %s (%s) │ 驱动: %s │ 共驾模式（新任务自动唤醒开启，需暂停可运行 hive worker pause %s）──\033[0m\n",
 						target.Name, st.Session.Name, sess.ID, target.Driver, target.Name)
@@ -522,13 +525,13 @@ func launchCoordSession(ctx context.Context, explicitSelector string, withSplit 
 	}
 	var coord *store.Member
 	for i := range st.Members {
-		if st.Members[i].Name == "coord" || st.Members[i].Role == "coordinator" {
+		if st.Session.IsLeadMember(&st.Members[i]) {
 			coord = &st.Members[i]
 			break
 		}
 	}
 	if coord == nil {
-		return fmt.Errorf("Session %s 缺少 @coord 成员", sess.ID)
+		return fmt.Errorf("Session %s 缺少主控成员", sess.ID)
 	}
 
 	coordArgv, workDir, err := bootstrap.BuildCoordCommand(st.Session, *coord)
@@ -581,28 +584,54 @@ func launchCoordSession(ctx context.Context, explicitSelector string, withSplit 
 
 	extraEnv := map[string]string{
 		"HIVE_SESSION_ID": sess.ID,
-		"HIVE_AGENT_NAME": "coord",
-		"HIVE_AGENT":      "coord",
+		"HIVE_AGENT_NAME": coord.Name,
+		"HIVE_AGENT":      coord.Name,
+		"HIVE_GOVERNANCE": st.Session.EffectiveGovernance(false),
+		"HIVE_ATLAS_PATH": memory.AtlasPath(st.Session.RepoRoot),
 	}
 	for {
 		setCurrentTmuxPaneCrashed(false)
-		fmt.Fprintf(os.Stderr, "\033[36m── HIVE @coord │ 会话: %s (%s) │ 驱动: %s │ 切回看板: F1 / Alt+← (tmux) / ⌘[ (Ghostty) ──\033[0m\n",
-			st.Session.Name, sess.ID, coord.Driver)
+		fmt.Fprintf(os.Stderr, "\033[36m── HIVE @%s │ 会话: %s (%s) │ 驱动: %s │ 切回看板: F1 / Alt+← (tmux) / ⌘[ (Ghostty) ──\033[0m\n",
+			coord.Name, st.Session.Name, sess.ID, coord.Driver)
 		var runErr error
 		if ptyhost.IsInteractiveTerminal() {
 			if paths, perr := config.ResolveHomePaths(); perr == nil {
 				if _, herr := ptyhost.EnsureSharedHostRunning(paths.Root); herr == nil {
+					bridgeCtx, bridgeCancel := context.WithCancel(ctx)
 					runErr = ptyhost.RunSharedInteractive(ctx, ptyhost.SpawnOrAttachOptions{
 						HiveHome:   paths.Root,
-						LogicalKey: ptyhost.AgentLogicalKey(sess.ID, "coord"),
+						LogicalKey: ptyhost.AgentLogicalKey(sess.ID, coord.Name),
 						SessionID:  sess.ID,
-						MemberName: "coord",
+						MemberName: coord.Name,
 						Driver:     coord.Driver,
-						Title:      "@coord",
+						Title:      "@" + coord.Name,
 						WorkDir:    workDir,
 						Argv:       coordArgv,
 						ExtraEnv:   extraEnv,
-					}, "", nil)
+					}, "", func(sharedSess *ptyhost.SharedSession) {
+						var wakeMu sync.Mutex
+						lastSeq := 0
+						go daemon.RunTerminalWakeBridge(bridgeCtx, paths, daemon.TerminalBridgeParams{
+							SessionID:  sess.ID,
+							MemberName: coord.Name,
+							Source:     "hive-up",
+							PID:        sharedSess.PID(),
+						}, func(ev daemon.TerminalWakeEvent) {
+							wakeMu.Lock()
+							if ev.TriggerSeq > 0 && ev.TriggerSeq <= lastSeq {
+								wakeMu.Unlock()
+								return
+							}
+							if ev.TriggerSeq > lastSeq {
+								lastSeq = ev.TriggerSeq
+							}
+							wakeMu.Unlock()
+							go func(prompt string) {
+								_ = sharedSess.InjectWakePrompt(bridgeCtx, prompt, 10*time.Second)
+							}(ev.Prompt)
+						})
+					})
+					bridgeCancel()
 				} else {
 					runErr = bootstrap.RunInteractiveWithEnv(coordArgv, workDir, extraEnv)
 				}
@@ -616,7 +645,7 @@ func launchCoordSession(ctx context.Context, explicitSelector string, withSplit 
 			setCurrentTmuxPaneCrashed(false)
 			return nil
 		}
-		if !promptRetryOnTerminalError("@coord", coordArgv, runErr) {
+		if !promptRetryOnTerminalError("@"+coord.Name, coordArgv, runErr) {
 			setCurrentTmuxPaneCrashed(false)
 			return runErr
 		}
@@ -625,7 +654,7 @@ func launchCoordSession(ctx context.Context, explicitSelector string, withSplit 
 		if err := client.Call(ctx, "session.status", daemon.SessionIDParams{SessionID: sess.ID}, &freshSt); err == nil {
 			st = freshSt
 			for i := range st.Members {
-				if st.Members[i].Name == "coord" || st.Members[i].Role == "coordinator" {
+				if st.Session.IsLeadMember(&st.Members[i]) {
 					coord = &st.Members[i]
 					break
 				}
