@@ -4561,9 +4561,8 @@ impl WorkspaceApp {
                                         MouseButton::Left,
                                         cx.listener(move |app, _, _, cx| {
                                             app.post_type = k.clone();
-                                            if k == "PROGRESS" {
-                                                app.post_silent = true;
-                                            }
+                                            app.post_silent =
+                                                crate::workspace::default_post_silent_for_type(&k);
                                             cx.notify();
                                         }),
                                     )

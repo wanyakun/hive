@@ -13,7 +13,9 @@ use crate::models::{
 };
 use crate::text_input::{TextField, TextFieldEvent};
 use crate::theme::ThemeId;
-use crate::workspace::settings_view::{discover_installed_agent_clis, model_presets_for_driver};
+use crate::workspace::settings_view::{
+    discover_installed_agent_clis, first_class_agent_clis, model_presets_for_driver,
+};
 use crate::workspace::{ModalState, RightInspectorTab, SubRepoSelection, WorkspaceApp};
 
 #[derive(Default)]
@@ -3312,7 +3314,7 @@ impl WorkspaceApp {
                 let cur_iso_enabled = *enable_isolation;
                 let cur_iso_kind = isolation_kind.clone();
                 let sub_list: Vec<SubRepoSelection> = sub_repos.clone();
-                let discovered = discover_installed_agent_clis();
+                let discovered = first_class_agent_clis(discover_installed_agent_clis());
                 let presets = model_presets_for_driver(&cur_driver);
 
                 let selected_sub_count = sub_list.iter().filter(|s| s.selected).count();
@@ -4275,7 +4277,7 @@ impl WorkspaceApp {
                 let peer_list = peers.clone();
                 let sub_repo_list = sub_repos.clone();
                 let cur_model = model_in.read(cx).text().trim().to_string();
-                let discovered = discover_installed_agent_clis();
+                let discovered = first_class_agent_clis(discover_installed_agent_clis());
                 let presets = model_presets_for_driver(&cur_drv);
                 let is_external = cur_ws == "external";
                 let ext_raw = ext_in.read(cx).text().to_string();

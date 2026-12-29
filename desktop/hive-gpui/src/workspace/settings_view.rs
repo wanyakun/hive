@@ -34,13 +34,35 @@ pub fn collect_agent_cli_search_dirs() -> Vec<PathBuf> {
     collect_all_cli_search_dirs()
 }
 
+/// Exact 6 first-class headless drivers accepted by `hived` (`config.ValidateDriver` & SQLite CHECK).
+pub const HIVE_FIRST_CLASS_DRIVERS: &[&str] =
+    &["agy", "codex", "claude", "gemini", "opencode", "acp"];
+
+pub fn is_first_class_hive_driver(id: &str) -> bool {
+    HIVE_FIRST_CLASS_DRIVERS.contains(&id)
+}
+
+pub fn sanitize_hive_driver(driver: &str) -> &str {
+    let trimmed = driver.trim();
+    if is_first_class_hive_driver(trimmed) {
+        trimmed
+    } else {
+        "agy"
+    }
+}
+
+/// Filters discovered agent CLIs down to the 6 backend-supported first-class drivers in canonical order.
+pub fn first_class_agent_clis(discovered: &[DiscoveredAgentCli]) -> Vec<DiscoveredAgentCli> {
+    HIVE_FIRST_CLASS_DRIVERS
+        .iter()
+        .filter_map(|id| discovered.iter().find(|c| c.name == *id).cloned())
+        .collect()
+}
+
 pub fn discover_agent_clis_in_dirs(search_dirs: &[PathBuf]) -> Vec<DiscoveredAgentCli> {
     let mut result = Vec::new();
     for spec in AGENT_SPECS {
-        let first_class = matches!(
-            spec.id,
-            "agy" | "codex" | "claude" | "gemini" | "opencode" | "acp"
-        );
+        let first_class = is_first_class_hive_driver(spec.id);
         let found = spec.detect_cmds.iter().find_map(|cmd| {
             search_dirs.iter().find_map(|dir| {
                 let cand = dir.join(cmd);
@@ -2032,14 +2054,30 @@ impl WorkspaceApp {
 
                 settings_card(
                     "默认智能体、权限策略与桌面通知",
-                    "设置新建 Session 的默认驱动与模型、全局默认权限策略以及智能体会话完成时的系统原生通知。",
+                    "设置新建 Session 的默认驱动（6 大一等驱动）与模型、全局默认权限策略以及智能体会话完成时的系统原生通知。",
                     p,
                 )
                 .child(
                     div().flex().flex_wrap().items_center().gap_1p5().children(
-                        installed_agents.iter().enumerate().map(|(i, ag)| {
-                            let active = form.driver == ag.id;
-                            let drv_s = ag.id.to_string();
+                        HIVE_FIRST_CLASS_DRIVERS.iter().enumerate().map(|(i, &drv_id)| {
+                            let agent_info = all_agents.iter().find(|a| a.id == drv_id);
+                            let display_name = agent_info
+                                .map(|a| a.display_name)
+                                .or_else(|| {
+                                    AGENT_SPECS
+                                        .iter()
+                                        .find(|s| s.id == drv_id)
+                                        .map(|s| s.display_name)
+                                })
+                                .unwrap_or(drv_id);
+                            let installed = agent_info.is_some_and(|a| a.installed);
+                            let active = form.driver == drv_id;
+                            let drv_s = drv_id.to_string();
+                            let tip_desc = if installed {
+                                format!("驱动 ID: {drv_id} · 本机已安装")
+                            } else {
+                                format!("驱动 ID: {drv_id} · 本机 PATH 未检测到（可配置自定义路径或经远端节点调度）")
+                            };
                             div()
                                 .id(("set-drv", i))
                                 .flex()
@@ -2052,8 +2090,15 @@ impl WorkspaceApp {
                                 .bg(if active { p.accent_bg } else { p.bg_canvas })
                                 .border_1()
                                 .border_color(if active { p.accent } else { p.border })
-                                .text_color(if active { p.accent } else { p.text_primary })
+                                .text_color(if active {
+                                    p.accent
+                                } else if installed {
+                                    p.text_primary
+                                } else {
+                                    p.text_secondary
+                                })
                                 .text_size(crate::theme::ui_px(11.5))
+                                .tooltip(ui_tooltip(display_name, tip_desc, p))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |_, _, _, cx| {
@@ -2063,11 +2108,19 @@ impl WorkspaceApp {
                                     }),
                                 )
                                 .child(agent_brand_icon(
-                                    ag.id,
+                                    drv_id,
                                     13.5,
                                     if active { p.accent } else { p.text_secondary },
                                 ))
-                                .child(ag.display_name)
+                                .child(display_name)
+                                .when(installed, |this| {
+                                    this.child(
+                                        div()
+                                            .text_size(crate::theme::ui_px(10.0))
+                                            .text_color(p.success)
+                                            .child("✓"),
+                                    )
+                                })
                         }),
                     ),
                 )
@@ -3411,11 +3464,12 @@ pub fn load_hive_config_form(path: &Path) -> HiveConfigForm {
 /// while preserving all comments and unrelated sections (`[gates]`, `[worktree]`, `[charter]`, etc.).
 pub fn upsert_hive_config_toml(existing: &str, form: &HiveConfigForm) -> String {
     let mut content = existing.to_string();
+    let safe_driver = sanitize_hive_driver(&form.driver);
     content = upsert_toml_key(
         &content,
         "coordinator",
         "driver",
-        &format!("\"{}\"", escape_toml_str(&form.driver)),
+        &format!("\"{}\"", escape_toml_str(safe_driver)),
     );
     content = upsert_toml_key(
         &content,
@@ -3667,5 +3721,30 @@ protected_paths = ["src", "tests"]
             parse_hive_config_toml("[coordinator]\ndriver = \"acp\"\nmodel = \"default\"\n");
         assert_eq!(parsed_acp.driver, "acp");
         assert_eq!(parsed_acp.model, "default");
+
+        // Verify first_class_agent_clis excludes non-first-class installed CLIs (e.g. aider/cursor)
+        // so modals and settings never pass invalid drivers to hived ValidateDriver.
+        let bin_dir2 = tmp.path().join("bin2");
+        std::fs::create_dir_all(&bin_dir2).unwrap();
+        std::fs::write(bin_dir2.join("aider"), "#!/bin/sh\n").unwrap();
+        std::fs::write(bin_dir2.join("cursor-agent"), "#!/bin/sh\n").unwrap();
+        std::fs::write(bin_dir2.join("gemini"), "#!/bin/sh\n").unwrap();
+        let all_discovered = discover_agent_clis_in_dirs(&[bin_dir2]);
+        assert!(all_discovered.iter().any(|c| c.name == "aider"));
+        let fc = first_class_agent_clis(&all_discovered);
+        let fc_ids: Vec<&str> = fc.iter().map(|c| c.name).collect();
+        assert_eq!(fc_ids, HIVE_FIRST_CLASS_DRIVERS);
+        assert!(fc.iter().find(|c| c.name == "gemini").unwrap().installed);
+        assert!(!fc.iter().find(|c| c.name == "opencode").unwrap().installed);
+
+        // Verify upsert_hive_config_toml sanitizes non-first-class drivers while preserving valid ones.
+        let mut bad_form = HiveConfigForm::default();
+        bad_form.driver = "cursor".to_string();
+        let rendered_bad = upsert_hive_config_toml("version = 1\n", &bad_form);
+        assert!(rendered_bad.contains("driver = \"agy\""));
+        let mut ok_form = HiveConfigForm::default();
+        ok_form.driver = "opencode".to_string();
+        let rendered_ok = upsert_hive_config_toml("version = 1\n", &ok_form);
+        assert!(rendered_ok.contains("driver = \"opencode\""));
     }
 }

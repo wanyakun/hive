@@ -1297,6 +1297,18 @@ pub struct RoleSoulReadDto {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoleSoulWriteDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub target: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub byte_size: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TriggerDto {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
@@ -1916,6 +1928,22 @@ mod tests {
         .unwrap();
         assert_eq!(soul_read.target, "coder");
         assert_eq!(soul_read.content, "# Coder Soul");
+
+        let soul_write: RoleSoulWriteDto = serde_json::from_str(
+            r##"{ "target": "writer", "path": "/repo/.hive/roles/writer.md", "byte_size": 49 }"##,
+        )
+        .unwrap();
+        assert_eq!(soul_write.target, "writer");
+        assert_eq!(soul_write.path, "/repo/.hive/roles/writer.md");
+        assert_eq!(soul_write.byte_size, 49);
+        assert!(!soul_write.truncated);
+
+        let soul_write_trunc: RoleSoulWriteDto = serde_json::from_str(
+            r##"{ "target": "writer", "path": "/repo/.hive/roles/writer.md", "byte_size": 6144, "truncated": true }"##,
+        )
+        .unwrap();
+        assert_eq!(soul_write_trunc.byte_size, 6144);
+        assert!(soul_write_trunc.truncated);
 
         let trig: TriggerDto = serde_json::from_str(
             r#"{

@@ -15,7 +15,8 @@ use std::os::unix::net::UnixStream;
 use crate::models::{
     BoardPost, CreateSessionResult, CreateWorktreeProjectInput, CreateWorktreeProjectResult,
     DecisionOption, GitCommitSummary, GitContext, GitFileStatus, Member, MemoryDocDto, PeerDto,
-    PlanThread, RepoBranchInfo, RoleSoulItemDto, RoleSoulReadDto, Session, SessionStatus,
+    PlanThread, RepoBranchInfo, RoleSoulItemDto, RoleSoulReadDto, RoleSoulWriteDto, Session,
+    SessionStatus,
     StreamEvent, SubRepoSpec, TeamTemplateDto, TerminalWakeEvent, TriggerDto, TurnEvent,
     WorktreeProgressEvent, WriteLease,
 };
@@ -918,8 +919,8 @@ impl DaemonClient {
         repo_root: &str,
         target: &str,
         content: &str,
-    ) -> Result<RoleSoulReadDto> {
-        match self.call::<Value, RoleSoulReadDto>(
+    ) -> Result<RoleSoulWriteDto> {
+        match self.call::<Value, RoleSoulWriteDto>(
             "soul.write",
             Some(json!({
                 "session_id": session_id,
@@ -1401,7 +1402,8 @@ fn read_role_soul_local(repo_root: &str, target: &str) -> Result<RoleSoulReadDto
     })
 }
 
-fn write_role_soul_local(repo_root: &str, target: &str, content: &str) -> Result<RoleSoulReadDto> {
+fn write_role_soul_local(repo_root: &str, target: &str, content: &str) -> Result<RoleSoulWriteDto> {
+    const MAX_SOUL_BYTES: usize = 6 * 1024;
     let clean = sanitize_role_soul_target(target);
     if clean.is_empty() {
         return Err(anyhow!("无效的角色名称"));
@@ -1409,12 +1411,21 @@ fn write_role_soul_local(repo_root: &str, target: &str, content: &str) -> Result
     let roles_dir = Path::new(repo_root.trim()).join(".hive").join("roles");
     std::fs::create_dir_all(&roles_dir)?;
     let path = roles_dir.join(format!("{clean}.md"));
-    std::fs::write(&path, content)?;
-    Ok(RoleSoulReadDto {
+    let (final_content, truncated) = if content.len() > MAX_SOUL_BYTES {
+        let mut cut = MAX_SOUL_BYTES;
+        while cut > 0 && !content.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        (&content[..cut], true)
+    } else {
+        (content, false)
+    };
+    std::fs::write(&path, final_content)?;
+    Ok(RoleSoulWriteDto {
         target: clean,
         path: path.to_string_lossy().to_string(),
-        exists: true,
-        content: content.to_string(),
+        byte_size: final_content.len(),
+        truncated,
     })
 }
 
@@ -2302,11 +2313,16 @@ mod tests {
                                     }
                                 ]
                             }),
-                            "soul.read" | "soul.write" => json!({
+                            "soul.read" => json!({
                                 "target": "coder",
                                 "path": "/ws/.hive/roles/coder.md",
                                 "exists": true,
                                 "content": "# Coder Soul"
+                            }),
+                            "soul.write" => json!({
+                                "target": "coder",
+                                "path": "/ws/.hive/roles/coder.md",
+                                "byte_size": 9
                             }),
                             "trigger.list" => json!([
                                 {
@@ -2422,9 +2438,14 @@ mod tests {
         assert_eq!(souls.len(), 1);
         let soul = client.read_role_soul("hs_new", "/ws", "coder").unwrap();
         assert_eq!(soul.target, "coder");
-        client
+        assert!(soul.exists);
+        let written_soul = client
             .write_role_soul("hs_new", "/ws", "coder", "# Updated")
             .unwrap();
+        assert_eq!(written_soul.target, "coder");
+        assert_eq!(written_soul.path, "/ws/.hive/roles/coder.md");
+        assert_eq!(written_soul.byte_size, 9);
+        assert!(!written_soul.truncated);
 
         let trigs = client.list_triggers("hs_new").unwrap();
         assert_eq!(trigs.len(), 1);

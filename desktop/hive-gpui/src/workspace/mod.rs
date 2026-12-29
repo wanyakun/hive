@@ -7115,17 +7115,15 @@ impl WorkspaceApp {
     }
 
     pub fn preferred_installed_driver(&self) -> String {
-        let installed = crate::workspace::settings_view::discover_installed_agent_clis();
-        for pref in ["agy", "claude", "codex"] {
+        let installed = crate::workspace::settings_view::first_class_agent_clis(
+            crate::workspace::settings_view::discover_installed_agent_clis(),
+        );
+        for pref in ["agy", "claude", "codex", "gemini", "opencode", "acp"] {
             if installed.iter().any(|c| c.name == pref && c.installed) {
                 return pref.to_string();
             }
         }
-        installed
-            .iter()
-            .find(|c| c.installed)
-            .map(|c| c.name.to_string())
-            .unwrap_or_else(|| "agy".to_string())
+        "agy".to_string()
     }
 
     pub fn add_project_path(&mut self, path: String, cx: &mut Context<Self>) {
@@ -7646,13 +7644,7 @@ impl WorkspaceApp {
                 self.post_silent = false;
                 self.refresh_active_data(false, cx);
                 self.set_toast(
-                    if has_decision_card {
-                        "已发起决策卡并通知相关角色"
-                    } else if silent {
-                        "已发送静默留言（不触发唤醒）"
-                    } else {
-                        "已发送 @human 留言并通知相关角色"
-                    },
+                    board_post_sent_toast(has_decision_card, silent),
                     false,
                     cx,
                 );
@@ -11470,6 +11462,21 @@ pub fn resolve_board_post_title(raw_title: &str, body: &str, post_type: &str) ->
     }
 }
 
+/// Only `PROGRESS` defaults to silent mode; switching to any other post type resets `post_silent` to `false`.
+pub(crate) fn default_post_silent_for_type(post_type: &str) -> bool {
+    post_type.eq_ignore_ascii_case("PROGRESS")
+}
+
+/// Produces truthful user feedback for board post submissions, never claiming wake/external notification when silent.
+pub(crate) fn board_post_sent_toast(has_decision_card: bool, silent: bool) -> &'static str {
+    match (has_decision_card, silent) {
+        (true, true) => "已静默发起决策卡（不触发唤醒与外部通知）",
+        (true, false) => "已发起决策卡并通知相关角色",
+        (false, true) => "已发送静默留言（不触发唤醒）",
+        (false, false) => "已发送 @human 留言并通知相关角色",
+    }
+}
+
 /// Parses comma / pipe / newline-separated decision option strings into structured `DecisionOption` items.
 /// Supports marking recommended options via trailing `*`/`＊` or `(推荐)`/`（推荐）`/`[推荐]`/`【推荐】`/`(recommended)`.
 pub fn parse_decision_options_input(raw: &str) -> Vec<DecisionOption> {
@@ -12690,5 +12697,32 @@ mod tests {
         let merged = merge_team_templates_with_fallbacks(custom);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].id, "my-custom");
+    }
+
+    #[test]
+    fn test_post_silent_reset_and_decision_toast_semantics() {
+        assert!(default_post_silent_for_type("PROGRESS"));
+        assert!(default_post_silent_for_type("progress"));
+        assert!(!default_post_silent_for_type("QUESTION"));
+        assert!(!default_post_silent_for_type("DECISION"));
+        assert!(!default_post_silent_for_type("HUMAN_STEER"));
+        assert!(!default_post_silent_for_type("REVIEW"));
+
+        assert_eq!(
+            board_post_sent_toast(true, false),
+            "已发起决策卡并通知相关角色"
+        );
+        assert_eq!(
+            board_post_sent_toast(true, true),
+            "已静默发起决策卡（不触发唤醒与外部通知）"
+        );
+        assert_eq!(
+            board_post_sent_toast(false, true),
+            "已发送静默留言（不触发唤醒）"
+        );
+        assert_eq!(
+            board_post_sent_toast(false, false),
+            "已发送 @human 留言并通知相关角色"
+        );
     }
 }
