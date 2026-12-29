@@ -1067,6 +1067,7 @@ pub struct WorkspaceApp {
     pub unread_members: HashSet<(String, String)>,
     pub shared_live_ptys: HashMap<String, SharedPtyRegistryEntry>,
     pub last_pty_registry_mtime: Option<std::time::SystemTime>,
+    pub last_pty_viewports_mtime: Option<std::time::SystemTime>,
 
     // Right inspector: Agent History & LLM Quotas
     pub agent_history: Vec<AgentHistoryEntry>,
@@ -1403,6 +1404,15 @@ impl WorkspaceApp {
                     if reg_changed {
                         app.sync_shared_ptys_from_host(cx);
                     }
+                    let vp_mtime = std::fs::metadata(pty_host::viewports_path(
+                        app.daemon.hive_home(),
+                    ))
+                    .and_then(|m| m.modified())
+                    .ok();
+                    if vp_mtime != app.last_pty_viewports_mtime {
+                        app.last_pty_viewports_mtime = vp_mtime;
+                        app.sync_shared_viewports_for_open_tabs(cx);
+                    }
                     if has_events {
                         app.handle_stream_events(drained, cx);
                     }
@@ -1536,6 +1546,7 @@ impl WorkspaceApp {
             unread_members: HashSet::new(),
             shared_live_ptys: HashMap::new(),
             last_pty_registry_mtime: None,
+            last_pty_viewports_mtime: None,
             agent_history: Vec::new(),
             agent_history_loading: false,
             history_scope: HistoryScope::Session,
@@ -2873,7 +2884,11 @@ impl WorkspaceApp {
                         if clean_pid.is_empty() || known_pty_ids.contains(clean_pid) {
                             continue;
                         }
-                        if let Ok(conn) = pty_host::attach_via_host(&hive_home, clean_pid, 100, 30)
+                        let (probe_cols, probe_rows) =
+                            pty_host::read_recorded_pty_size(&hive_home, clean_pid)
+                                .unwrap_or((109, 37));
+                        if let Ok(conn) =
+                            pty_host::attach_via_host(&hive_home, clean_pid, probe_cols, probe_rows)
                         {
                             let is_alive = conn.alive;
                             let child_pid = conn.child_pid;
@@ -2917,7 +2932,11 @@ impl WorkspaceApp {
                         if clean_pid.is_empty() || known_pty_ids.contains(clean_pid) {
                             continue;
                         }
-                        if let Ok(conn) = pty_host::attach_via_host(&hive_home, clean_pid, 100, 30)
+                        let (probe_cols, probe_rows) =
+                            pty_host::read_recorded_pty_size(&hive_home, clean_pid)
+                                .unwrap_or((109, 37));
+                        if let Ok(conn) =
+                            pty_host::attach_via_host(&hive_home, clean_pid, probe_cols, probe_rows)
                         {
                             let is_alive = conn.alive;
                             let child_pid = conn.child_pid;
@@ -3032,13 +3051,16 @@ impl WorkspaceApp {
                 } else {
                     entry.work_dir.clone()
                 };
+                let (init_cols, init_rows) =
+                    pty_host::read_recorded_pty_size(self.daemon.hive_home(), &entry.pty_id)
+                        .unwrap_or((109, 37));
                 if let Ok(sess) = TerminalSession::try_attach_hosted(
                     self.daemon.hive_home(),
                     &entry.pty_id,
                     title.clone(),
                     &work_dir,
-                    100,
-                    30,
+                    init_cols,
+                    init_rows,
                     true,
                     Some(mname.clone()),
                     None,
@@ -3117,13 +3139,16 @@ impl WorkspaceApp {
                 } else {
                     entry.work_dir.clone()
                 };
+                let (init_cols, init_rows) =
+                    pty_host::read_recorded_pty_size(self.daemon.hive_home(), &entry.pty_id)
+                        .unwrap_or((109, 37));
                 if let Ok(sess) = TerminalSession::try_attach_hosted(
                     self.daemon.hive_home(),
                     &entry.pty_id,
                     title.clone(),
                     &work_dir,
-                    100,
-                    30,
+                    init_cols,
+                    init_rows,
                     true,
                     None,
                     None,
@@ -3200,6 +3225,39 @@ impl WorkspaceApp {
             self.save_prefs();
             cx.notify();
         } else if changed_map {
+            cx.notify();
+        }
+    }
+
+    /// Reconciles shared multi-client viewport constraints from `~/.hive/pty-viewports.json`
+    /// across all live open terminal tabs so Desktop immediately matches Terminal's smallest
+    /// common `(cols, rows)` envelope and expands back to full width once Terminal detaches.
+    pub fn sync_shared_viewports_for_open_tabs(&mut self, cx: &mut Context<Self>) {
+        let mut any_resized = false;
+        for set in self.session_tabs.values() {
+            for tab in &set.tabs {
+                if self.hibernated_tabs.contains(&tab.id) {
+                    continue;
+                }
+                let tv_opt = match &tab.kind {
+                    TabKind::AgentCli {
+                        terminal: Some(tv), ..
+                    }
+                    | TabKind::Shell { terminal: tv, .. } => Some(tv),
+                    _ => None,
+                };
+                if let Some(tv) = tv_opt {
+                    if tv.read(cx).session().refresh_shared_viewport() {
+                        any_resized = true;
+                    }
+                }
+            }
+        }
+        self.last_pty_viewports_mtime =
+            std::fs::metadata(pty_host::viewports_path(self.daemon.hive_home()))
+                .and_then(|m| m.modified())
+                .ok();
+        if any_resized {
             cx.notify();
         }
     }
@@ -6105,13 +6163,19 @@ impl WorkspaceApp {
                                         .map(str::trim)
                                         .filter(|s| !s.is_empty())
                                         .and_then(|pid| {
+                                            let (init_cols, init_rows) =
+                                                pty_host::read_recorded_pty_size(
+                                                    self.daemon.hive_home(),
+                                                    pid,
+                                                )
+                                                .unwrap_or((109, 37));
                                             TerminalSession::try_attach_hosted(
                                                 self.daemon.hive_home(),
                                                 pid,
                                                 format!("@{member_name}"),
                                                 &work_dir,
-                                                100,
-                                                30,
+                                                init_cols,
+                                                init_rows,
                                                 true,
                                                 Some(member_name.clone()),
                                                 bridge_cfg,
@@ -6282,13 +6346,18 @@ impl WorkspaceApp {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .and_then(|pid| {
+                                let (init_cols, init_rows) = pty_host::read_recorded_pty_size(
+                                    self.daemon.hive_home(),
+                                    pid,
+                                )
+                                .unwrap_or((109, 37));
                                 TerminalSession::try_attach_hosted(
                                     self.daemon.hive_home(),
                                     pid,
                                     title.clone(),
                                     &work_dir,
-                                    100,
-                                    30,
+                                    init_cols,
+                                    init_rows,
                                     agent_driver.is_some(),
                                     None,
                                     None,

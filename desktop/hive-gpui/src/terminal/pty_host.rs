@@ -24,6 +24,7 @@ const FRAME_STDOUT: u8 = 0x11;
 const FRAME_EXITED: u8 = 0x12;
 
 static REGISTRY_FILE_LOCK: Mutex<()> = Mutex::new(());
+static VIEWPORTS_FILE_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(unix)]
 unsafe extern "C" {
@@ -66,6 +67,13 @@ fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
 
@@ -156,6 +164,10 @@ pub fn pid_path(hive_home: &Path) -> PathBuf {
 
 pub fn registry_path(hive_home: &Path) -> PathBuf {
     hive_home.join("pty-registry.json")
+}
+
+pub fn viewports_path(hive_home: &Path) -> PathBuf {
+    hive_home.join("pty-viewports.json")
 }
 
 fn host_binary_path(hive_home: &Path) -> PathBuf {
@@ -308,18 +320,380 @@ pub fn remove_registry_by_pty_id(hive_home: &Path, pty_id: &str) {
     if pty_id.trim().is_empty() {
         return;
     }
-    let _guard = REGISTRY_FILE_LOCK.lock();
-    let mut entries = read_registry_raw_locked(hive_home);
-    let before = entries.len();
-    entries.retain(|e| e.pty_id != pty_id);
-    if entries.len() != before {
-        write_registry_locked(hive_home, &entries);
+    {
+        let _guard = REGISTRY_FILE_LOCK.lock();
+        let mut entries = read_registry_raw_locked(hive_home);
+        let before = entries.len();
+        entries.retain(|e| e.pty_id != pty_id);
+        if entries.len() != before {
+            write_registry_locked(hive_home, &entries);
+        }
     }
+    remove_viewport_by_pty_id(hive_home, pty_id);
 }
 
 pub fn clear_registry(hive_home: &Path) {
-    let _guard = REGISTRY_FILE_LOCK.lock();
-    write_registry_locked(hive_home, &[]);
+    {
+        let _guard = REGISTRY_FILE_LOCK.lock();
+        write_registry_locked(hive_home, &[]);
+    }
+    clear_viewports(hive_home);
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SharedPtyClientViewport {
+    pub client_id: String,
+    #[serde(default)]
+    pub pid: u32,
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SharedPtyViewportRecord {
+    #[serde(default)]
+    pub pty_cols: u16,
+    #[serde(default)]
+    pub pty_rows: u16,
+    #[serde(default)]
+    pub clients: Vec<SharedPtyClientViewport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+struct SharedPtyViewportFile {
+    #[serde(default = "default_registry_version")]
+    version: u32,
+    #[serde(default)]
+    ptys: HashMap<String, SharedPtyViewportRecord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SharedPtyViewportSnapshot {
+    pub eff_cols: u16,
+    pub eff_rows: u16,
+    pub recorded_pty_cols: u16,
+    pub recorded_pty_rows: u16,
+    pub peer_min_cols: Option<u16>,
+    pub peer_min_rows: Option<u16>,
+    pub peer_count: usize,
+    pub has_focused_peer: bool,
+}
+
+fn read_viewports_raw_locked(hive_home: &Path) -> SharedPtyViewportFile {
+    let path = viewports_path(hive_home);
+    let Ok(raw) = std::fs::read(&path) else {
+        return SharedPtyViewportFile {
+            version: 1,
+            ptys: HashMap::new(),
+        };
+    };
+    serde_json::from_slice::<SharedPtyViewportFile>(&raw).unwrap_or_else(|_| {
+        SharedPtyViewportFile {
+            version: 1,
+            ptys: HashMap::new(),
+        }
+    })
+}
+
+fn write_viewports_locked(hive_home: &Path, data: &SharedPtyViewportFile) {
+    let _ = std::fs::create_dir_all(hive_home);
+    let path = viewports_path(hive_home);
+    let Ok(bytes) = serde_json::to_vec_pretty(data) else {
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = hive_home.join(format!(
+        ".pty-viewports.{}.{}.tmp",
+        std::process::id(),
+        nanos
+    ));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn prune_dead_viewport_clients(file: &mut SharedPtyViewportFile) -> bool {
+    let mut changed = false;
+    for rec in file.ptys.values_mut() {
+        let before = rec.clients.len();
+        rec.clients.retain(|c| {
+            !c.client_id.trim().is_empty()
+                && c.cols >= 20
+                && c.rows >= 6
+                && (c.pid == 0 || is_pid_alive(c.pid))
+        });
+        if rec.clients.len() != before {
+            changed = true;
+            if let Some((mc, mr)) = compute_min_client_size(&rec.clients) {
+                rec.pty_cols = mc;
+                rec.pty_rows = mr;
+            }
+        }
+    }
+    changed
+}
+
+fn compute_min_client_size(clients: &[SharedPtyClientViewport]) -> Option<(u16, u16)> {
+    let mut min_c: Option<u16> = None;
+    let mut min_r: Option<u16> = None;
+    for c in clients {
+        if c.cols >= 20 && c.rows >= 6 {
+            min_c = Some(min_c.map_or(c.cols, |prev| prev.min(c.cols)));
+            min_r = Some(min_r.map_or(c.rows, |prev| prev.min(c.rows)));
+        }
+    }
+    min_c.zip(min_r)
+}
+
+fn summarize_viewport_for_client(
+    rec: &SharedPtyViewportRecord,
+    client_id: &str,
+    fallback_cols: u16,
+    fallback_rows: u16,
+    recorded_before: (u16, u16),
+) -> SharedPtyViewportSnapshot {
+    let mut peer_min_c: Option<u16> = None;
+    let mut peer_min_r: Option<u16> = None;
+    let mut peer_count = 0usize;
+    let mut has_focused_peer = false;
+    for c in &rec.clients {
+        if c.client_id == client_id {
+            continue;
+        }
+        peer_count += 1;
+        if c.focused {
+            has_focused_peer = true;
+        }
+        if c.cols >= 20 && c.rows >= 6 {
+            peer_min_c = Some(peer_min_c.map_or(c.cols, |prev| prev.min(c.cols)));
+            peer_min_r = Some(peer_min_r.map_or(c.rows, |prev| prev.min(c.rows)));
+        }
+    }
+    let (eff_cols, eff_rows) = compute_min_client_size(&rec.clients).unwrap_or_else(|| {
+        let ec = peer_min_c.map_or(fallback_cols, |pc| fallback_cols.min(pc));
+        let er = peer_min_r.map_or(fallback_rows, |pr| fallback_rows.min(pr));
+        (ec, er)
+    });
+    SharedPtyViewportSnapshot {
+        eff_cols,
+        eff_rows,
+        recorded_pty_cols: recorded_before.0,
+        recorded_pty_rows: recorded_before.1,
+        peer_min_cols: peer_min_c,
+        peer_min_rows: peer_min_r,
+        peer_count,
+        has_focused_peer,
+    }
+}
+
+/// Returns the last recorded PTY `(cols, rows)` for `pty_id` from `~/.hive/pty-viewports.json`
+/// so attaching clients replay historical ANSI bytes at the exact geometry they were produced in.
+pub fn read_recorded_pty_size(hive_home: &Path, pty_id: &str) -> Option<(usize, usize)> {
+    let pid = pty_id.trim();
+    if pid.is_empty() {
+        return None;
+    }
+    let _guard = VIEWPORTS_FILE_LOCK.lock();
+    let mut file = read_viewports_raw_locked(hive_home);
+    if prune_dead_viewport_clients(&mut file) {
+        write_viewports_locked(hive_home, &file);
+    }
+    let rec = file.ptys.get(pid)?;
+    if rec.pty_cols >= 20 && rec.pty_rows >= 6 {
+        return Some((rec.pty_cols as usize, rec.pty_rows as usize));
+    }
+    compute_min_client_size(&rec.clients).map(|(c, r)| (c as usize, r as usize))
+}
+
+/// Synchronizes a live attached client's physical viewport into `~/.hive/pty-viewports.json`
+/// and computes the smallest common `(eff_cols, eff_rows)` across all attached live clients.
+pub fn sync_client_viewport(
+    hive_home: &Path,
+    pty_id: &str,
+    client_id: &str,
+    pid: u32,
+    phys_cols: usize,
+    phys_rows: usize,
+    claim_focus: Option<bool>,
+) -> SharedPtyViewportSnapshot {
+    let cols_u16 = phys_cols.clamp(20, 400) as u16;
+    let rows_u16 = phys_rows.clamp(6, 200) as u16;
+    let clean_pty = pty_id.trim();
+    let clean_client = client_id.trim();
+    if clean_pty.is_empty() || clean_client.is_empty() {
+        return SharedPtyViewportSnapshot {
+            eff_cols: cols_u16,
+            eff_rows: rows_u16,
+            recorded_pty_cols: 0,
+            recorded_pty_rows: 0,
+            peer_min_cols: None,
+            peer_min_rows: None,
+            peer_count: 0,
+            has_focused_peer: false,
+        };
+    }
+
+    let _guard = VIEWPORTS_FILE_LOCK.lock();
+    let mut file = read_viewports_raw_locked(hive_home);
+    let mut changed = prune_dead_viewport_clients(&mut file);
+
+    let rec = file.ptys.entry(clean_pty.to_string()).or_default();
+    let recorded_before = (rec.pty_cols, rec.pty_rows);
+
+    if claim_focus == Some(true) {
+        for other in &mut rec.clients {
+            if other.client_id != clean_client && other.focused {
+                other.focused = false;
+                changed = true;
+            }
+        }
+    }
+
+    if let Some(existing) = rec.clients.iter_mut().find(|c| c.client_id == clean_client) {
+        let next_focused = claim_focus.unwrap_or(existing.focused);
+        if existing.pid != pid
+            || existing.cols != cols_u16
+            || existing.rows != rows_u16
+            || existing.focused != next_focused
+        {
+            existing.pid = pid;
+            existing.cols = cols_u16;
+            existing.rows = rows_u16;
+            existing.focused = next_focused;
+            existing.updated_at_ms = now_unix_millis();
+            changed = true;
+        }
+    } else {
+        rec.clients.push(SharedPtyClientViewport {
+            client_id: clean_client.to_string(),
+            pid,
+            cols: cols_u16,
+            rows: rows_u16,
+            focused: claim_focus.unwrap_or(false),
+            updated_at_ms: now_unix_millis(),
+        });
+        changed = true;
+    }
+
+    if let Some((eff_c, eff_r)) = compute_min_client_size(&rec.clients) {
+        if rec.pty_cols != eff_c || rec.pty_rows != eff_r {
+            rec.pty_cols = eff_c;
+            rec.pty_rows = eff_r;
+            changed = true;
+        }
+    }
+
+    let snap =
+        summarize_viewport_for_client(rec, clean_client, cols_u16, rows_u16, recorded_before);
+    if changed {
+        write_viewports_locked(hive_home, &file);
+    }
+    snap
+}
+
+/// Inspects current peer viewport constraints for `pty_id` (pruning any dead peer PIDs) without
+/// rewriting the file unless stale dead peers were cleaned up.
+pub fn inspect_client_viewport(
+    hive_home: &Path,
+    pty_id: &str,
+    client_id: &str,
+    local_cols: usize,
+    local_rows: usize,
+) -> SharedPtyViewportSnapshot {
+    let cols_u16 = local_cols.clamp(20, 400) as u16;
+    let rows_u16 = local_rows.clamp(6, 200) as u16;
+    let clean_pty = pty_id.trim();
+    if clean_pty.is_empty() {
+        return SharedPtyViewportSnapshot {
+            eff_cols: cols_u16,
+            eff_rows: rows_u16,
+            ..SharedPtyViewportSnapshot::default()
+        };
+    }
+    let _guard = VIEWPORTS_FILE_LOCK.lock();
+    let mut file = read_viewports_raw_locked(hive_home);
+    let pruned = prune_dead_viewport_clients(&mut file);
+    let snap = if let Some(rec) = file.ptys.get(clean_pty) {
+        summarize_viewport_for_client(
+            rec,
+            client_id.trim(),
+            cols_u16,
+            rows_u16,
+            (rec.pty_cols, rec.pty_rows),
+        )
+    } else {
+        SharedPtyViewportSnapshot {
+            eff_cols: cols_u16,
+            eff_rows: rows_u16,
+            ..SharedPtyViewportSnapshot::default()
+        }
+    };
+    if pruned {
+        write_viewports_locked(hive_home, &file);
+    }
+    snap
+}
+
+/// Removes a detaching/exiting client from `~/.hive/pty-viewports.json` and recomputes
+/// `pty_cols / pty_rows` for any remaining clients (preserving last recorded geometry when empty).
+pub fn unregister_client_viewport(hive_home: &Path, pty_id: &str, client_id: &str) {
+    let clean_pty = pty_id.trim();
+    let clean_client = client_id.trim();
+    if clean_pty.is_empty() || clean_client.is_empty() {
+        return;
+    }
+    let _guard = VIEWPORTS_FILE_LOCK.lock();
+    let mut file = read_viewports_raw_locked(hive_home);
+    let mut changed = prune_dead_viewport_clients(&mut file);
+    if let Some(rec) = file.ptys.get_mut(clean_pty) {
+        let before = rec.clients.len();
+        rec.clients.retain(|c| c.client_id != clean_client);
+        if rec.clients.len() != before {
+            changed = true;
+            if let Some((eff_c, eff_r)) = compute_min_client_size(&rec.clients) {
+                rec.pty_cols = eff_c;
+                rec.pty_rows = eff_r;
+            }
+        }
+    }
+    if changed {
+        write_viewports_locked(hive_home, &file);
+    }
+}
+
+pub fn remove_viewport_by_pty_id(hive_home: &Path, pty_id: &str) {
+    let clean_pty = pty_id.trim();
+    if clean_pty.is_empty() {
+        return;
+    }
+    let _guard = VIEWPORTS_FILE_LOCK.lock();
+    let mut file = read_viewports_raw_locked(hive_home);
+    if file.ptys.remove(clean_pty).is_some() {
+        write_viewports_locked(hive_home, &file);
+    }
+}
+
+pub fn clear_viewports(hive_home: &Path) {
+    let _guard = VIEWPORTS_FILE_LOCK.lock();
+    write_viewports_locked(
+        hive_home,
+        &SharedPtyViewportFile {
+            version: 1,
+            ptys: HashMap::new(),
+        },
+    );
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -379,6 +753,10 @@ struct HostResponse {
     #[serde(default)]
     attached_existing: bool,
     #[serde(default)]
+    cols: u16,
+    #[serde(default)]
+    rows: u16,
+    #[serde(default)]
     replay_len: usize,
     #[serde(default)]
     count: usize,
@@ -392,6 +770,8 @@ pub struct HostedPtyConnection {
     pub child_pid: u32,
     pub alive: bool,
     pub attached_existing: bool,
+    pub pty_cols: u16,
+    pub pty_rows: u16,
     pub replay_bytes: Vec<u8>,
     pub reader_stream: UnixStream,
     pub writer_stream: UnixStream,
@@ -472,36 +852,43 @@ impl HostedPty {
         }
     }
 
-    /// Implements `Latest-Active Client Wins`: tracks every client's viewport size while only
-    /// propagating `master.resize` when the sender is the active (focused / last-typing) client
-    /// or the sole subscriber, preventing multi-client SIGWINCH fighting.
+    fn recompute_min_subscriber_size(&self) -> Option<(u16, u16)> {
+        let sizes = self.subscriber_sizes.lock();
+        let mut min_c: Option<u16> = None;
+        let mut min_r: Option<u16> = None;
+        for &(c, r) in sizes.values() {
+            if c >= 20 && r >= 6 {
+                min_c = Some(min_c.map_or(c, |prev| prev.min(c)));
+                min_r = Some(min_r.map_or(r, |prev| prev.min(r)));
+            }
+        }
+        min_c.zip(min_r)
+    }
+
+    /// Implements `Smallest-Attached Envelope` (mirroring `tmux window-size smallest`):
+    /// tracks every subscriber's viewport size and keeps the underlying PTY locked to
+    /// `(min_cols, min_rows)` across all live subscribers so no narrower VTE ever wraps
+    /// ANSI relative cursor-up sequences into duplicate lines.
     fn resize_from_subscriber(&self, sub_id: u64, cols: u16, rows: u16, claim_focus: bool) {
         let cols = cols.clamp(20, 400);
         let rows = rows.clamp(6, 200);
         self.subscriber_sizes.lock().insert(sub_id, (cols, rows));
         if claim_focus {
             self.active_sub_id.store(sub_id, Ordering::Release);
+        } else if self.active_sub_id.load(Ordering::Acquire) == 0 {
+            self.active_sub_id.store(sub_id, Ordering::Release);
         }
-        let active = self.active_sub_id.load(Ordering::Acquire);
-        let sub_count = self.subscribers.lock().len();
-        if claim_focus || active == 0 || active == sub_id || sub_count <= 1 {
-            if active == 0 {
-                self.active_sub_id.store(sub_id, Ordering::Release);
-            }
-            self.apply_resize_now(cols, rows, claim_focus);
-        }
+        let (eff_cols, eff_rows) = self
+            .recompute_min_subscriber_size()
+            .unwrap_or((cols, rows));
+        self.apply_resize_now(eff_cols, eff_rows, false);
     }
 
     fn write_stdin_from_subscriber(&self, sub_id: u64, bytes: &[u8]) {
         if bytes.is_empty() || !self.alive.load(Ordering::Acquire) {
             return;
         }
-        let prev_active = self.active_sub_id.swap(sub_id, Ordering::AcqRel);
-        if prev_active != sub_id {
-            if let Some(&(cols, rows)) = self.subscriber_sizes.lock().get(&sub_id) {
-                self.apply_resize_now(cols, rows, false);
-            }
-        }
+        self.active_sub_id.store(sub_id, Ordering::Release);
         self.updated_at
             .store(now_unix_secs().max(0) as u64, Ordering::Relaxed);
         if let Some(writer) = self.writer.lock().as_mut() {
@@ -518,14 +905,11 @@ impl HostedPty {
         };
         self.subscriber_sizes.lock().remove(&sub_id);
         if self.active_sub_id.load(Ordering::Acquire) == sub_id {
-            if let Some(next_id) = remaining_next {
-                self.active_sub_id.store(next_id, Ordering::Release);
-                if let Some(&(cols, rows)) = self.subscriber_sizes.lock().get(&next_id) {
-                    self.apply_resize_now(cols, rows, false);
-                }
-            } else {
-                self.active_sub_id.store(0, Ordering::Release);
-            }
+            self.active_sub_id
+                .store(remaining_next.unwrap_or(0), Ordering::Release);
+        }
+        if let Some((eff_cols, eff_rows)) = self.recompute_min_subscriber_size() {
+            self.apply_resize_now(eff_cols, eff_rows, false);
         }
     }
 }
@@ -865,6 +1249,8 @@ fn attach_subscriber_to_entry(
         }
         snap
     };
+    let prev_cols = entry.cols.load(Ordering::Acquire);
+    let prev_rows = entry.rows.load(Ordering::Acquire);
     let resp = HostResponse {
         ok: true,
         error: String::new(),
@@ -874,6 +1260,8 @@ fn attach_subscriber_to_entry(
         child_pid: entry.child_pid,
         alive,
         attached_existing,
+        cols: prev_cols,
+        rows: prev_rows,
         replay_len: replay.len(),
         count: 0,
         entries: Vec::new(),
@@ -1298,6 +1686,8 @@ fn handshake_stream(sock: &Path, req: &HostRequest) -> Result<HostedPtyConnectio
         child_pid: resp.child_pid,
         alive: resp.alive,
         attached_existing: resp.attached_existing,
+        pty_cols: resp.cols,
+        pty_rows: resp.rows,
         replay_bytes,
         reader_stream: raw_stream,
         writer_stream,
@@ -1661,5 +2051,48 @@ mod tests {
 
         kill_all_hosted_ptys(&home);
         let _ = server_handle.join();
+    }
+
+    #[test]
+    fn test_shared_viewport_smallest_geometry_and_unregister_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let my_pid = std::process::id();
+
+        // 1. Desktop (109x37) + Terminal (129x59) -> smallest common envelope is 109x37 regardless of focus!
+        let s1 = sync_client_viewport(home, "pty_1", "desktop:1", my_pid, 109, 37, Some(true));
+        assert_eq!((s1.eff_cols, s1.eff_rows), (109, 37));
+        assert_eq!(s1.peer_count, 0);
+
+        let s2 = sync_client_viewport(home, "pty_1", "terminal:2", my_pid, 129, 59, Some(true));
+        assert_eq!((s2.eff_cols, s2.eff_rows), (109, 37));
+        assert_eq!(s2.peer_count, 1);
+        assert_eq!(s2.peer_min_cols, Some(109));
+        assert_eq!(s2.peer_min_rows, Some(37));
+        assert_eq!(read_recorded_pty_size(home, "pty_1"), Some((109, 37)));
+
+        // 2. Desktop expands wider (150x48) while Terminal shrinks height (129x40) -> envelope 129x40
+        let _ = sync_client_viewport(home, "pty_1", "terminal:2", my_pid, 129, 40, None);
+        let s3 = sync_client_viewport(home, "pty_1", "desktop:1", my_pid, 150, 48, Some(true));
+        assert_eq!((s3.eff_cols, s3.eff_rows), (129, 40));
+        assert_eq!(s3.peer_min_cols, Some(129));
+        assert_eq!(s3.peer_min_rows, Some(40));
+
+        // 3. Dead PID client is automatically pruned and never constrains live clients
+        let _ = sync_client_viewport(home, "pty_1", "dead:999", 999_999, 40, 12, None);
+        let s4 = inspect_client_viewport(home, "pty_1", "desktop:1", 150, 48);
+        assert_eq!((s4.eff_cols, s4.eff_rows), (129, 40));
+        assert_eq!(s4.peer_count, 1);
+
+        // 4. Terminal detaches -> Desktop immediately restores full 150x48!
+        unregister_client_viewport(home, "pty_1", "terminal:2");
+        let s5 = inspect_client_viewport(home, "pty_1", "desktop:1", 150, 48);
+        assert_eq!((s5.eff_cols, s5.eff_rows), (150, 48));
+        assert_eq!(s5.peer_count, 0);
+        assert_eq!(read_recorded_pty_size(home, "pty_1"), Some((150, 48)));
+
+        // 5. Desktop detaches too -> last recorded 150x48 is preserved for next reattach replay!
+        unregister_client_viewport(home, "pty_1", "desktop:1");
+        assert_eq!(read_recorded_pty_size(home, "pty_1"), Some((150, 48)));
     }
 }

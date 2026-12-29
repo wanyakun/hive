@@ -60,17 +60,23 @@ impl Dimensions for GridDimensions {
     }
 }
 
+static NEXT_VIEWPORT_CLIENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone)]
 pub struct TermEventProxy {
     pty_writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     title: Arc<Mutex<String>>,
     dirty_gen: Arc<AtomicU64>,
+    suppress_pty_replies: Arc<AtomicBool>,
 }
 
 impl EventListener for TermEventProxy {
     fn send_event(&self, event: Event) {
         match event {
             Event::PtyWrite(text) => {
+                if self.suppress_pty_replies.load(Ordering::Acquire) {
+                    return;
+                }
                 if let Some(writer) = self.pty_writer.lock().as_mut() {
                     let _ = writer.write_all(text.as_bytes());
                     let _ = writer.flush();
@@ -565,9 +571,14 @@ pub struct TerminalSession {
     pty_id: Option<String>,
     logical_key: Option<String>,
     host_hive_home: Option<PathBuf>,
+    viewport_client_id: String,
     kill_on_drop: AtomicBool,
     initial_remote_sized: AtomicBool,
     last_focus_notify_ms: AtomicU64,
+    local_canvas_size: Mutex<(usize, usize)>,
+    local_focused: AtomicBool,
+    peer_min_size: Mutex<Option<(usize, usize)>>,
+    suppress_pty_replies: Arc<AtomicBool>,
     hosted_ctrl: Mutex<Option<UnixStream>>,
     term: Arc<Mutex<Term<TermEventProxy>>>,
     pty_writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
@@ -983,26 +994,52 @@ impl TerminalSession {
         let last_activity_ms = Arc::new(AtomicU64::new(now_millis()));
         let inject_lock = Arc::new(Mutex::new(()));
 
+        let suppress_pty_replies = Arc::new(AtomicBool::new(true));
         let proxy = TermEventProxy {
             pty_writer: pty_writer.clone(),
             title: title_arc.clone(),
             dirty_gen: dirty_gen.clone(),
+            suppress_pty_replies: suppress_pty_replies.clone(),
         };
         let mut cfg = TermConfig::default();
         cfg.scrolling_history = 20_000;
-        let dims = GridDimensions {
-            columns: cols,
-            screen_lines: rows,
+
+        // Replay historical ANSI bytes at the exact geometry they were recorded in so inline TUI
+        // relative cursor-up redraws (`\x1b[<K>A\r\x1b[J`) self-erase cleanly without soft-wrap
+        // duplication, then reflow natively into the target `(cols, rows)`.
+        let (replay_cols, replay_rows) = if conn.pty_cols >= 20 && conn.pty_rows >= 6 {
+            (conn.pty_cols as usize, conn.pty_rows as usize)
+        } else if let Some((rc, rr)) = pty_host::read_recorded_pty_size(&hive_home, &conn.pty_id) {
+            (rc.clamp(20, 400), rr.clamp(6, 200))
+        } else {
+            (cols, rows)
         };
-        let term = Arc::new(Mutex::new(Term::new(cfg, &dims, proxy)));
+        let replay_dims = GridDimensions {
+            columns: replay_cols,
+            screen_lines: replay_rows,
+        };
+        let term = Arc::new(Mutex::new(Term::new(cfg, &replay_dims, proxy)));
 
         // Replay prior ANSI output buffer in <2ms before streaming live frames
-        // (intentionally before turn_tracker starts recording live chunks so startup replay never false-fires).
+        // (with `suppress_pty_replies == true` so historical DSR/DA queries never inject replies
+        // into the live agent prompt, and before turn_tracker starts recording live chunks).
         if !conn.replay_bytes.is_empty() {
             let mut t = term.lock();
             let mut proc: AnsiProcessor = AnsiProcessor::new();
             proc.advance(&mut *t, &conn.replay_bytes);
+            if (cols, rows) != (replay_cols, replay_rows) {
+                t.resize(GridDimensions {
+                    columns: cols,
+                    screen_lines: rows,
+                });
+            }
+        } else if (cols, rows) != (replay_cols, replay_rows) {
+            term.lock().resize(GridDimensions {
+                columns: cols,
+                screen_lines: rows,
+            });
         }
+        suppress_pty_replies.store(false, Ordering::Release);
 
         let turn_tracker = Arc::new(Mutex::new(TurnTrackerState::new(now_millis())));
         let logical_key = if conn.logical_key.trim().is_empty() {
@@ -1010,6 +1047,11 @@ impl TerminalSession {
         } else {
             Some(conn.logical_key)
         };
+        let viewport_client_id = format!(
+            "desktop:{}:{}",
+            std::process::id(),
+            NEXT_VIEWPORT_CLIENT_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
 
         let sess = Arc::new(Self {
             title: title_arc,
@@ -1020,9 +1062,14 @@ impl TerminalSession {
             pty_id: Some(conn.pty_id),
             logical_key,
             host_hive_home: Some(hive_home),
+            viewport_client_id,
             kill_on_drop: AtomicBool::new(false),
             initial_remote_sized: AtomicBool::new(false),
             last_focus_notify_ms: AtomicU64::new(0),
+            local_canvas_size: Mutex::new((cols, rows)),
+            local_focused: AtomicBool::new(false),
+            peer_min_size: Mutex::new(None),
+            suppress_pty_replies,
             hosted_ctrl: Mutex::new(Some(ctrl_stream)),
             term: term.clone(),
             pty_writer,
@@ -1262,10 +1309,12 @@ impl TerminalSession {
         let last_activity_ms = Arc::new(AtomicU64::new(now_millis()));
         let inject_lock = Arc::new(Mutex::new(()));
 
+        let suppress_pty_replies = Arc::new(AtomicBool::new(false));
         let proxy = TermEventProxy {
             pty_writer: pty_writer.clone(),
             title: title_arc.clone(),
             dirty_gen: dirty_gen.clone(),
+            suppress_pty_replies: suppress_pty_replies.clone(),
         };
         let mut cfg = TermConfig::default();
         cfg.scrolling_history = 20_000;
@@ -1285,9 +1334,14 @@ impl TerminalSession {
             pty_id: None,
             logical_key: None,
             host_hive_home: None,
+            viewport_client_id: String::new(),
             kill_on_drop: AtomicBool::new(true),
             initial_remote_sized: AtomicBool::new(true),
             last_focus_notify_ms: AtomicU64::new(0),
+            local_canvas_size: Mutex::new((cols, rows)),
+            local_focused: AtomicBool::new(true),
+            peer_min_size: Mutex::new(None),
+            suppress_pty_replies,
             hosted_ctrl: Mutex::new(None),
             term: term.clone(),
             pty_writer: pty_writer.clone(),
@@ -1639,74 +1693,213 @@ impl TerminalSession {
         }
     }
 
-    /// Claims active viewport ownership on the shared `hive-pty-host` (`Latest-Active Wins`)
-    /// and syncs this client's `(cols, rows)` so the CLI reflows cleanly when switching focus
-    /// between Desktop and Terminal clients.
+    /// Claims input focus on the shared `hive-pty-host` while preserving the smallest common
+    /// `(eff_cols, eff_rows)` envelope across all live attached clients (Desktop + Terminal)
+    /// so switching focus never oscillates SIGWINCH width or corrupts the narrower viewer.
     pub fn notify_client_focused(&self) {
         if !self.is_alive() {
             return;
         }
+        self.local_focused.store(true, Ordering::Release);
+        self.suppress_pty_replies.store(false, Ordering::Release);
         let now = now_millis();
         let prev_ms = self.last_focus_notify_ms.load(Ordering::Relaxed);
         if prev_ms > 0 && now.saturating_sub(prev_ms) < 350 {
             return;
         }
         self.last_focus_notify_ms.store(now, Ordering::Relaxed);
-        let (cols, rows) = *self.last_size.lock();
+        let (canvas_cols, canvas_rows) = *self.local_canvas_size.lock();
+        let (eff_cols, eff_rows) = if let (Some(home), Some(pid)) =
+            (self.host_hive_home.as_deref(), self.pty_id.as_deref())
+        {
+            let snap = pty_host::sync_client_viewport(
+                home,
+                pid,
+                &self.viewport_client_id,
+                std::process::id(),
+                canvas_cols,
+                canvas_rows,
+                Some(true),
+            );
+            *self.peer_min_size.lock() = snap
+                .peer_min_cols
+                .zip(snap.peer_min_rows)
+                .map(|(c, r)| (c as usize, r as usize));
+            (snap.eff_cols as usize, snap.eff_rows as usize)
+        } else {
+            *self.last_size.lock()
+        };
+        let eff_changed = {
+            let mut prev = self.last_size.lock();
+            if *prev != (eff_cols, eff_rows) {
+                *prev = (eff_cols, eff_rows);
+                true
+            } else {
+                false
+            }
+        };
+        if eff_changed {
+            self.term.lock().resize(GridDimensions {
+                columns: eff_cols,
+                screen_lines: eff_rows,
+            });
+            self.mark_dirty();
+        }
         if let Some(ctrl) = self.hosted_ctrl.lock().as_mut() {
-            let _ = pty_host::send_focus_frame(ctrl, cols as u16, rows as u16);
-            let _ = pty_host::send_resize_frame(ctrl, cols as u16, rows as u16);
-            self.initial_remote_sized.store(true, Ordering::Release);
+            let _ = pty_host::send_focus_frame(ctrl, eff_cols as u16, eff_rows as u16);
+            if eff_changed || !self.initial_remote_sized.load(Ordering::Acquire) {
+                let _ = pty_host::send_resize_frame(ctrl, eff_cols as u16, eff_rows as u16);
+                self.initial_remote_sized.store(true, Ordering::Release);
+            }
         }
     }
 
     #[allow(dead_code)]
     pub fn resize(&self, cols: usize, rows: usize) {
-        self.resize_with_focus(cols, rows, true);
+        let _ = self.resize_with_focus(cols, rows, true);
     }
 
-    /// Resizes the local VTE grid to match the GPUI canvas while forwarding `FRAME_RESIZE`
-    /// to the shared `hive-pty-host` ONLY when this client is focused (or on its initial layout),
-    /// ensuring an unfocused Desktop window never steals SIGWINCH width from an active Terminal client.
-    pub fn resize_with_focus(&self, cols: usize, rows: usize, is_focused: bool) {
-        let cols = cols.clamp(20, 400);
-        let rows = rows.clamp(6, 200);
-        let size_changed = {
-            let mut prev = self.last_size.lock();
-            if *prev == (cols, rows) {
+    /// Synchronizes Desktop's physical GPUI canvas size with `~/.hive/pty-viewports.json` and
+    /// clamps both the local `alacritty_terminal` VTE grid and the shared `hive-pty-host` PTY
+    /// to `(min_cols, min_rows)` across all live attached clients. Returns the applied `(eff_cols, eff_rows)`.
+    pub fn resize_with_focus(
+        &self,
+        canvas_cols: usize,
+        canvas_rows: usize,
+        is_focused: bool,
+    ) -> (usize, usize) {
+        let canvas_cols = canvas_cols.clamp(20, 400);
+        let canvas_rows = canvas_rows.clamp(6, 200);
+        let canvas_changed = {
+            let mut prev = self.local_canvas_size.lock();
+            if *prev == (canvas_cols, canvas_rows) {
                 false
             } else {
-                *prev = (cols, rows);
+                *prev = (canvas_cols, canvas_rows);
                 true
             }
         };
+        let focus_changed = self.local_focused.swap(is_focused, Ordering::AcqRel) != is_focused;
         let needs_initial_remote = !self.initial_remote_sized.load(Ordering::Acquire);
-        if !size_changed && !needs_initial_remote {
-            return;
-        }
-        if let Some(ctrl) = self.hosted_ctrl.lock().as_mut() {
-            if is_focused || needs_initial_remote {
-                let _ = pty_host::send_resize_frame(ctrl, cols as u16, rows as u16);
-                self.initial_remote_sized.store(true, Ordering::Release);
+
+        if (canvas_changed || focus_changed || needs_initial_remote)
+            && self.host_hive_home.is_some()
+            && self.pty_id.is_some()
+        {
+            if let (Some(home), Some(pid)) =
+                (self.host_hive_home.as_deref(), self.pty_id.as_deref())
+            {
+                let snap = pty_host::sync_client_viewport(
+                    home,
+                    pid,
+                    &self.viewport_client_id,
+                    std::process::id(),
+                    canvas_cols,
+                    canvas_rows,
+                    Some(is_focused),
+                );
+                *self.peer_min_size.lock() = snap
+                    .peer_min_cols
+                    .zip(snap.peer_min_rows)
+                    .map(|(c, r)| (c as usize, r as usize));
+                self.suppress_pty_replies
+                    .store(snap.peer_count > 0 && !is_focused, Ordering::Release);
             }
-        } else if size_changed {
+        }
+
+        let (eff_cols, eff_rows) = match *self.peer_min_size.lock() {
+            Some((pc, pr)) => (canvas_cols.min(pc).max(20), canvas_rows.min(pr).max(6)),
+            None => (canvas_cols, canvas_rows),
+        };
+        let eff_changed = {
+            let mut prev = self.last_size.lock();
+            if *prev == (eff_cols, eff_rows) {
+                false
+            } else {
+                *prev = (eff_cols, eff_rows);
+                true
+            }
+        };
+        if !eff_changed && !needs_initial_remote {
+            return (eff_cols, eff_rows);
+        }
+
+        if let Some(ctrl) = self.hosted_ctrl.lock().as_mut() {
+            let _ = pty_host::send_resize_frame(ctrl, eff_cols as u16, eff_rows as u16);
+            self.initial_remote_sized.store(true, Ordering::Release);
+        } else if eff_changed {
             if let Some(master) = self.pty_master.lock().as_ref() {
                 let _ = master.resize(PtySize {
-                    rows: rows as u16,
-                    cols: cols as u16,
+                    rows: eff_rows as u16,
+                    cols: eff_cols as u16,
                     pixel_width: 0,
                     pixel_height: 0,
                 });
             }
         }
-        if size_changed {
+        if eff_changed {
             let dims = GridDimensions {
-                columns: cols,
-                screen_lines: rows,
+                columns: eff_cols,
+                screen_lines: eff_rows,
             };
             self.term.lock().resize(dims);
             self.mark_dirty();
         }
+        (eff_cols, eff_rows)
+    }
+
+    /// Refreshes peer client viewport constraints from `~/.hive/pty-viewports.json` (triggered on
+    /// mtime change every 250ms) and immediately converges the local VTE + shared PTY size.
+    pub fn refresh_shared_viewport(&self) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
+        let (Some(home), Some(pid)) = (self.host_hive_home.as_deref(), self.pty_id.as_deref())
+        else {
+            return false;
+        };
+        let (canvas_cols, canvas_rows) = *self.local_canvas_size.lock();
+        let is_focused = self.local_focused.load(Ordering::Acquire);
+        let snap = pty_host::inspect_client_viewport(
+            home,
+            pid,
+            &self.viewport_client_id,
+            canvas_cols,
+            canvas_rows,
+        );
+        *self.peer_min_size.lock() = snap
+            .peer_min_cols
+            .zip(snap.peer_min_rows)
+            .map(|(c, r)| (c as usize, r as usize));
+        self.suppress_pty_replies
+            .store(snap.peer_count > 0 && !is_focused, Ordering::Release);
+
+        let (eff_cols, eff_rows) = match *self.peer_min_size.lock() {
+            Some((pc, pr)) => (canvas_cols.min(pc).max(20), canvas_rows.min(pr).max(6)),
+            None => (canvas_cols, canvas_rows),
+        };
+        let eff_changed = {
+            let mut prev = self.last_size.lock();
+            if *prev == (eff_cols, eff_rows) {
+                false
+            } else {
+                *prev = (eff_cols, eff_rows);
+                true
+            }
+        };
+        if !eff_changed {
+            return false;
+        }
+        if let Some(ctrl) = self.hosted_ctrl.lock().as_mut() {
+            let _ = pty_host::send_resize_frame(ctrl, eff_cols as u16, eff_rows as u16);
+            self.initial_remote_sized.store(true, Ordering::Release);
+        }
+        self.term.lock().resize(GridDimensions {
+            columns: eff_cols,
+            screen_lines: eff_rows,
+        });
+        self.mark_dirty();
+        true
     }
 
     pub fn should_forward_mouse(&self) -> bool {
@@ -2011,6 +2204,9 @@ impl TerminalSession {
     pub fn detach(&self) {
         self.bridge_stop.store(true, Ordering::Release);
         self.alive.store(false, Ordering::Release);
+        if let (Some(home), Some(pid)) = (&self.host_hive_home, &self.pty_id) {
+            pty_host::unregister_client_viewport(home, pid, &self.viewport_client_id);
+        }
         let _ = self.pty_writer.lock().take();
         if let Some(ctrl) = self.hosted_ctrl.lock().take() {
             let _ = ctrl.shutdown(std::net::Shutdown::Both);
@@ -2022,6 +2218,9 @@ impl TerminalSession {
     pub fn close(&self) {
         self.bridge_stop.store(true, Ordering::Release);
         self.alive.store(false, Ordering::Release);
+        if let (Some(home), Some(pid)) = (&self.host_hive_home, &self.pty_id) {
+            pty_host::unregister_client_viewport(home, pid, &self.viewport_client_id);
+        }
         if let Some(mut ctrl) = self.hosted_ctrl.lock().take() {
             let _ = pty_host::send_kill_frame(&mut ctrl);
             let _ = ctrl.shutdown(std::net::Shutdown::Both);
@@ -3490,6 +3689,97 @@ mod tests {
         let s4 = tr.evaluate_at(17_000, &approval_screen);
         assert_eq!(s4.phase, InteractiveTurnPhase::WaitingApproval);
         assert_eq!(s4.attention_seq, 1);
+    }
+
+    #[test]
+    fn test_replay_at_recorded_geometry_eliminates_duplicate_spinner_wrap_and_suppresses_queries() {
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Simulate 6 frames of a 124-column Ink spinner + divider + input box + DSR query (`\x1b[6n`)
+        // emitted when the PTY was 129 columns wide.
+        let mut replay = Vec::new();
+        let divider_124 = "─".repeat(124);
+        let status_124 = format!(
+            "Reviewing the overnight execution logs reveals three major milestones achieved between late evening and early morning {}",
+            "!".repeat(4)
+        );
+        for frame in 0..6 {
+            if frame > 0 {
+                // Ink moves cursor up 3 rows, CR, erase to end of display
+                replay.extend_from_slice(b"\x1b[3A\r\x1b[J");
+            }
+            replay.extend_from_slice(b"\x1b[6n");
+            replay.extend_from_slice(format!("⣾ {status_124}\r\n").as_bytes());
+            replay.extend_from_slice(format!("{divider_124}\r\n").as_bytes());
+            replay.extend_from_slice(b"> hello\r\n");
+            replay.extend_from_slice(divider_124.as_bytes());
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer_box: Box<dyn Write + Send> = Box::new(CaptureWriter(captured.clone()));
+        let suppress = Arc::new(AtomicBool::new(true));
+        let proxy = TermEventProxy {
+            pty_writer: Arc::new(Mutex::new(Some(writer_box))),
+            title: Arc::new(Mutex::new(String::new())),
+            dirty_gen: Arc::new(AtomicU64::new(0)),
+            suppress_pty_replies: suppress.clone(),
+        };
+        let mut cfg = TermConfig::default();
+        cfg.scrolling_history = 500;
+        let mut term = Term::new(
+            cfg,
+            &GridDimensions {
+                columns: 129,
+                screen_lines: 59,
+            },
+            proxy,
+        );
+        let mut proc: AnsiProcessor = AnsiProcessor::new();
+        proc.advance(&mut term, &replay);
+        // Reflow cleanly to Desktop's 109x37 AFTER replay finishes.
+        term.resize(GridDimensions {
+            columns: 109,
+            screen_lines: 37,
+        });
+        suppress.store(false, Ordering::Release);
+
+        // Zero DSR `\x1b[...R` replies may leak into pty_writer during replay!
+        assert!(
+            captured.lock().is_empty(),
+            "historical DSR queries must be suppressed during replay, got {:?}",
+            String::from_utf8_lossy(&captured.lock())
+        );
+
+        // Count occurrences of "Reviewing the overnight" across scrollback + viewport: must be 1, NOT 6!
+        let grid = term.grid();
+        let history = grid.history_size() as i32;
+        let screen = grid.screen_lines() as i32;
+        let cols = grid.columns();
+        let mut all_text = String::new();
+        for line_idx in -history..screen {
+            let row = &grid[Line(line_idx)];
+            for c in 0..cols {
+                let cell = &row[Column(c)];
+                if !cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                    all_text.push(if cell.c == '\0' { ' ' } else { cell.c });
+                }
+            }
+            all_text.push('\n');
+        }
+        let matches = all_text.matches("Reviewing the overnight").count();
+        assert_eq!(
+            matches, 1,
+            "replaying at recorded 129 cols then reflowing to 109 cols must leave exactly 1 spinner line, got {matches}:\n{all_text}"
+        );
     }
 }
 

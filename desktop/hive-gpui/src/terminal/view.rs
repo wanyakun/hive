@@ -1631,10 +1631,10 @@ impl Element for TerminalCanvasElement {
 
         let inner_w = (f32::from(bounds.size.width) - TERM_PADDING_X * 2.0).max(cell_width_f * 20.0);
         let inner_h = (f32::from(bounds.size.height) - TERM_PADDING_Y * 2.0).max(line_height_f * 6.0);
-        let cols = ((inner_w / cell_width_f).floor() as usize).clamp(20, 360);
-        let rows_count = ((inner_h / line_height_f).floor() as usize).clamp(6, 160);
+        let phys_cols = ((inner_w / cell_width_f).floor() as usize).clamp(20, 360);
+        let phys_rows = ((inner_h / line_height_f).floor() as usize).clamp(6, 160);
 
-        session.resize_with_focus(cols, rows_count, focused);
+        let (cols, rows_count) = session.resize_with_focus(phys_cols, phys_rows, focused);
 
         let mut bg_quads: Vec<PaintQuad> = Vec::with_capacity(rows_count * 2);
         let mut row_texts: Vec<String> = vec![String::with_capacity(cols); rows_count];

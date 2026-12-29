@@ -32,7 +32,10 @@ const (
 	frameTagExited byte = 0x12
 )
 
-var sharedRegistryMu sync.Mutex
+var (
+	sharedRegistryMu  sync.Mutex
+	sharedViewportsMu sync.Mutex
+)
 
 // SharedPtyRegistryEntry mirrors desktop/hive-gpui `SharedPtyRegistryEntry` in `~/.hive/pty-registry.json`.
 type SharedPtyRegistryEntry struct {
@@ -213,6 +216,264 @@ func RemoveSharedRegistryByPtyID(hiveHome, ptyID string) {
 	}
 	if changed {
 		writeRegistryAtomicLocked(hiveHome, next)
+	}
+	removeViewportByPtyID(hiveHome, ptyID)
+}
+
+// SharedPtyClientViewport mirrors Rust `pty_host::SharedPtyClientViewport` in `~/.hive/pty-viewports.json`.
+type SharedPtyClientViewport struct {
+	ClientID    string `json:"client_id"`
+	PID         uint32 `json:"pid"`
+	Cols        uint16 `json:"cols"`
+	Rows        uint16 `json:"rows"`
+	Focused     bool   `json:"focused"`
+	UpdatedAtMs int64  `json:"updated_at_ms"`
+}
+
+// SharedPtyViewportRecord tracks all live attached clients and the effective PTY dimensions.
+type SharedPtyViewportRecord struct {
+	PtyCols uint16                    `json:"pty_cols"`
+	PtyRows uint16                    `json:"pty_rows"`
+	Clients []SharedPtyClientViewport `json:"clients"`
+}
+
+type sharedViewportFile struct {
+	Version uint32                             `json:"version"`
+	Ptys    map[string]SharedPtyViewportRecord `json:"ptys"`
+}
+
+// SharedViewportsPath returns `~/.hive/pty-viewports.json`.
+func SharedViewportsPath(hiveHome string) string {
+	return filepath.Join(hiveHome, "pty-viewports.json")
+}
+
+func readViewportsRawLocked(hiveHome string) sharedViewportFile {
+	raw, err := os.ReadFile(SharedViewportsPath(hiveHome))
+	if err != nil || len(raw) == 0 {
+		return sharedViewportFile{Version: 1, Ptys: make(map[string]SharedPtyViewportRecord)}
+	}
+	var vf sharedViewportFile
+	if err := json.Unmarshal(raw, &vf); err != nil {
+		return sharedViewportFile{Version: 1, Ptys: make(map[string]SharedPtyViewportRecord)}
+	}
+	if vf.Version == 0 {
+		vf.Version = 1
+	}
+	if vf.Ptys == nil {
+		vf.Ptys = make(map[string]SharedPtyViewportRecord)
+	}
+	return vf
+}
+
+func writeViewportsAtomicLocked(hiveHome string, vf sharedViewportFile) {
+	if err := os.MkdirAll(hiveHome, 0o755); err != nil {
+		return
+	}
+	if vf.Version == 0 {
+		vf.Version = 1
+	}
+	if vf.Ptys == nil {
+		vf.Ptys = make(map[string]SharedPtyViewportRecord)
+	}
+	payload, err := json.MarshalIndent(vf, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := filepath.Join(hiveHome, fmt.Sprintf(".pty-viewports.%d.%d.tmp", os.Getpid(), time.Now().UnixNano()))
+	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, SharedViewportsPath(hiveHome))
+}
+
+func computeMinViewportClients(clients []SharedPtyClientViewport) (uint16, uint16, bool) {
+	var minC, minR uint16
+	found := false
+	for _, c := range clients {
+		if c.Cols < 20 || c.Rows < 6 {
+			continue
+		}
+		if !found {
+			minC, minR = c.Cols, c.Rows
+			found = true
+		} else {
+			if c.Cols < minC {
+				minC = c.Cols
+			}
+			if c.Rows < minR {
+				minR = c.Rows
+			}
+		}
+	}
+	return minC, minR, found
+}
+
+func pruneDeadViewportClientsLocked(vf *sharedViewportFile) bool {
+	changed := false
+	for ptyID, rec := range vf.Ptys {
+		live := make([]SharedPtyClientViewport, 0, len(rec.Clients))
+		for _, c := range rec.Clients {
+			if strings.TrimSpace(c.ClientID) == "" || c.Cols < 20 || c.Rows < 6 {
+				changed = true
+				continue
+			}
+			if c.PID > 0 && !isProcessAlive(c.PID) {
+				changed = true
+				continue
+			}
+			live = append(live, c)
+		}
+		if len(live) != len(rec.Clients) {
+			rec.Clients = live
+			if mc, mr, ok := computeMinViewportClients(live); ok {
+				rec.PtyCols = mc
+				rec.PtyRows = mr
+			}
+			vf.Ptys[ptyID] = rec
+		}
+	}
+	return changed
+}
+
+// SyncSharedViewportClient records this terminal client's physical viewport into
+// `~/.hive/pty-viewports.json` and returns the smallest common `(effCols, effRows)` across all
+// live attached clients (Desktop + Terminal) so neither client suffers ANSI soft-wrap corruption.
+func SyncSharedViewportClient(
+	hiveHome, ptyID, clientID string,
+	pid uint32,
+	physCols, physRows int,
+	claimFocus *bool,
+) (effCols, effRows int) {
+	c16 := clampU16(physCols, 20, 400)
+	r16 := clampU16(physRows, 6, 200)
+	cleanPty := strings.TrimSpace(ptyID)
+	cleanClient := strings.TrimSpace(clientID)
+	if cleanPty == "" || cleanClient == "" {
+		return int(c16), int(r16)
+	}
+
+	sharedViewportsMu.Lock()
+	defer sharedViewportsMu.Unlock()
+
+	vf := readViewportsRawLocked(hiveHome)
+	changed := pruneDeadViewportClientsLocked(&vf)
+	rec := vf.Ptys[cleanPty]
+
+	if claimFocus != nil && *claimFocus {
+		for i := range rec.Clients {
+			if rec.Clients[i].ClientID != cleanClient && rec.Clients[i].Focused {
+				rec.Clients[i].Focused = false
+				changed = true
+			}
+		}
+	}
+
+	foundIdx := -1
+	for i := range rec.Clients {
+		if rec.Clients[i].ClientID == cleanClient {
+			foundIdx = i
+			break
+		}
+	}
+	nowMs := time.Now().UnixMilli()
+	if foundIdx >= 0 {
+		cur := rec.Clients[foundIdx]
+		nextFocused := cur.Focused
+		if claimFocus != nil {
+			nextFocused = *claimFocus
+		}
+		if cur.PID != pid || cur.Cols != c16 || cur.Rows != r16 || cur.Focused != nextFocused {
+			rec.Clients[foundIdx] = SharedPtyClientViewport{
+				ClientID:    cleanClient,
+				PID:         pid,
+				Cols:        c16,
+				Rows:        r16,
+				Focused:     nextFocused,
+				UpdatedAtMs: nowMs,
+			}
+			changed = true
+		}
+	} else {
+		initFocused := false
+		if claimFocus != nil {
+			initFocused = *claimFocus
+		}
+		rec.Clients = append(rec.Clients, SharedPtyClientViewport{
+			ClientID:    cleanClient,
+			PID:         pid,
+			Cols:        c16,
+			Rows:        r16,
+			Focused:     initFocused,
+			UpdatedAtMs: nowMs,
+		})
+		changed = true
+	}
+
+	minC, minR, ok := computeMinViewportClients(rec.Clients)
+	if !ok {
+		minC, minR = c16, r16
+	}
+	if rec.PtyCols != minC || rec.PtyRows != minR {
+		rec.PtyCols = minC
+		rec.PtyRows = minR
+		changed = true
+	}
+	vf.Ptys[cleanPty] = rec
+	if changed {
+		writeViewportsAtomicLocked(hiveHome, vf)
+	}
+	return int(minC), int(minR)
+}
+
+// UnregisterSharedViewportClient removes a detaching terminal client from `~/.hive/pty-viewports.json`
+// and recomputes `pty_cols / pty_rows` for any remaining live clients.
+func UnregisterSharedViewportClient(hiveHome, ptyID, clientID string) {
+	cleanPty := strings.TrimSpace(ptyID)
+	cleanClient := strings.TrimSpace(clientID)
+	if cleanPty == "" || cleanClient == "" {
+		return
+	}
+	sharedViewportsMu.Lock()
+	defer sharedViewportsMu.Unlock()
+
+	vf := readViewportsRawLocked(hiveHome)
+	changed := pruneDeadViewportClientsLocked(&vf)
+	if rec, ok := vf.Ptys[cleanPty]; ok {
+		kept := make([]SharedPtyClientViewport, 0, len(rec.Clients))
+		for _, c := range rec.Clients {
+			if c.ClientID == cleanClient {
+				changed = true
+				continue
+			}
+			kept = append(kept, c)
+		}
+		rec.Clients = kept
+		if mc, mr, hasLive := computeMinViewportClients(kept); hasLive {
+			if rec.PtyCols != mc || rec.PtyRows != mr {
+				rec.PtyCols = mc
+				rec.PtyRows = mr
+				changed = true
+			}
+		}
+		vf.Ptys[cleanPty] = rec
+	}
+	if changed {
+		writeViewportsAtomicLocked(hiveHome, vf)
+	}
+}
+
+func removeViewportByPtyID(hiveHome, ptyID string) {
+	cleanPty := strings.TrimSpace(ptyID)
+	if cleanPty == "" {
+		return
+	}
+	sharedViewportsMu.Lock()
+	defer sharedViewportsMu.Unlock()
+
+	vf := readViewportsRawLocked(hiveHome)
+	if _, ok := vf.Ptys[cleanPty]; ok {
+		delete(vf.Ptys, cleanPty)
+		writeViewportsAtomicLocked(hiveHome, vf)
 	}
 }
 
@@ -745,32 +1006,88 @@ func RunSharedInteractive(
 	inFd := os.Stdin.Fd()
 	outFd := os.Stdout.Fd()
 
-	cols, rows := opts.Cols, opts.Rows
+	physCols, physRows := opts.Cols, opts.Rows
 	if w, h, err := term.GetSize(outFd); err == nil && w > 0 && h > 0 {
-		cols, rows = w, h
+		physCols, physRows = w, h
 	}
-	if cols <= 0 {
-		cols = 110
+	if physCols <= 0 {
+		physCols = 110
 	}
-	if rows <= 0 {
-		rows = 32
+	if physRows <= 0 {
+		physRows = 32
 	}
-	opts.Cols = cols
-	opts.Rows = rows
+
+	clientID := fmt.Sprintf("terminal:%d:%d", os.Getpid(), time.Now().UnixNano())
+	selfPID := uint32(os.Getpid())
+
+	preKnownPtyID := strings.TrimSpace(attachPtyID)
+	if preKnownPtyID == "" && strings.TrimSpace(opts.LogicalKey) != "" {
+		for _, e := range LoadLiveSharedRegistry(opts.HiveHome) {
+			if e.LogicalKey == opts.LogicalKey && strings.TrimSpace(e.PtyID) != "" {
+				preKnownPtyID = strings.TrimSpace(e.PtyID)
+				break
+			}
+		}
+	}
+
+	effCols, effRows := physCols, physRows
+	if preKnownPtyID != "" {
+		effCols, effRows = SyncSharedViewportClient(
+			opts.HiveHome, preKnownPtyID, clientID, selfPID, physCols, physRows, nil,
+		)
+	}
+	opts.Cols = effCols
+	opts.Rows = effRows
 
 	var (
 		sc  *SharedConnection
 		err error
 	)
 	if strings.TrimSpace(attachPtyID) != "" {
-		sc, err = AttachSharedByID(opts.HiveHome, attachPtyID, cols, rows)
+		sc, err = AttachSharedByID(opts.HiveHome, attachPtyID, effCols, effRows)
 	} else {
 		sc, err = SpawnOrAttachShared(opts)
 	}
 	if err != nil {
+		if preKnownPtyID != "" {
+			UnregisterSharedViewportClient(opts.HiveHome, preKnownPtyID, clientID)
+		}
 		return err
 	}
-	defer func() { _ = sc.Close() }()
+	defer func() {
+		UnregisterSharedViewportClient(opts.HiveHome, sc.PtyID, clientID)
+		_ = sc.Close()
+	}()
+
+	if preKnownPtyID != "" && preKnownPtyID != sc.PtyID {
+		UnregisterSharedViewportClient(opts.HiveHome, preKnownPtyID, clientID)
+	}
+	if syncedC, syncedR := SyncSharedViewportClient(
+		opts.HiveHome, sc.PtyID, clientID, selfPID, physCols, physRows, nil,
+	); syncedC != effCols || syncedR != effRows {
+		effCols, effRows = syncedC, syncedR
+		_ = sc.Resize(effCols, effRows)
+	}
+
+	var curEffCols, curEffRows atomic.Int32
+	curEffCols.Store(int32(effCols))
+	curEffRows.Store(int32(effRows))
+
+	applyEffectiveResize := func(claimFocus *bool) (int, int) {
+		w, h := physCols, physRows
+		if tw, th, serr := term.GetSize(outFd); serr == nil && tw > 0 && th > 0 {
+			w, h = tw, th
+		}
+		ec, er := SyncSharedViewportClient(opts.HiveHome, sc.PtyID, clientID, selfPID, w, h, claimFocus)
+		prevC := int(curEffCols.Load())
+		prevR := int(curEffRows.Load())
+		if ec != prevC || er != prevR {
+			curEffCols.Store(int32(ec))
+			curEffRows.Store(int32(er))
+			_ = sc.Resize(ec, er)
+		}
+		return ec, er
+	}
 
 	if tmuxPane := strings.TrimSpace(os.Getenv("TMUX_PANE")); tmuxPane != "" && strings.TrimSpace(sc.PtyID) != "" {
 		paneID := tmuxPane
@@ -831,7 +1148,8 @@ func RunSharedInteractive(
 		}
 	}()
 
-	// Pump local human stdin to shared PTY while claiming focus (`Latest-Active Wins`).
+	// Pump local human stdin to shared PTY while claiming focus using the smallest common
+	// `(effCols, effRows)` envelope across all attached clients (never overriding a narrower peer).
 	var lastFocusClaim atomic.Int64
 	go func() {
 		buf := make([]byte, 4096)
@@ -843,9 +1161,9 @@ func RunSharedInteractive(
 				prevClaim := lastFocusClaim.Load()
 				if prevClaim == 0 || nowNs-prevClaim > int64(1500*time.Millisecond) {
 					lastFocusClaim.Store(nowNs)
-					if w, h, serr := term.GetSize(outFd); serr == nil && w > 0 && h > 0 {
-						_ = sc.ClaimFocus(w, h)
-					}
+					claimTrue := true
+					ec, er := applyEffectiveResize(&claimTrue)
+					_ = sc.ClaimFocus(ec, er)
 				}
 				if werr := sc.WriteStdin(buf[:n]); werr != nil {
 					return
@@ -857,16 +1175,38 @@ func RunSharedInteractive(
 		}
 	}()
 
-	// Forward local SIGWINCH resize events.
-	lastCols, lastRows := cols, rows
+	// Forward local SIGWINCH resize events through the shared smallest-envelope coordinator.
 	go watchTerminalResize(runCtx, func() {
-		if w, h, serr := term.GetSize(outFd); serr == nil && w > 0 && h > 0 {
-			if w != lastCols || h != lastRows {
-				lastCols, lastRows = w, h
-				_ = sc.Resize(w, h)
+		_, _ = applyEffectiveResize(nil)
+	})
+
+	// Watch `~/.hive/pty-viewports.json` mtime every 250ms so Desktop window resize or detach
+	// immediately converges the shared PTY size (e.g. expanding Terminal back to full width).
+	go func() {
+		vpPath := SharedViewportsPath(opts.HiveHome)
+		var lastMod time.Time
+		if fi, serr := os.Stat(vpPath); serr == nil {
+			lastMod = fi.ModTime()
+		}
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				fi, serr := os.Stat(vpPath)
+				if serr != nil {
+					continue
+				}
+				mt := fi.ModTime()
+				if !mt.Equal(lastMod) {
+					lastMod = mt
+					_, _ = applyEffectiveResize(nil)
+				}
 			}
 		}
-	})
+	}()
 
 	if onReady != nil {
 		onReady(sess)
