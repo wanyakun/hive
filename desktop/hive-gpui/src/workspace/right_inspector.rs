@@ -24,7 +24,7 @@ use crate::theme::ThemePalette;
 use crate::workspace::left_sidebar::format_compact_age;
 use crate::workspace::{
     ContextMenuKind, RightInspectorTab, WorkspaceApp, format_relative_ts,
-    recent_member_turn_events,
+    parse_decision_options_input, recent_member_turn_events,
 };
 
 impl WorkspaceApp {
@@ -2436,7 +2436,7 @@ impl WorkspaceApp {
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or_else(|| "-".to_string());
-        let active_leases: Vec<(String, String)> = self
+        let active_leases: Vec<(String, String, String)> = self
             .session_status
             .as_ref()
             .map(|st| {
@@ -2447,36 +2447,60 @@ impl WorkspaceApp {
                             && !l.repo_root.trim().is_empty()
                     })
                     .map(|l| {
+                        let repo_root = l.repo_root.trim().to_string();
                         let repo = lease_short_repo_name(l, active_sess);
                         let owner = if l.owner_member.trim().is_empty() {
                             "-".to_string()
                         } else {
                             l.owner_member.trim().to_string()
                         };
-                        (repo, owner)
+                        (repo_root, repo, owner)
                     })
                     .collect()
             })
             .unwrap_or_default();
         let has_multi_leases = active_leases.len() > 1;
+        let selected_lease_idx = if has_multi_leases {
+            active_leases
+                .iter()
+                .position(|(root, _, _)| root == self.selected_lock_repo.trim())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let (selected_lease_root, selected_lease_short, selected_lease_owner) = if has_multi_leases {
+            active_leases
+                .get(selected_lease_idx)
+                .cloned()
+                .unwrap_or_else(|| (String::new(), String::new(), lock_owner.clone()))
+        } else {
+            (String::new(), String::new(), lock_owner.clone())
+        };
         let multi_lease_summary = active_leases
             .iter()
-            .map(|(repo, owner)| format!("{repo}: 🔒@{owner}"))
+            .map(|(_, repo, owner)| format!("{repo}: 🔒@{owner}"))
             .collect::<Vec<_>>()
             .join(" · ");
-        let active_members: Vec<String> = self
+        let active_member_infos: Vec<(String, String)> = self
             .session_status
             .as_ref()
             .map(|st| {
                 st.members
                     .iter()
                     .filter(|m| !m.is_retired())
-                    .map(|m| m.name.clone())
+                    .map(|m| (m.name.clone(), m.role.clone()))
                     .collect()
             })
             .unwrap_or_default();
+        let active_members: Vec<String> = active_member_infos
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        let active_trig_count = self.active_trigger_count();
+        let mem_open = self.board_memory_drawer_open;
+        let trig_open = self.board_triggers_drawer_open;
 
-        // Top 32px header + PLAN collapse toggle + current write-lock badge
+        // Top 32px header + PLAN collapse toggle + Memory / Triggers capsule toggles + write-lock badge
         let header = div()
             .flex()
             .items_center()
@@ -2484,7 +2508,7 @@ impl WorkspaceApp {
             .gap_1()
             .h(px(32.0))
             .min_h(px(32.0))
-            .px_2p5()
+            .px_2()
             .border_b_1()
             .border_color(p.border)
             .child(
@@ -2492,7 +2516,8 @@ impl WorkspaceApp {
                     .id("bp-toggle-plan-hdr")
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_1()
+                    .min_w_0()
                     .cursor(CursorStyle::PointingHand)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2509,18 +2534,19 @@ impl WorkspaceApp {
                     )
                     .child(
                         div()
-                            .text_size(crate::theme::ui_px(12.0))
+                            .text_size(crate::theme::ui_px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child("看板 & PLAN"),
+                            .truncate()
+                            .child("看板"),
                     )
                     .child(
                         div()
-                            .px_1p5()
-                            .py(px(1.0))
+                            .px_1()
+                            .py(px(0.5))
                             .rounded(px(999.0))
                             .bg(p.bg_elevated)
-                            .text_size(crate::theme::ui_px(9.5))
+                            .text_size(crate::theme::ui_px(9.0))
                             .text_color(p.text_muted)
                             .child(format!("{}", self.board_posts.len())),
                     ),
@@ -2529,7 +2555,95 @@ impl WorkspaceApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(px(3.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("bp-toggle-memory-drawer")
+                            .px_1p5()
+                            .py(px(1.5))
+                            .rounded(px(999.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if mem_open { p.accent_bg } else { p.bg_sidebar })
+                            .border_1()
+                            .border_color(if mem_open { p.accent } else { p.border })
+                            .text_size(crate::theme::ui_px(9.5))
+                            .font_weight(if mem_open {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if mem_open { p.accent } else { p.text_secondary })
+                            .tooltip(ui_tooltip(
+                                "项目记忆 & 角色 SOUL",
+                                "查看/追加 .hive/MEMORY.md 与编辑 .hive/roles/*.md",
+                                p,
+                            ))
+                            .hover(move |s| s.bg(p.bg_hover).text_color(p.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|app, _, _, cx| {
+                                    app.board_memory_drawer_open = !app.board_memory_drawer_open;
+                                    if app.board_memory_drawer_open {
+                                        app.board_triggers_drawer_open = false;
+                                        app.refresh_memory_and_souls(cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child("记忆"),
+                    )
+                    .child(
+                        div()
+                            .id("bp-toggle-triggers-drawer")
+                            .px_1p5()
+                            .py(px(1.5))
+                            .rounded(px(999.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if trig_open { p.accent_bg } else { p.bg_sidebar })
+                            .border_1()
+                            .border_color(if trig_open {
+                                p.accent
+                            } else if active_trig_count > 0 {
+                                p.info
+                            } else {
+                                p.border
+                            })
+                            .text_size(crate::theme::ui_px(9.5))
+                            .font_weight(if trig_open || active_trig_count > 0 {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if trig_open {
+                                p.accent
+                            } else if active_trig_count > 0 {
+                                p.info
+                            } else {
+                                p.text_secondary
+                            })
+                            .tooltip(ui_tooltip(
+                                "会话触发器 (Triggers)",
+                                "管理当前 Session 的条件等待与定时 Cron 触发器",
+                                p,
+                            ))
+                            .hover(move |s| s.bg(p.bg_hover).text_color(p.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|app, _, _, cx| {
+                                    app.board_triggers_drawer_open =
+                                        !app.board_triggers_drawer_open;
+                                    if app.board_triggers_drawer_open {
+                                        app.board_memory_drawer_open = false;
+                                        app.refresh_session_triggers(cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(format!("触发器 ({active_trig_count})")),
+                    )
                     .child(
                         div()
                             .id("bp-hdr-lock-badge")
@@ -2538,7 +2652,7 @@ impl WorkspaceApp {
                             .rounded(px(4.0))
                             .bg(p.warning_bg)
                             .text_color(p.warning)
-                            .text_size(crate::theme::ui_px(10.0))
+                            .text_size(crate::theme::ui_px(9.5))
                             .font_weight(FontWeight::MEDIUM)
                             .when(has_multi_leases, |this| {
                                 this.tooltip(ui_tooltip(
@@ -2548,15 +2662,15 @@ impl WorkspaceApp {
                                 ))
                             })
                             .child(if has_multi_leases {
-                                format!("🔒 {} 仓锁", active_leases.len())
+                                format!("🔒{}仓", active_leases.len())
                             } else {
-                                format!("🔒 @{lock_owner}")
+                                format!("🔒@{lock_owner}")
                             }),
                     )
                     .child(header_icon_btn(
                         "bp-refresh",
                         "↻",
-                        "刷新协作看板与全局计划",
+                        "刷新协作看板、记忆、触发器与全局计划",
                         false,
                         p,
                         cx.listener(|app, _, _, cx| {
@@ -2577,7 +2691,7 @@ impl WorkspaceApp {
                 .bg(p.bg_sidebar)
                 .border_b_1()
                 .border_color(p.border);
-            for (idx, (repo, owner)) in active_leases.iter().enumerate() {
+            for (idx, (repo_root, repo, owner)) in active_leases.iter().enumerate() {
                 if idx > 0 {
                     row = row.child(
                         div()
@@ -2586,6 +2700,8 @@ impl WorkspaceApp {
                             .child("·"),
                     );
                 }
+                let is_sel_repo = idx == selected_lease_idx;
+                let root_for_click = repo_root.clone();
                 row = row.child(
                     div()
                         .id(("bp-multi-lease", idx))
@@ -2595,10 +2711,23 @@ impl WorkspaceApp {
                         .px_1p5()
                         .py(px(1.0))
                         .rounded(px(4.0))
-                        .bg(p.bg_elevated)
+                        .cursor(CursorStyle::PointingHand)
+                        .bg(if is_sel_repo {
+                            p.accent_bg
+                        } else {
+                            p.bg_elevated
+                        })
                         .border_1()
-                        .border_color(p.border)
+                        .border_color(if is_sel_repo { p.accent } else { p.border })
                         .text_size(crate::theme::ui_px(9.5))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, _, cx| {
+                                app.selected_lock_repo = root_for_click.clone();
+                                app.plan_card_collapsed = false;
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
                                 .font_family(SharedString::from("Menlo"))
@@ -2614,6 +2743,576 @@ impl WorkspaceApp {
                 );
             }
             row
+        });
+
+        // Memory & SOUL collapsible drawer
+        let memory_drawer = mem_open.then(|| {
+            let mem_ver = self.memory_doc.as_ref().map(|d| d.version).unwrap_or(0);
+            let mem_bytes = self.memory_doc.as_ref().map(|d| d.byte_size).unwrap_or(0);
+            let mem_content = self
+                .memory_doc
+                .as_ref()
+                .map(|d| d.content.trim().to_string())
+                .unwrap_or_default();
+            let mem_preview = if mem_content.is_empty() {
+                "暂无项目长期记忆。可在下方快速追加一条经验，或点击右侧打开 MEMORY.md 编辑。"
+                    .to_string()
+            } else {
+                let lines: Vec<&str> = mem_content
+                    .lines()
+                    .map(str::trim_end)
+                    .filter(|l| !l.trim().is_empty())
+                    .collect();
+                let start = lines.len().saturating_sub(6);
+                let snippet = lines[start..].join("\n");
+                if snippet.chars().count() > 360 {
+                    let s: String = snippet.chars().take(360).collect();
+                    format!("{s}…")
+                } else {
+                    snippet
+                }
+            };
+            let near_cap = mem_bytes >= (16 * 1024 * 8) / 10;
+
+            // Merge active session members with any existing role SOUL items
+            let mut soul_targets: Vec<(String, String, bool)> = Vec::new();
+            let mut seen_souls: HashSet<String> = HashSet::new();
+            for (mname, mrole) in &active_member_infos {
+                let exists = self
+                    .role_souls
+                    .iter()
+                    .any(|s| s.name == *mname && s.exists);
+                seen_souls.insert(mname.clone());
+                soul_targets.push((mname.clone(), mrole.clone(), exists));
+            }
+            for item in &self.role_souls {
+                if !item.name.trim().is_empty() && seen_souls.insert(item.name.clone()) {
+                    soul_targets.push((item.name.clone(), item.role.clone(), item.exists));
+                }
+            }
+
+            let mut soul_chips = div().flex().flex_wrap().items_center().gap(px(4.0));
+            for (si, (sname, srole, sexists)) in soul_targets.into_iter().enumerate() {
+                let n_click = sname.clone();
+                let r_click = srole.clone();
+                let tip_path = format!(".hive/roles/{sname}.md");
+                soul_chips = soul_chips.child(
+                    div()
+                        .id(("bp-soul-chip", si))
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .px_1p5()
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .bg(if sexists { p.success_bg } else { p.bg_sidebar })
+                        .border_1()
+                        .border_color(if sexists { p.success } else { p.border })
+                        .text_size(crate::theme::ui_px(10.0))
+                        .text_color(if sexists {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        })
+                        .tooltip(ui_tooltip(
+                            format!("编辑 @{sname} 角色灵魂 (SOUL)"),
+                            format!("{tip_path}（不存在将自动初始化默认模板）"),
+                            p,
+                        ))
+                        .hover(move |s| s.bg(p.bg_hover).border_color(p.accent))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, _, cx| {
+                                app.open_role_soul_in_editor(&n_click, &r_click, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(crate::theme::ui_px(8.5))
+                                .text_color(if sexists { p.success } else { p.text_muted })
+                                .child(if sexists { "●" } else { "+" }),
+                        )
+                        .child(format!("@{sname}")),
+                );
+            }
+
+            div()
+                .id("bp-memory-drawer")
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .p_2()
+                .max_h(px(320.0))
+                .overflow_y_scroll()
+                .bg(p.bg_elevated)
+                .border_b_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::ui_px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child("记忆 & SOUL"),
+                                )
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .rounded(px(3.0))
+                                        .bg(p.bg_sidebar)
+                                        .font_family(SharedString::from("Menlo"))
+                                        .text_size(crate::theme::ui_px(9.0))
+                                        .text_color(p.accent)
+                                        .child(format!("v{mem_ver}")),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(SharedString::from("Menlo"))
+                                        .text_size(crate::theme::ui_px(9.0))
+                                        .text_color(if near_cap { p.warning } else { p.text_muted })
+                                        .child(format!("{mem_bytes} B / 16 KiB")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("bp-open-memory-editor")
+                                .px_1p5()
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(p.accent_bg)
+                                .border_1()
+                                .border_color(p.accent)
+                                .text_size(crate::theme::ui_px(9.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.accent)
+                                .hover(move |s| s.bg(p.bg_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        app.open_memory_file_in_editor(cx);
+                                    }),
+                                )
+                                .child("打开 MEMORY.md 编辑"),
+                        ),
+                )
+                .child(
+                    div()
+                        .p_1p5()
+                        .rounded(px(5.0))
+                        .bg(p.bg_sidebar)
+                        .border_1()
+                        .border_color(p.border)
+                        .text_size(crate::theme::ui_px(10.0))
+                        .line_height(px(15.0))
+                        .text_color(if mem_content.is_empty() {
+                            p.text_muted
+                        } else {
+                            p.text_secondary
+                        })
+                        .child(mem_preview),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().flex_1().min_w_0().child(self.memory_append_input.clone()))
+                        .child(
+                            div()
+                                .id("bp-append-memory-btn")
+                                .px_2()
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(p.accent)
+                                .text_color(p.bg_canvas)
+                                .text_size(crate::theme::ui_px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        app.append_quick_memory_note(cx);
+                                    }),
+                                )
+                                .child("+ 记入记忆"),
+                        ),
+                )
+                .child(
+                    div()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(p.border)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(crate::theme::ui_px(9.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_muted)
+                                .child("角色 SOUL（点击在中列编辑器打开 .hive/roles/<member>.md，支持 ⌘S）"),
+                        )
+                        .child(soul_chips),
+                )
+        });
+
+        // Triggers management collapsible drawer
+        let triggers_drawer = trig_open.then(|| {
+            let is_cron = self.trigger_kind.eq_ignore_ascii_case("cron");
+            let cur_wake = if self.trigger_wake_member.trim().is_empty() {
+                "coord".to_string()
+            } else {
+                self.trigger_wake_member.clone()
+            };
+
+            let mut wake_chips = div().flex().flex_wrap().items_center().gap(px(3.0));
+            let wake_candidates: Vec<String> = if active_members.is_empty() {
+                vec!["coord".to_string()]
+            } else {
+                active_members.clone()
+            };
+            for (wi, mname) in wake_candidates.iter().enumerate() {
+                let act = cur_wake == *mname;
+                let target = mname.clone();
+                wake_chips = wake_chips.child(
+                    div()
+                        .id(("bp-trig-wake", wi))
+                        .px_1p5()
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .bg(if act { p.accent_bg } else { p.bg_sidebar })
+                        .border_1()
+                        .border_color(if act { p.accent } else { p.border })
+                        .text_size(crate::theme::ui_px(9.5))
+                        .text_color(if act { p.accent } else { p.text_secondary })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, _, cx| {
+                                app.trigger_wake_member = target.clone();
+                                cx.notify();
+                            }),
+                        )
+                        .child(format!("@{mname}")),
+                );
+            }
+
+            let quick_presets: [(&str, &str); 3] = [
+                ("@every 5m", "cron"),
+                ("@hourly", "cron"),
+                ("test -f ready.flag", "condition"),
+            ];
+            let mut preset_row = div().flex().flex_wrap().items_center().gap(px(4.0));
+            for (qi, (expr_val, kind_val)) in quick_presets.into_iter().enumerate() {
+                let expr_set = expr_val.to_string();
+                let kind_set = kind_val.to_string();
+                preset_row = preset_row.child(
+                    div()
+                        .id(("bp-trig-preset", qi))
+                        .px_1p5()
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .bg(p.bg_sidebar)
+                        .border_1()
+                        .border_color(p.border)
+                        .font_family(SharedString::from("Menlo"))
+                        .text_size(crate::theme::ui_px(9.0))
+                        .text_color(p.text_secondary)
+                        .hover(move |s| s.bg(p.bg_hover).text_color(p.accent))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, _, cx| {
+                                app.trigger_kind = kind_set.clone();
+                                app.trigger_expr_input
+                                    .update(cx, |f, cx| f.set_text(expr_set.clone(), cx));
+                                cx.notify();
+                            }),
+                        )
+                        .child(expr_val),
+                );
+            }
+
+            let mut list_box = div().flex().flex_col().gap_1().pt_1().border_t_1().border_color(p.border);
+            if self.session_triggers.is_empty() {
+                list_box = list_box.child(
+                    div()
+                        .py_1()
+                        .text_size(crate::theme::ui_px(10.0))
+                        .text_color(p.text_muted)
+                        .child("当前会话暂无触发器。可在上方创建条件等待或定时 Cron 触发器。"),
+                );
+            } else {
+                for (ti, trig) in self.session_triggers.iter().enumerate() {
+                    let is_active = trig.status.trim().eq_ignore_ascii_case("active");
+                    let (st_bg, st_fg) = match trig.status.trim().to_ascii_lowercase().as_str() {
+                        "active" => (p.success_bg, p.success),
+                        "fired" => (p.accent_bg, p.accent),
+                        "expired" => (p.warning_bg, p.warning),
+                        _ => (p.bg_sidebar, p.text_muted),
+                    };
+                    let kind_label = if trig.kind.eq_ignore_ascii_case("cron") {
+                        "Cron"
+                    } else {
+                        "条件"
+                    };
+                    let runs_text = if trig.max_runs > 0 {
+                        format!("{}/{} 次", trig.run_count, trig.max_runs)
+                    } else {
+                        format!("已运行 {} 次", trig.run_count)
+                    };
+                    let tid_cancel = trig.id.clone();
+
+                    list_box = list_box.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .p_1p5()
+                            .rounded(px(5.0))
+                            .bg(p.bg_sidebar)
+                            .border_1()
+                            .border_color(if is_active { p.border_strong } else { p.border })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .px_1()
+                                                    .rounded(px(3.0))
+                                                    .bg(p.info_bg)
+                                                    .text_size(crate::theme::ui_px(8.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.info)
+                                                    .child(kind_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .font_family(SharedString::from("Menlo"))
+                                                    .text_size(crate::theme::ui_px(10.0))
+                                                    .text_color(p.text_primary)
+                                                    .truncate()
+                                                    .child(trig.expr.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .px_1()
+                                                    .py(px(0.5))
+                                                    .rounded(px(3.0))
+                                                    .bg(st_bg)
+                                                    .text_size(crate::theme::ui_px(8.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(st_fg)
+                                                    .child(trig.status.clone()),
+                                            )
+                                            .when(is_active, |r| {
+                                                r.child(
+                                                    div()
+                                                        .id(("bp-trig-cancel", ti))
+                                                        .px_1p5()
+                                                        .py(px(0.5))
+                                                        .rounded(px(3.0))
+                                                        .cursor(CursorStyle::PointingHand)
+                                                        .bg(p.danger_bg)
+                                                        .text_size(crate::theme::ui_px(9.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.danger)
+                                                        .hover(move |s| s.opacity(0.85))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |app, _, _, cx| {
+                                                                app.cancel_session_trigger(
+                                                                    &tid_cancel, cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                        .child("取消"),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_size(crate::theme::ui_px(9.0))
+                                    .text_color(p.text_muted)
+                                    .child(
+                                        div()
+                                            .text_color(p.accent)
+                                            .child(format!("→@{}", trig.wake_member)),
+                                    )
+                                    .child(runs_text)
+                                    .when(!trig.last_result.trim().is_empty(), |r| {
+                                        r.child(
+                                            div()
+                                                .truncate()
+                                                .child(trig.last_result.trim().to_string()),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+            }
+
+            div()
+                .id("bp-triggers-drawer")
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .p_2()
+                .max_h(px(360.0))
+                .overflow_y_scroll()
+                .bg(p.bg_elevated)
+                .border_b_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(crate::theme::ui_px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child("+ 新建触发器"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .id("bp-trig-kind-cond")
+                                        .px_1p5()
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .bg(if !is_cron { p.accent_bg } else { p.bg_sidebar })
+                                        .border_1()
+                                        .border_color(if !is_cron { p.accent } else { p.border })
+                                        .text_size(crate::theme::ui_px(9.5))
+                                        .text_color(if !is_cron {
+                                            p.accent
+                                        } else {
+                                            p.text_secondary
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|app, _, _, cx| {
+                                                app.trigger_kind = "condition".to_string();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("条件等待"),
+                                )
+                                .child(
+                                    div()
+                                        .id("bp-trig-kind-cron")
+                                        .px_1p5()
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .bg(if is_cron { p.accent_bg } else { p.bg_sidebar })
+                                        .border_1()
+                                        .border_color(if is_cron { p.accent } else { p.border })
+                                        .text_size(crate::theme::ui_px(9.5))
+                                        .text_color(if is_cron {
+                                            p.accent
+                                        } else {
+                                            p.text_secondary
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|app, _, _, cx| {
+                                                app.trigger_kind = "cron".to_string();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("定时 Cron"),
+                                ),
+                        ),
+                )
+                .child(self.trigger_expr_input.clone())
+                .child(preset_row)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(crate::theme::ui_px(9.5))
+                                .text_color(p.text_muted)
+                                .flex_shrink_0()
+                                .child("唤醒:"),
+                        )
+                        .child(wake_chips),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().flex_1().min_w_0().child(self.trigger_prompt_input.clone()))
+                        .child(
+                            div()
+                                .id("bp-trig-create-btn")
+                                .px_2()
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(p.accent)
+                                .text_color(p.bg_canvas)
+                                .text_size(crate::theme::ui_px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        app.submit_new_trigger(cx);
+                                    }),
+                                )
+                                .child("创建"),
+                        ),
+                )
+                .child(list_box)
         });
 
         // Collapsible compact PLAN & Write-Lock Card
@@ -2665,7 +3364,7 @@ impl WorkspaceApp {
                 .flex_col()
                 .gap_1p5()
                 .p_2()
-                .max_h(px(270.0))
+                .max_h(px(if self.plan_add_thread_open { 400.0 } else { 290.0 }))
                 .overflow_y_scroll()
                 .bg(p.bg_elevated)
                 .border_b_1()
@@ -2737,25 +3436,77 @@ impl WorkspaceApp {
                         ),
                 );
 
-            // One-click write-lock transfer chips
+            // Multi-repo target sub-repo selector + one-click write-lock transfer chips
             if !active_members.is_empty() {
+                let mut lock_sec = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(p.border);
+
+                if has_multi_leases {
+                    let mut repo_sel_row = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(crate::theme::ui_px(10.0))
+                                .text_color(p.text_muted)
+                                .child("目标子仓:"),
+                        );
+                    for (ri, (rroot, rshort, rowner)) in active_leases.iter().enumerate() {
+                        let is_sel = ri == selected_lease_idx;
+                        let r_set = rroot.clone();
+                        repo_sel_row = repo_sel_row.child(
+                            div()
+                                .id(("bp-lock-repo-chip", ri))
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(if is_sel { p.accent_bg } else { p.bg_sidebar })
+                                .border_1()
+                                .border_color(if is_sel { p.accent } else { p.border })
+                                .font_family(SharedString::from("Menlo"))
+                                .text_size(crate::theme::ui_px(9.5))
+                                .text_color(if is_sel { p.accent } else { p.text_secondary })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |app, _, _, cx| {
+                                        app.selected_lock_repo = r_set.clone();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(format!("{rshort} (🔒@{rowner})")),
+                        );
+                    }
+                    lock_sec = lock_sec.child(repo_sel_row);
+                }
+
+                let lock_label = if has_multi_leases {
+                    format!("调拨 [{selected_lease_short}] 写锁:")
+                } else {
+                    "调拨写锁:".to_string()
+                };
                 let mut lock_row = div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_1()
-                    .pt_1()
-                    .border_t_1()
-                    .border_color(p.border)
                     .child(
                         div()
                             .text_size(crate::theme::ui_px(10.0))
                             .text_color(p.text_muted)
-                            .child("调拨写锁:"),
+                            .child(lock_label),
                     );
                 for (i, mname) in active_members.iter().enumerate() {
-                    let is_holder = *mname == lock_owner;
+                    let is_holder = *mname == selected_lease_owner;
                     let target = mname.clone();
+                    let target_repo = selected_lease_root.clone();
                     lock_row = lock_row.child(
                         div()
                             .id(("bp-lock-chip", i))
@@ -2781,7 +3532,11 @@ impl WorkspaceApp {
                                 MouseButton::Left,
                                 cx.listener(move |app, _, _, cx| {
                                     if !is_holder {
-                                        app.transfer_lock_to(&target, cx);
+                                        if has_multi_leases {
+                                            app.transfer_repo_lock_to(&target_repo, &target, cx);
+                                        } else {
+                                            app.transfer_lock_to(&target, cx);
+                                        }
                                     }
                                 }),
                             )
@@ -2792,7 +3547,8 @@ impl WorkspaceApp {
                             }),
                     );
                 }
-                card = card.child(lock_row);
+                lock_sec = lock_sec.child(lock_row);
+                card = card.child(lock_sec);
             }
 
             // Compact tasks/threads readout when present
@@ -2829,16 +3585,63 @@ impl WorkspaceApp {
                 card = card.child(tasks_box);
             }
 
-            if !plan.threads.is_empty() {
+            // PLAN DAG threads list + one-click complete (`✓`) + collapsible "+ 添加 DAG 线程" form
+            {
+                let thread_count = plan.threads.len();
+                let add_open = self.plan_add_thread_open;
                 let mut th_box = div()
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
                     .pt_1()
                     .border_t_1()
-                    .border_color(p.border);
-                for th in plan.threads {
-                    let (st_bg, st_fg) = match th.status.trim().to_ascii_lowercase().as_str() {
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(crate::theme::ui_px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_secondary)
+                                    .child(format!("DAG 线程 ({thread_count})")),
+                            )
+                            .child(
+                                div()
+                                    .id("bp-toggle-add-thread")
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(if add_open { p.accent_bg } else { p.bg_sidebar })
+                                    .border_1()
+                                    .border_color(if add_open { p.accent } else { p.border })
+                                    .text_size(crate::theme::ui_px(9.5))
+                                    .text_color(if add_open { p.accent } else { p.text_secondary })
+                                    .hover(move |s| s.bg(p.bg_hover).text_color(p.text_primary))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|app, _, _, cx| {
+                                            app.plan_add_thread_open = !app.plan_add_thread_open;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if add_open {
+                                        "收起表单"
+                                    } else {
+                                        "+ 添加 DAG 线程"
+                                    }),
+                            ),
+                    );
+
+                for (th_idx, th) in plan.threads.into_iter().enumerate() {
+                    let st_lower = th.status.trim().to_ascii_lowercase();
+                    let can_complete =
+                        !th.id.trim().is_empty() && matches!(st_lower.as_str(), "pending" | "in_progress" | "");
+                    let (st_bg, st_fg) = match st_lower.as_str() {
                         "done" => (p.success_bg, p.success),
                         "in_progress" => (p.accent_bg, p.accent),
                         "blocked" => (p.danger_bg, p.danger),
@@ -2859,6 +3662,8 @@ impl WorkspaceApp {
                         || !deliverable_summary.is_empty()
                         || !short_sha.is_empty()
                         || th.post_seq > 0;
+                    let th_id_done = th.id.clone();
+                    let th_name_done = th.name.clone();
 
                     let mut th_item = div().flex().flex_col().gap(px(2.0)).child(
                         div()
@@ -2905,14 +3710,54 @@ impl WorkspaceApp {
                             )
                             .child(
                                 div()
-                                    .px_1()
-                                    .py(px(1.0))
-                                    .rounded(px(3.0))
-                                    .bg(st_bg)
-                                    .text_size(crate::theme::ui_px(9.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(st_fg)
-                                    .child(th.status),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .px_1()
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .bg(st_bg)
+                                            .text_size(crate::theme::ui_px(9.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(st_fg)
+                                            .child(th.status),
+                                    )
+                                    .when(can_complete, |r| {
+                                        r.child(
+                                            div()
+                                                .id(("bp-complete-thread", th_idx))
+                                                .px_1p5()
+                                                .py(px(0.5))
+                                                .rounded(px(3.0))
+                                                .cursor(CursorStyle::PointingHand)
+                                                .bg(p.success_bg)
+                                                .border_1()
+                                                .border_color(p.success)
+                                                .text_size(crate::theme::ui_px(9.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(p.success)
+                                                .tooltip(ui_tooltip(
+                                                    "一键完成线程并解锁下游 DAG",
+                                                    format!("complete_thread_id={th_id_done}"),
+                                                    p,
+                                                ))
+                                                .hover(move |s| s.opacity(0.85))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |app, _, _, cx| {
+                                                        app.complete_plan_thread(
+                                                            &th_id_done,
+                                                            &th_name_done,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child("✓"),
+                                        )
+                                    }),
                             ),
                     );
 
@@ -2973,6 +3818,135 @@ impl WorkspaceApp {
                     }
                     th_box = th_box.child(th_item);
                 }
+
+                if add_open {
+                    let mut owner_chips = div().flex().flex_wrap().items_center().gap(px(3.0));
+                    for (oi, mname) in active_members.iter().take(6).enumerate() {
+                        let m_set = mname.clone();
+                        owner_chips = owner_chips.child(
+                            div()
+                                .id(("bp-dag-owner", oi))
+                                .px_1()
+                                .py(px(0.5))
+                                .rounded(px(3.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(p.bg_canvas)
+                                .border_1()
+                                .border_color(p.border)
+                                .text_size(crate::theme::ui_px(9.0))
+                                .text_color(p.text_secondary)
+                                .hover(move |s| s.border_color(p.accent).text_color(p.accent))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |app, _, _, cx| {
+                                        app.plan_thread_owner_input
+                                            .update(cx, |f, cx| f.set_text(m_set.clone(), cx));
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(format!("@{mname}")),
+                        );
+                    }
+
+                    th_box = th_box.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_1p5()
+                            .mt_1()
+                            .rounded(px(5.0))
+                            .bg(p.bg_sidebar)
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w(px(92.0))
+                                            .flex_shrink_0()
+                                            .child(self.plan_thread_id_input.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(self.plan_thread_name_input.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(self.plan_thread_owner_input.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(self.plan_thread_deps_input.clone()),
+                                    ),
+                            )
+                            .when(!active_members.is_empty(), |box_el| {
+                                box_el.child(owner_chips)
+                            })
+                            .child(self.plan_thread_deliverable_input.clone())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id("bp-dag-cancel")
+                                            .px_2()
+                                            .py(px(2.5))
+                                            .rounded(px(4.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .bg(p.bg_canvas)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_size(crate::theme::ui_px(9.5))
+                                            .text_color(p.text_secondary)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|app, _, _, cx| {
+                                                    app.plan_add_thread_open = false;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("取消"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("bp-dag-submit")
+                                            .px_2()
+                                            .py(px(2.5))
+                                            .rounded(px(4.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .bg(p.accent)
+                                            .text_size(crate::theme::ui_px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.bg_canvas)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|app, _, _, cx| {
+                                                    app.add_plan_thread_from_form(cx);
+                                                }),
+                                            )
+                                            .child("添加并保存"),
+                                    ),
+                            ),
+                    );
+                }
+
                 card = card.child(th_box);
             }
 
@@ -3540,6 +4514,14 @@ impl WorkspaceApp {
             );
         }
 
+        let show_decision_inputs =
+            cur_type.eq_ignore_ascii_case("QUESTION") || cur_type.eq_ignore_ascii_case("DECISION");
+        let parsed_preview_opts = if show_decision_inputs {
+            parse_decision_options_input(self.post_options_input.read(cx).text())
+        } else {
+            Vec::new()
+        };
+
         let composer = div()
             .flex()
             .flex_col()
@@ -3632,6 +4614,46 @@ impl WorkspaceApp {
                     .child(div().flex_1().min_w_0().child(self.post_lock_input.clone())),
             )
             .child(self.post_title_input.clone())
+            .when(show_decision_inputs, |this| {
+                let preview_str = if parsed_preview_opts.is_empty() {
+                    String::new()
+                } else {
+                    let parts: Vec<String> = parsed_preview_opts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, o)| {
+                            if o.recommended {
+                                format!("{}. {} ★推荐", i + 1, o.label)
+                            } else {
+                                format!("{}. {}", i + 1, o.label)
+                            }
+                        })
+                        .collect();
+                    format!("决策选项预览：{}", parts.join(" · "))
+                };
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_1p5()
+                        .rounded(px(5.0))
+                        .bg(p.bg_sidebar)
+                        .border_1()
+                        .border_color(p.accent)
+                        .child(self.post_ask_input.clone())
+                        .child(self.post_options_input.clone())
+                        .when(!preview_str.is_empty(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .text_size(crate::theme::ui_px(9.5))
+                                    .text_color(p.accent)
+                                    .truncate()
+                                    .child(preview_str),
+                            )
+                        }),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -3666,6 +4688,8 @@ impl WorkspaceApp {
             .min_h_0()
             .child(header)
             .when_some(multi_lease_bar, |this, bar| this.child(bar))
+            .when_some(memory_drawer, |this, drawer| this.child(drawer))
+            .when_some(triggers_drawer, |this, drawer| this.child(drawer))
             .child(plan_section)
             .child(stream)
             .child(composer)

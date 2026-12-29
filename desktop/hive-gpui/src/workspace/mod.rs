@@ -38,12 +38,13 @@ use crate::fs_browser::{
 };
 use crate::llm_quota::{LlmQuotaSnapshot, fetch_all_llm_quotas};
 use crate::models::{
-    BoardPost, CreateProjectTabMode, CreateWorktreeProjectInput, DiffLineComment, DiffViewMode,
-    GitContext, ListeningPort, Member, NavRailMode, ProjectGroup, QuickCommand, RepoWorktreePlan,
-    SavedSessionTabs, SavedTabDescriptor, Session, SessionStatus, SettingsCategory, StreamEvent,
-    SubRepoSpec, TurnEvent, WorktreeBranchMode, WorktreeProgressEvent, WorktreeRepoRow, WriteLease,
-    add_diff_line_comment, format_diff_review_markdown, group_diff_comments_by_file,
-    remove_diff_line_comment, sort_members_for_display,
+    BoardPost, CreateProjectTabMode, CreateWorktreeProjectInput, DecisionOption, DiffLineComment,
+    DiffViewMode, GitContext, ListeningPort, Member, MemoryDocDto, NavRailMode, PeerDto,
+    PlanThread, ProjectGroup, QuickCommand, RepoWorktreePlan, RoleSoulItemDto, SavedSessionTabs,
+    SavedTabDescriptor, Session, SessionStatus, SettingsCategory, StreamEvent, SubRepoSpec,
+    TeamTemplateDto, TriggerDto, TurnEvent, WorktreeBranchMode, WorktreeProgressEvent,
+    WorktreeRepoRow, WriteLease, add_diff_line_comment, format_diff_review_markdown,
+    group_diff_comments_by_file, remove_diff_line_comment, sort_members_for_display,
 };
 use crate::terminal::{
     TerminalAttachment, TerminalAttachmentKind, TerminalLinkTarget, TerminalSession, TerminalView,
@@ -822,6 +823,8 @@ pub enum ModalState {
         repo_root: String,
         name_input: Entity<TextField>,
         mode: String,
+        template_id: String,
+        templates: Vec<TeamTemplateDto>,
         driver: String,
         model_input: Entity<TextField>,
         sub_repos: Vec<SubRepoSelection>,
@@ -875,6 +878,15 @@ pub enum ModalState {
         model_input: Entity<TextField>,
         workspace_mode: String,
         ext_path_input: Entity<TextField>,
+        primary_repo: String,
+        remote_peer: String,
+        peers: Vec<PeerDto>,
+        sub_repos: Vec<String>,
+    },
+    ArchiveSession {
+        session_id: String,
+        session_name: String,
+        note_input: Entity<TextField>,
     },
     RenameWorker {
         old_name: String,
@@ -1020,9 +1032,30 @@ pub struct WorkspaceApp {
     pub post_lock_input: Entity<TextField>,
     pub post_title_input: Entity<TextField>,
     pub post_body_input: Entity<TextField>,
+    pub post_ask_input: Entity<TextField>,
+    pub post_options_input: Entity<TextField>,
     pub plan_title_input: Entity<TextField>,
     pub plan_line_input: Entity<TextField>,
     pub answering_decision_seqs: HashSet<i32>,
+
+    // Right inspector Board & PLAN control center (Memory & SOUL / Triggers / Multi-repo lock / DAG)
+    pub board_memory_drawer_open: bool,
+    pub board_triggers_drawer_open: bool,
+    pub memory_doc: Option<MemoryDocDto>,
+    pub role_souls: Vec<RoleSoulItemDto>,
+    pub memory_append_input: Entity<TextField>,
+    pub session_triggers: Vec<TriggerDto>,
+    pub trigger_kind: String,
+    pub trigger_expr_input: Entity<TextField>,
+    pub trigger_wake_member: String,
+    pub trigger_prompt_input: Entity<TextField>,
+    pub selected_lock_repo: String,
+    pub plan_add_thread_open: bool,
+    pub plan_thread_id_input: Entity<TextField>,
+    pub plan_thread_name_input: Entity<TextField>,
+    pub plan_thread_owner_input: Entity<TextField>,
+    pub plan_thread_deps_input: Entity<TextField>,
+    pub plan_thread_deliverable_input: Entity<TextField>,
 
     // Git Diff line-level review comments (#6.5)
     pub diff_comments: Vec<DiffLineComment>,
@@ -1108,8 +1141,32 @@ impl WorkspaceApp {
         let post_title_input = cx.new(|cx| TextField::new("帖子标题 (可选)", palette, cx));
         let post_body_input =
             cx.new(|cx| TextField::new("以 @human 插话发言，Enter 直接发送...", palette, cx));
+        let post_ask_input = cx.new(|cx| TextField::new("决策问题 (Ask，选填)", palette, cx));
+        let post_options_input = cx.new(|cx| {
+            TextField::new(
+                "候选选项（逗号或 | 分隔，末尾加 * 标为推荐，如 方案A*, 方案B）",
+                palette,
+                cx,
+            )
+        });
         let plan_title_input = cx.new(|cx| TextField::new("输入全局主目标标题", palette, cx));
         let plan_line_input = cx.new(|cx| TextField::new("输入阶段目标与当前策略说明", palette, cx));
+        let memory_append_input = cx.new(|cx| {
+            TextField::new("快速记入一条项目经验/结论，Enter 追加...", palette, cx)
+        });
+        let trigger_expr_input = cx.new(|cx| {
+            TextField::new("条件命令 (test -f ready.flag) 或 Cron (@every 5m)", palette, cx)
+        });
+        let trigger_prompt_input =
+            cx.new(|cx| TextField::new("触发后唤醒提示词 (可选)", palette, cx));
+        let plan_thread_id_input = cx.new(|cx| TextField::new("线程 ID (如 t4，留空自动)", palette, cx));
+        let plan_thread_name_input = cx.new(|cx| TextField::new("线程名称 (必填)", palette, cx));
+        let plan_thread_owner_input =
+            cx.new(|cx| TextField::new("负责人 @owner (可选)", palette, cx));
+        let plan_thread_deps_input =
+            cx.new(|cx| TextField::new("前置依赖 deps (逗号分隔，如 t1,t2)", palette, cx));
+        let plan_thread_deliverable_input =
+            cx.new(|cx| TextField::new("交付物说明 (可选)", palette, cx));
         let diff_comment_input = cx.new(|cx| {
             TextField::new("输入行级审阅意见，Enter 添加，Esc 取消...", palette, cx)
                 .with_borderless()
@@ -1121,6 +1178,37 @@ impl WorkspaceApp {
                 this.submit_board_post(cx);
             }
         })
+        .detach();
+
+        cx.subscribe(&memory_append_input, |this, _, ev: &TextFieldEvent, cx| {
+            if matches!(ev, TextFieldEvent::Submit(_)) {
+                this.append_quick_memory_note(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&post_options_input, |_, _, ev: &TextFieldEvent, cx| {
+            if matches!(ev, TextFieldEvent::Changed(_)) {
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe(&trigger_prompt_input, |this, _, ev: &TextFieldEvent, cx| {
+            if matches!(ev, TextFieldEvent::Submit(_)) {
+                this.submit_new_trigger(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(
+            &plan_thread_deliverable_input,
+            |this, _, ev: &TextFieldEvent, cx| {
+                if matches!(ev, TextFieldEvent::Submit(_)) {
+                    this.add_plan_thread_from_form(cx);
+                }
+            },
+        )
         .detach();
 
         cx.subscribe(&diff_comment_input, |this, _, ev: &TextFieldEvent, cx| match ev {
@@ -1365,9 +1453,28 @@ impl WorkspaceApp {
             post_lock_input,
             post_title_input,
             post_body_input,
+            post_ask_input,
+            post_options_input,
             plan_title_input,
             plan_line_input,
             answering_decision_seqs: HashSet::new(),
+            board_memory_drawer_open: false,
+            board_triggers_drawer_open: false,
+            memory_doc: None,
+            role_souls: Vec::new(),
+            memory_append_input,
+            session_triggers: Vec::new(),
+            trigger_kind: "condition".to_string(),
+            trigger_expr_input,
+            trigger_wake_member: "coord".to_string(),
+            trigger_prompt_input,
+            selected_lock_repo: String::new(),
+            plan_add_thread_open: false,
+            plan_thread_id_input,
+            plan_thread_name_input,
+            plan_thread_owner_input,
+            plan_thread_deps_input,
+            plan_thread_deliverable_input,
             diff_comments: Vec::new(),
             diff_comment_next_id: 1,
             active_diff_comment_anchor: None,
@@ -1483,8 +1590,18 @@ impl WorkspaceApp {
             &self.post_lock_input,
             &self.post_title_input,
             &self.post_body_input,
+            &self.post_ask_input,
+            &self.post_options_input,
             &self.plan_title_input,
             &self.plan_line_input,
+            &self.memory_append_input,
+            &self.trigger_expr_input,
+            &self.trigger_prompt_input,
+            &self.plan_thread_id_input,
+            &self.plan_thread_name_input,
+            &self.plan_thread_owner_input,
+            &self.plan_thread_deps_input,
+            &self.plan_thread_deliverable_input,
             &self.diff_comment_input,
         ] {
             field.update(cx, |f, cx| {
@@ -1731,6 +1848,10 @@ impl WorkspaceApp {
             self.session_status = None;
             self.board_posts.clear();
             self.turn_events.clear();
+            self.session_triggers.clear();
+            self.memory_doc = None;
+            self.role_souls.clear();
+            self.selected_lock_repo.clear();
             self.refresh_git_context_now(cx);
             return;
         }
@@ -1769,6 +1890,12 @@ impl WorkspaceApp {
             .turn_events(&self.active_session_id, &self.active_member_name, 120)
         {
             self.turn_events = evs;
+        }
+        if let Ok(trigs) = self.daemon.list_triggers(&self.active_session_id) {
+            self.session_triggers = trigs;
+        }
+        if self.board_memory_drawer_open {
+            self.refresh_memory_and_souls_quiet();
         }
 
         self.reconcile_activity_and_notifications(cx);
@@ -2248,6 +2375,11 @@ impl WorkspaceApp {
         self.active_diff_comment_anchor = None;
         self.diff_review_target.clear();
         self.answering_decision_seqs.clear();
+        self.selected_lock_repo.clear();
+        self.session_triggers.clear();
+        self.memory_doc = None;
+        self.role_souls.clear();
+        self.plan_add_thread_open = false;
         self.diff_comment_input.update(cx, |f, cx| f.clear(cx));
     }
 
@@ -2599,6 +2731,11 @@ impl WorkspaceApp {
                 self.refresh_git_context_now(cx);
             } else if tab == RightInspectorTab::AgentHistory {
                 self.refresh_agent_history_async(cx);
+            } else if tab == RightInspectorTab::BoardPlan {
+                self.refresh_session_triggers(cx);
+                if self.board_memory_drawer_open {
+                    self.refresh_memory_and_souls(cx);
+                }
             }
         }
         self.save_prefs();
@@ -7447,10 +7584,27 @@ impl WorkspaceApp {
             self.set_toast("请先选择或创建 Hive Session", true, cx);
             return;
         }
-        let body = self.post_body_input.read(cx).text().trim().to_string();
-        if body.is_empty() {
+        let is_decision_type =
+            self.post_type.eq_ignore_ascii_case("QUESTION")
+                || self.post_type.eq_ignore_ascii_case("DECISION");
+        let ask = if is_decision_type {
+            self.post_ask_input.read(cx).text().trim().to_string()
+        } else {
+            String::new()
+        };
+        let options = if is_decision_type {
+            parse_decision_options_input(self.post_options_input.read(cx).text())
+        } else {
+            Vec::new()
+        };
+        let raw_body = self.post_body_input.read(cx).text().trim().to_string();
+        let body = if !raw_body.is_empty() {
+            raw_body
+        } else if !ask.is_empty() {
+            ask.clone()
+        } else {
             return;
-        }
+        };
         let mentions: Vec<String> = self
             .post_mentions_input
             .read(cx)
@@ -7470,7 +7624,8 @@ impl WorkspaceApp {
             .to_string();
 
         let silent = self.post_silent || self.post_type.eq_ignore_ascii_case("PROGRESS");
-        match self.daemon.post_board_ext(
+        let has_decision_card = !ask.is_empty() || !options.is_empty();
+        match self.daemon.post_board_full(
             &self.active_session_id,
             &self.post_type,
             mentions,
@@ -7478,15 +7633,22 @@ impl WorkspaceApp {
             &body,
             &lock_to,
             silent,
+            &ask,
+            &options,
+            "",
         ) {
             Ok(_) => {
                 self.post_body_input.update(cx, |f, cx| f.clear(cx));
                 self.post_title_input.update(cx, |f, cx| f.clear(cx));
                 self.post_lock_input.update(cx, |f, cx| f.clear(cx));
+                self.post_ask_input.update(cx, |f, cx| f.clear(cx));
+                self.post_options_input.update(cx, |f, cx| f.clear(cx));
                 self.post_silent = false;
                 self.refresh_active_data(false, cx);
                 self.set_toast(
-                    if silent {
+                    if has_decision_card {
+                        "已发起决策卡并通知相关角色"
+                    } else if silent {
                         "已发送静默留言（不触发唤醒）"
                     } else {
                         "已发送 @human 留言并通知相关角色"
@@ -7738,19 +7900,366 @@ impl WorkspaceApp {
     }
 
     pub fn transfer_lock_to(&mut self, member: &str, cx: &mut Context<Self>) {
+        self.transfer_repo_lock_to("", member, cx);
+    }
+
+    pub fn transfer_repo_lock_to(&mut self, repo_root: &str, member: &str, cx: &mut Context<Self>) {
         if self.active_session_id.is_empty() {
             return;
         }
-        match self.daemon.transfer_lock(
+        let repo = repo_root.trim();
+        match self.daemon.transfer_repo_lock(
             &self.active_session_id,
+            repo,
             member,
             "Hive Desktop 手动移交写锁",
         ) {
             Ok(_) => {
                 self.refresh_active_data(false, cx);
-                self.set_toast(format!("代码写锁已移交至 @{member}"), false, cx);
+                let msg = if repo.is_empty() {
+                    format!("代码写锁已移交至 @{member}")
+                } else {
+                    let short = Path::new(repo)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| repo.to_string());
+                    format!("子仓 [{short}] 写锁已移交至 @{member}")
+                };
+                self.set_toast(msg, false, cx);
             }
             Err(err) => self.set_toast(format!("移交写锁失败: {err}"), true, cx),
+        }
+    }
+
+    pub fn complete_plan_thread(
+        &mut self,
+        thread_id: &str,
+        thread_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_session_id.is_empty() {
+            self.set_toast("请先选择或创建 Hive Session", true, cx);
+            return;
+        }
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return;
+        }
+        let title = if thread_name.trim().is_empty() {
+            format!("完成 DAG 线程 {tid}")
+        } else {
+            format!("完成 DAG 线程 {tid}：{}", thread_name.trim())
+        };
+        let body = format!("在桌面看板中一键标记 PLAN 线程 `{tid}` 完成并触发下游依赖解锁。");
+        match self.daemon.post_board_full(
+            &self.active_session_id,
+            "PROGRESS",
+            Vec::new(),
+            &title,
+            &body,
+            "",
+            true,
+            "",
+            &[],
+            tid,
+        ) {
+            Ok(_) => {
+                self.refresh_active_data(false, cx);
+                self.set_toast(format!("已完成线程 {tid} 并自动解锁下游 DAG 依赖"), false, cx);
+            }
+            Err(err) => self.set_toast(format!("完成线程失败: {err}"), true, cx),
+        }
+    }
+
+    pub fn add_plan_thread_from_form(&mut self, cx: &mut Context<Self>) {
+        let Some(st) = &self.session_status else {
+            self.set_toast("请先选择或创建 Hive Session", true, cx);
+            return;
+        };
+        let existing = st.session.parsed_plan();
+        let id_raw = self.plan_thread_id_input.read(cx).text().to_string();
+        let name_raw = self.plan_thread_name_input.read(cx).text().to_string();
+        let owner_raw = self.plan_thread_owner_input.read(cx).text().to_string();
+        let deps_raw = self.plan_thread_deps_input.read(cx).text().to_string();
+        let deliverable_raw = self
+            .plan_thread_deliverable_input
+            .read(cx)
+            .text()
+            .to_string();
+
+        let new_thread = match build_plan_thread_from_form(
+            &existing.threads,
+            &id_raw,
+            &name_raw,
+            &owner_raw,
+            &deps_raw,
+            &deliverable_raw,
+        ) {
+            Ok(th) => th,
+            Err(msg) => {
+                self.set_toast(msg, true, cx);
+                return;
+            }
+        };
+        let created_id = new_thread.id.clone();
+        let mut threads = existing.threads;
+        threads.push(new_thread);
+
+        let title_in = self.plan_title_input.read(cx).text().trim().to_string();
+        let line_in = self.plan_line_input.read(cx).text().trim().to_string();
+        let goal_title = if !title_in.is_empty() {
+            title_in
+        } else {
+            existing.goal_title
+        };
+        let goal_line = if !line_in.is_empty() {
+            line_in
+        } else {
+            existing.goal_line
+        };
+
+        match self.daemon.update_plan(
+            &self.active_session_id,
+            &goal_title,
+            &goal_line,
+            existing.tasks,
+            threads,
+        ) {
+            Ok(_) => {
+                self.plan_thread_id_input.update(cx, |f, cx| f.clear(cx));
+                self.plan_thread_name_input.update(cx, |f, cx| f.clear(cx));
+                self.plan_thread_owner_input.update(cx, |f, cx| f.clear(cx));
+                self.plan_thread_deps_input.update(cx, |f, cx| f.clear(cx));
+                self.plan_thread_deliverable_input
+                    .update(cx, |f, cx| f.clear(cx));
+                self.plan_add_thread_open = false;
+                self.refresh_active_data(false, cx);
+                self.set_toast(format!("已添加 DAG 线程 {created_id} 并保存 PLAN"), false, cx);
+            }
+            Err(err) => self.set_toast(format!("添加 DAG 线程失败: {err}"), true, cx),
+        }
+    }
+
+    pub fn active_memory_repo_root(&self) -> String {
+        if let Some(sess) = self.active_session() {
+            if !sess.repo_root.trim().is_empty() {
+                return sess.repo_root.clone();
+            }
+        }
+        self.current_work_dir()
+    }
+
+    pub fn refresh_memory_and_souls_quiet(&mut self) {
+        let sid = self.active_session_id.clone();
+        let repo = self.active_memory_repo_root();
+        if sid.is_empty() && repo.trim().is_empty() {
+            self.memory_doc = None;
+            self.role_souls.clear();
+            return;
+        }
+        if let Ok(doc) = self.daemon.read_memory(&sid, &repo) {
+            self.memory_doc = Some(doc);
+        } else if !repo.trim().is_empty() {
+            let mem_path = Path::new(&repo).join(".hive").join("MEMORY.md");
+            if let Ok(content) = std::fs::read_to_string(&mem_path) {
+                let byte_size = content.len();
+                self.memory_doc = Some(MemoryDocDto {
+                    version: 0,
+                    content,
+                    path: mem_path.to_string_lossy().to_string(),
+                    updated_at: 0,
+                    byte_size,
+                });
+            }
+        }
+        if let Ok(souls) = self.daemon.list_role_souls(&sid, &repo) {
+            self.role_souls = souls;
+        }
+    }
+
+    pub fn refresh_memory_and_souls(&mut self, cx: &mut Context<Self>) {
+        self.refresh_memory_and_souls_quiet();
+        cx.notify();
+    }
+
+    pub fn append_quick_memory_note(&mut self, cx: &mut Context<Self>) {
+        let summary = self.memory_append_input.read(cx).text().trim().to_string();
+        if summary.is_empty() {
+            self.set_toast("请先输入要记入项目记忆的经验内容", true, cx);
+            return;
+        }
+        let sid = self.active_session_id.clone();
+        let repo = self.active_memory_repo_root();
+        if sid.is_empty() && repo.trim().is_empty() {
+            self.set_toast("当前未绑定项目目录，无法写入记忆", true, cx);
+            return;
+        }
+        match self
+            .daemon
+            .write_memory_append(&sid, &repo, "人工经验沉淀", &summary)
+        {
+            Ok(doc) => {
+                let ver = doc.version;
+                self.memory_doc = Some(doc);
+                self.memory_append_input.update(cx, |f, cx| f.clear(cx));
+                self.set_toast(format!("已追加至 .hive/MEMORY.md (v{ver})"), false, cx);
+            }
+            Err(err) => self.set_toast(format!("写入项目记忆失败: {err}"), true, cx),
+        }
+    }
+
+    pub fn open_memory_file_in_editor(&mut self, cx: &mut Context<Self>) {
+        let repo = self.active_memory_repo_root();
+        if repo.trim().is_empty() {
+            self.set_toast("当前未绑定项目目录，无法打开 MEMORY.md", true, cx);
+            return;
+        }
+        let sid = self.active_session_id.clone();
+        let mem_path = Path::new(&repo).join(".hive").join("MEMORY.md");
+        if !mem_path.is_file() {
+            let tpl = default_memory_template(&repo);
+            if let Ok(doc) = self.daemon.write_memory_set(&sid, &repo, &tpl, 0) {
+                self.memory_doc = Some(doc);
+            } else {
+                let hive_dir = Path::new(&repo).join(".hive");
+                if let Err(err) = std::fs::create_dir_all(&hive_dir)
+                    .and_then(|_| std::fs::write(&mem_path, &tpl))
+                {
+                    self.set_toast(format!("初始化 MEMORY.md 失败: {err}"), true, cx);
+                    return;
+                }
+            }
+        }
+        self.refresh_memory_and_souls_quiet();
+        self.open_file_tab(repo, ".hive/MEMORY.md".to_string(), cx);
+    }
+
+    pub fn open_role_soul_in_editor(
+        &mut self,
+        member_name: &str,
+        member_role: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let repo = self.active_memory_repo_root();
+        if repo.trim().is_empty() {
+            self.set_toast("当前未绑定项目目录，无法打开角色 SOUL", true, cx);
+            return;
+        }
+        let clean_name = member_name
+            .trim()
+            .trim_start_matches('@')
+            .replace(['/', '\\'], "")
+            .replace("..", "");
+        if clean_name.is_empty() {
+            return;
+        }
+        let sid = self.active_session_id.clone();
+        let rel_path = format!(".hive/roles/{clean_name}.md");
+        let abs_path = Path::new(&repo).join(&rel_path);
+        let exists_via_rpc = self
+            .daemon
+            .read_role_soul(&sid, &repo, &clean_name)
+            .map(|r| r.exists && !r.content.trim().is_empty())
+            .unwrap_or(false);
+        if !abs_path.is_file() && !exists_via_rpc {
+            let tpl = default_role_soul_template(&clean_name, member_role);
+            if let Err(rpc_err) = self.daemon.write_role_soul(&sid, &repo, &clean_name, &tpl) {
+                let roles_dir = Path::new(&repo).join(".hive").join("roles");
+                if let Err(fs_err) = std::fs::create_dir_all(&roles_dir)
+                    .and_then(|_| std::fs::write(&abs_path, &tpl))
+                {
+                    self.set_toast(
+                        format!("初始化角色 SOUL 失败: {rpc_err} / {fs_err}"),
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+            }
+        }
+        self.refresh_memory_and_souls_quiet();
+        self.open_file_tab(repo, rel_path, cx);
+    }
+
+    pub fn active_trigger_count(&self) -> usize {
+        self.session_triggers
+            .iter()
+            .filter(|t| t.status.trim().eq_ignore_ascii_case("active"))
+            .count()
+    }
+
+    pub fn refresh_session_triggers(&mut self, cx: &mut Context<Self>) {
+        if self.active_session_id.is_empty() {
+            self.session_triggers.clear();
+            cx.notify();
+            return;
+        }
+        if let Ok(trigs) = self.daemon.list_triggers(&self.active_session_id) {
+            self.session_triggers = trigs;
+        }
+        cx.notify();
+    }
+
+    pub fn submit_new_trigger(&mut self, cx: &mut Context<Self>) {
+        if self.active_session_id.is_empty() {
+            self.set_toast("请先选择或创建 Hive Session", true, cx);
+            return;
+        }
+        let expr = self.trigger_expr_input.read(cx).text().trim().to_string();
+        if expr.is_empty() {
+            self.set_toast("请输入条件命令或 Cron 表达式", true, cx);
+            return;
+        }
+        let kind = if self.trigger_kind.eq_ignore_ascii_case("cron") {
+            "cron"
+        } else {
+            "condition"
+        };
+        let wake = {
+            let w = self.trigger_wake_member.trim().trim_start_matches('@');
+            if w.is_empty() { "coord" } else { w }.to_string()
+        };
+        let prompt = self.trigger_prompt_input.read(cx).text().trim().to_string();
+        let short_name: String = expr.chars().take(28).collect();
+        let max_runs = if kind == "condition" { 1 } else { 0 };
+        match self.daemon.add_trigger(
+            &self.active_session_id,
+            kind,
+            &short_name,
+            &expr,
+            15,
+            3600,
+            &wake,
+            &prompt,
+            max_runs,
+        ) {
+            Ok(created) => {
+                self.trigger_expr_input.update(cx, |f, cx| f.clear(cx));
+                self.trigger_prompt_input.update(cx, |f, cx| f.clear(cx));
+                self.refresh_session_triggers(cx);
+                self.set_toast(
+                    format!("已创建{}触发器 ({})", if kind == "cron" { "定时" } else { "条件" }, created.id),
+                    false,
+                    cx,
+                );
+            }
+            Err(err) => self.set_toast(format!("创建触发器失败: {err}"), true, cx),
+        }
+    }
+
+    pub fn cancel_session_trigger(&mut self, trigger_id: &str, cx: &mut Context<Self>) {
+        if self.active_session_id.is_empty() || trigger_id.trim().is_empty() {
+            return;
+        }
+        match self
+            .daemon
+            .cancel_trigger(&self.active_session_id, trigger_id)
+        {
+            Ok(_) => {
+                self.refresh_session_triggers(cx);
+                self.set_toast(format!("已取消触发器 {trigger_id}"), false, cx);
+            }
+            Err(err) => self.set_toast(format!("取消触发器失败: {err}"), true, cx),
         }
     }
 
@@ -8660,6 +9169,86 @@ impl WorkspaceApp {
         );
     }
 
+    pub fn open_archive_session_modal(
+        &mut self,
+        session_id: String,
+        session_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if session_id.trim().is_empty() {
+            self.set_toast("请先选择一个要归档的 Hive Session", true, cx);
+            return;
+        }
+        let p = self.palette;
+        let note_input = cx.new(|cx| {
+            TextField::new(
+                "留空则自动汇总里程碑，或手写关键踩坑/结论记入 .hive/MEMORY.md",
+                p,
+                cx,
+            )
+        });
+        let sid_sub = session_id.clone();
+        let sname_sub = session_name.clone();
+        cx.subscribe_in(&note_input, window, move |this, _, ev: &TextFieldEvent, _, cx| {
+            match ev {
+                TextFieldEvent::Submit(raw) => {
+                    this.submit_archive_session(
+                        sid_sub.clone(),
+                        sname_sub.clone(),
+                        raw.trim().to_string(),
+                        cx,
+                    );
+                }
+                TextFieldEvent::Escape => this.close_modal(cx),
+                _ => {}
+            }
+        })
+        .detach();
+        let fh = note_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        self.open_modal(
+            ModalState::ArchiveSession {
+                session_id,
+                session_name,
+                note_input,
+            },
+            cx,
+        );
+    }
+
+    pub fn submit_archive_session(
+        &mut self,
+        session_id: String,
+        session_name: String,
+        memory_note: String,
+        cx: &mut Context<Self>,
+    ) {
+        match self
+            .daemon
+            .archive_session_with_note(&session_id, &memory_note)
+        {
+            Ok(_) => {
+                self.close_modal(cx);
+                self.refresh_active_data(false, cx);
+                self.refresh_memory_and_souls_quiet();
+                let label = if session_name.trim().is_empty() {
+                    session_id
+                } else {
+                    session_name
+                };
+                self.set_toast(
+                    format!("已归档会话「{label}」并沉淀记忆至 .hive/MEMORY.md"),
+                    false,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.set_toast(format!("归档会话失败: {err}"), true, cx);
+            }
+        }
+    }
+
     pub fn open_confirm_remove_member_modal(
         &mut self,
         session_id: String,
@@ -8841,6 +9430,9 @@ impl WorkspaceApp {
                 Vec::new()
             }
         };
+        let templates = merge_team_templates_with_fallbacks(
+            self.daemon.list_templates().unwrap_or_default(),
+        );
         let fh = name_input.read(cx).focus_handle(cx);
         window.focus(&fh, cx);
         self.open_modal(
@@ -8848,6 +9440,8 @@ impl WorkspaceApp {
                 repo_root,
                 name_input,
                 mode: "solo".to_string(),
+                template_id: String::new(),
+                templates,
                 driver: default_driver,
                 model_input,
                 sub_repos,
@@ -8868,6 +9462,30 @@ impl WorkspaceApp {
         let name_input = cx.new(|cx| TextField::new("角色名 (如 gpt / verifier)", p, cx));
         let model_input = cx.new(|cx| TextField::new("模型 (留空默认)", p, cx));
         let ext_path_input = cx.new(|cx| TextField::new("仅 external 模式需填外部路径", p, cx));
+        let peers = self.daemon.list_peers().unwrap_or_default();
+        let sub_repos: Vec<String> = self
+            .active_session()
+            .map(|sess| {
+                let mut names: Vec<String> = sess
+                    .valid_sub_repos()
+                    .into_iter()
+                    .map(|sr| {
+                        if !sr.name.trim().is_empty() {
+                            sr.name.trim().to_string()
+                        } else {
+                            Path::new(sr.path.trim())
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| sr.path.trim().to_string())
+                        }
+                    })
+                    .filter(|n| !n.is_empty())
+                    .collect();
+                names.sort();
+                names.dedup();
+                names
+            })
+            .unwrap_or_default();
         let fh = name_input.read(cx).focus_handle(cx);
         window.focus(&fh, cx);
         self.open_modal(
@@ -8878,6 +9496,10 @@ impl WorkspaceApp {
                 model_input,
                 workspace_mode: "inherit".to_string(),
                 ext_path_input,
+                primary_repo: String::new(),
+                remote_peer: String::new(),
+                peers,
+                sub_repos,
             },
             cx,
         );
@@ -8920,8 +9542,19 @@ impl WorkspaceApp {
             &self.post_lock_input,
             &self.post_title_input,
             &self.post_body_input,
+            &self.post_ask_input,
+            &self.post_options_input,
             &self.plan_title_input,
             &self.plan_line_input,
+            &self.memory_append_input,
+            &self.trigger_expr_input,
+            &self.trigger_prompt_input,
+            &self.plan_thread_id_input,
+            &self.plan_thread_name_input,
+            &self.plan_thread_owner_input,
+            &self.plan_thread_deps_input,
+            &self.plan_thread_deliverable_input,
+            &self.diff_comment_input,
             &self.find_query_input,
         ];
         if inputs
@@ -10837,6 +11470,152 @@ pub fn resolve_board_post_title(raw_title: &str, body: &str, post_type: &str) ->
     }
 }
 
+/// Parses comma / pipe / newline-separated decision option strings into structured `DecisionOption` items.
+/// Supports marking recommended options via trailing `*`/`＊` or `(推荐)`/`（推荐）`/`[推荐]`/`【推荐】`/`(recommended)`.
+pub fn parse_decision_options_input(raw: &str) -> Vec<DecisionOption> {
+    let mut out = Vec::new();
+    for segment in raw.split([',', '，', '|', '｜', '\n']) {
+        let mut s = segment.trim().to_string();
+        if s.is_empty() {
+            continue;
+        }
+        let mut recommended = false;
+        loop {
+            let trimmed = s.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let stripped = if let Some(prefix) = trimmed.strip_suffix('*') {
+                Some(prefix)
+            } else if let Some(prefix) = trimmed.strip_suffix('＊') {
+                Some(prefix)
+            } else if let Some(prefix) = trimmed.strip_suffix("(推荐)") {
+                Some(prefix)
+            } else if let Some(prefix) = trimmed.strip_suffix("（推荐）") {
+                Some(prefix)
+            } else if let Some(prefix) = trimmed.strip_suffix("[推荐]") {
+                Some(prefix)
+            } else if let Some(prefix) = trimmed.strip_suffix("【推荐】") {
+                Some(prefix)
+            } else if lower.ends_with("(recommended)") {
+                Some(&trimmed[..trimmed.len() - "(recommended)".len()])
+            } else if lower.ends_with("（recommended）") {
+                Some(&trimmed[..trimmed.len() - "（recommended）".len()])
+            } else {
+                None
+            };
+            if let Some(prefix) = stripped {
+                recommended = true;
+                s = prefix.trim().to_string();
+            } else {
+                s = trimmed.to_string();
+                break;
+            }
+        }
+        if s.is_empty() {
+            continue;
+        }
+        let idx = out.len() + 1;
+        out.push(DecisionOption {
+            id: format!("opt_{idx}"),
+            label: s,
+            description: String::new(),
+            recommended,
+        });
+    }
+    out
+}
+
+/// Assembles and validates a new `PlanThread` from the right-inspector DAG form inputs.
+pub fn build_plan_thread_from_form(
+    existing: &[PlanThread],
+    id_raw: &str,
+    name_raw: &str,
+    owner_raw: &str,
+    deps_raw: &str,
+    deliverable_raw: &str,
+) -> Result<PlanThread, String> {
+    let name = name_raw.trim().to_string();
+    if name.is_empty() {
+        return Err("请输入 DAG 线程名称".to_string());
+    }
+    let existing_ids: HashSet<String> = existing
+        .iter()
+        .map(|t| t.id.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let id = {
+        let manual = id_raw.trim().to_string();
+        if manual.is_empty() {
+            let mut n = existing.len() + 1;
+            loop {
+                let cand = format!("t{n}");
+                if !existing_ids.contains(&cand) {
+                    break cand;
+                }
+                n += 1;
+            }
+        } else {
+            if existing_ids.contains(&manual.to_ascii_lowercase()) {
+                return Err(format!("线程 ID `{manual}` 已存在，请更换其他 ID"));
+            }
+            manual
+        }
+    };
+    let owner = owner_raw.trim().trim_start_matches('@').to_string();
+    let mut deps: Vec<String> = Vec::new();
+    for part in deps_raw.split([',', '，', ' ']) {
+        let d = part.trim();
+        if d.is_empty() || d.eq_ignore_ascii_case(&id) {
+            continue;
+        }
+        if !deps.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+            deps.push(d.to_string());
+        }
+    }
+    let deliverable = deliverable_raw.trim().to_string();
+    Ok(PlanThread {
+        id,
+        name,
+        owner,
+        status: "pending".to_string(),
+        summary: String::new(),
+        deps,
+        deliverable,
+        commit_sha: String::new(),
+        post_seq: 0,
+    })
+}
+
+/// Returns daemon templates if available, falling back to the 3 offline built-in templates when empty.
+pub fn merge_team_templates_with_fallbacks(remote: Vec<TeamTemplateDto>) -> Vec<TeamTemplateDto> {
+    if !remote.is_empty() {
+        return remote;
+    }
+    TeamTemplateDto::builtin_fallbacks()
+}
+
+pub fn default_memory_template(repo_root: &str) -> String {
+    let proj = Path::new(repo_root.trim())
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "项目".to_string());
+    format!(
+        "# {proj} 项目长期记忆 (MEMORY.md)\n\n## 关键架构约定与历史踩坑\n- 在此记录跨会话复用的构建命令、接口契约、常见坑位与设计裁决。\n"
+    )
+}
+
+pub fn default_role_soul_template(member_name: &str, member_role: &str) -> String {
+    let role_desc = match member_role.trim().to_ascii_lowercase().as_str() {
+        "coordinator" => "协作总控官 (coordinator)",
+        "verifier" => "独立审校官 (verifier)",
+        "monitor" => "巡检观察员 (monitor)",
+        _ => "研发执行官 (worker)",
+    };
+    format!(
+        "# 角色灵魂：@{member_name} ({role_desc})\n\n## 核心职责\n- 明确本角色在项目中的主责模块、交付标准与质量门禁。\n\n## 行为红线\n- 严禁越权修改未分配范围的文件；所有结论须附真实命令与可复现证据。\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11820,5 +12599,96 @@ mod tests {
         assert!(errs.is_empty());
         assert!(!child_wt.exists());
         assert!(child_main.exists());
+    }
+
+    #[test]
+    fn test_parse_decision_options_input_markers_and_delimiters() {
+        let opts = parse_decision_options_input("方案A*, 方案B | 方案C(推荐)，方案D（推荐）");
+        assert_eq!(opts.len(), 4);
+        assert_eq!(opts[0].id, "opt_1");
+        assert_eq!(opts[0].label, "方案A");
+        assert!(opts[0].recommended);
+
+        assert_eq!(opts[1].id, "opt_2");
+        assert_eq!(opts[1].label, "方案B");
+        assert!(!opts[1].recommended);
+
+        assert_eq!(opts[2].id, "opt_3");
+        assert_eq!(opts[2].label, "方案C");
+        assert!(opts[2].recommended);
+
+        assert_eq!(opts[3].id, "opt_4");
+        assert_eq!(opts[3].label, "方案D");
+        assert!(opts[3].recommended);
+
+        // Handles combined markers, English marker, fullwidth star, and blank entries cleanly.
+        let opts2 = parse_decision_options_input(" , 灰度发布(Recommended)* | 全量发布＊ | ");
+        assert_eq!(opts2.len(), 2);
+        assert_eq!(opts2[0].label, "灰度发布");
+        assert!(opts2[0].recommended);
+        assert_eq!(opts2[1].label, "全量发布");
+        assert!(opts2[1].recommended);
+
+        assert!(parse_decision_options_input("   , | \n ").is_empty());
+    }
+
+    #[test]
+    fn test_build_plan_thread_from_form_validation_and_deps_parsing() {
+        let existing = vec![
+            PlanThread {
+                id: "t1".into(),
+                name: "底座接口".into(),
+                status: "done".into(),
+                ..Default::default()
+            },
+            PlanThread {
+                id: "t2".into(),
+                name: "鉴权中间件".into(),
+                status: "in_progress".into(),
+                ..Default::default()
+            },
+        ];
+
+        // Blank name rejected
+        assert!(build_plan_thread_from_form(&existing, "", "   ", "coder", "", "").is_err());
+
+        // Duplicate manual ID rejected (case-insensitive)
+        assert!(build_plan_thread_from_form(&existing, "T1", "重复", "coder", "", "").is_err());
+
+        // Auto ID generation + @owner trim + deps dedup & self-filter
+        let th = build_plan_thread_from_form(
+            &existing,
+            "",
+            "前端联调",
+            " @frontend ",
+            "t1, t2，t1 t3",
+            "完成 UI 联调与单测",
+        )
+        .unwrap();
+        assert_eq!(th.id, "t3");
+        assert_eq!(th.name, "前端联调");
+        assert_eq!(th.owner, "frontend");
+        assert_eq!(th.status, "pending");
+        assert_eq!(th.deps, vec!["t1", "t2"]);
+        assert_eq!(th.deliverable, "完成 UI 联调与单测");
+    }
+
+    #[test]
+    fn test_merge_team_templates_with_fallbacks() {
+        let fallback = merge_team_templates_with_fallbacks(Vec::new());
+        assert_eq!(fallback.len(), 3);
+        assert!(fallback.iter().any(|t| t.id == "fullstack-redblue"));
+        assert!(fallback.iter().any(|t| t.id == "writing-editorial"));
+        assert!(fallback.iter().any(|t| t.id == "research-synthesis"));
+
+        let custom = vec![TeamTemplateDto {
+            id: "my-custom".into(),
+            name: "自定义组".into(),
+            mode: "team".into(),
+            ..Default::default()
+        }];
+        let merged = merge_team_templates_with_fallbacks(custom);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "my-custom");
     }
 }
