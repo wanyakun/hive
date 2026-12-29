@@ -1716,7 +1716,12 @@ impl WorkspaceApp {
             None
         };
         let show_branch = !is_retired && !branch_badge.is_empty();
-        let has_secondary_line = abnormal_reason.is_some() || show_branch;
+        let repo_badge = compact_repo_basename(&member.primary_repo);
+        let peer_badge = member.remote_peer.trim().to_string();
+        let show_repo = !is_retired && !repo_badge.is_empty();
+        let show_peer = !is_retired && !peer_badge.is_empty();
+        let has_secondary_line =
+            abnormal_reason.is_some() || show_branch || show_repo || show_peer;
 
         let left_margin = if is_abnormal || is_retired {
             px(22.0)
@@ -1882,14 +1887,42 @@ impl WorkspaceApp {
                 this.child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
-                        .justify_between()
                         .gap_1()
                         .pl(px(26.0))
                         .text_size(crate::theme::ui_px(9.5))
                         .text_color(if is_abnormal { p.warning } else { p.text_muted })
                         .when_some(abnormal_reason, |el, reason| {
                             el.child(div().truncate().child(reason))
+                        })
+                        .when(show_repo, |el| {
+                            el.child(
+                                div()
+                                    .px_1()
+                                    .rounded(px(3.0))
+                                    .bg(p.info_bg)
+                                    .font_family(gpui::SharedString::from("Menlo"))
+                                    .text_size(crate::theme::ui_px(8.5))
+                                    .text_color(p.info)
+                                    .max_w(px(110.0))
+                                    .truncate()
+                                    .child(format!("[仓:{repo_badge}]")),
+                            )
+                        })
+                        .when(show_peer, |el| {
+                            el.child(
+                                div()
+                                    .px_1()
+                                    .rounded(px(3.0))
+                                    .bg(p.accent_bg)
+                                    .font_family(gpui::SharedString::from("Menlo"))
+                                    .text_size(crate::theme::ui_px(8.5))
+                                    .text_color(p.accent)
+                                    .max_w(px(110.0))
+                                    .truncate()
+                                    .child(format!("[远端:{peer_badge}]")),
+                            )
                         })
                         .when(show_branch, |el| {
                             el.child(
@@ -2967,9 +3000,30 @@ pub fn format_compact_age(ts: i64, now_ts: i64) -> String {
     }
 }
 
+/// Extracts a compact basename for member `primary_repo` sidebar badges.
+pub fn compact_repo_basename(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    Path::new(trimmed)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| trimmed.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_compact_repo_basename() {
+        assert_eq!(compact_repo_basename(""), "");
+        assert_eq!(compact_repo_basename("   "), "");
+        assert_eq!(compact_repo_basename("api-py"), "api-py");
+        assert_eq!(compact_repo_basename("/Users/dev/ws/api-py/"), "api-py");
+    }
 
     #[test]
     fn test_project_badge_letters_and_deterministic_color() {

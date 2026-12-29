@@ -65,6 +65,9 @@ pub enum PaletteAction {
     AddProjectFolder,
     NewSession,
     AddWorker,
+    ArchiveCurrentSession,
+    OpenBoardMemoryDrawer,
+    OpenBoardTriggersDrawer,
     ToggleRightPanel,
     ToggleLeftPanel,
     ToggleSplitPane,
@@ -241,8 +244,26 @@ impl WorkspaceApp {
             items.push(PaletteItem {
                 category: "动作",
                 label: "+ 添加团队角色 (Worker / Verifier)".into(),
-                detail: "支持 inherit / readonly / external / worktree".into(),
+                detail: "支持 inherit / readonly / external / worktree / 主责子仓 / 远端节点".into(),
                 action: PaletteAction::AddWorker,
+            });
+            items.push(PaletteItem {
+                category: "动作",
+                label: "归档当前会话并沉淀记忆…".into(),
+                detail: "session.archive · 自动汇总或手写沉淀至 .hive/MEMORY.md".into(),
+                action: PaletteAction::ArchiveCurrentSession,
+            });
+            items.push(PaletteItem {
+                category: "协作",
+                label: "打开项目记忆 (MEMORY.md) 与角色 SOUL".into(),
+                detail: "右栏看板抽屉 · 查看/追加 .hive/MEMORY.md 与编辑 .hive/roles/*.md".into(),
+                action: PaletteAction::OpenBoardMemoryDrawer,
+            });
+            items.push(PaletteItem {
+                category: "协作",
+                label: "打开当前会话触发器 (Triggers)".into(),
+                detail: "右栏看板抽屉 · 条件等待 / 定时 Cron 触发器管理".into(),
+                action: PaletteAction::OpenBoardTriggersDrawer,
             });
             items.push(PaletteItem {
                 category: "视图",
@@ -412,6 +433,36 @@ impl WorkspaceApp {
                 self.open_new_session_modal(root, window, cx);
             }
             PaletteAction::AddWorker => self.open_add_worker_modal(window, cx),
+            PaletteAction::ArchiveCurrentSession => {
+                if let Some(sess) = self.active_session().cloned() {
+                    let sname = if sess.name.trim().is_empty() {
+                        sess.id.clone()
+                    } else {
+                        sess.name.clone()
+                    };
+                    self.open_archive_session_modal(sess.id, sname, window, cx);
+                } else {
+                    self.set_toast("当前没有可归档的活跃 Hive Session", true, cx);
+                }
+            }
+            PaletteAction::OpenBoardMemoryDrawer => {
+                self.right_collapsed = false;
+                self.right_tab = RightInspectorTab::BoardPlan;
+                self.board_memory_drawer_open = true;
+                self.board_triggers_drawer_open = false;
+                self.refresh_memory_and_souls(cx);
+                self.save_prefs();
+                cx.notify();
+            }
+            PaletteAction::OpenBoardTriggersDrawer => {
+                self.right_collapsed = false;
+                self.right_tab = RightInspectorTab::BoardPlan;
+                self.board_triggers_drawer_open = true;
+                self.board_memory_drawer_open = false;
+                self.refresh_session_triggers(cx);
+                self.save_prefs();
+                cx.notify();
+            }
             PaletteAction::ToggleRightPanel => {
                 self.right_collapsed = !self.right_collapsed;
                 self.save_prefs();
@@ -3225,6 +3276,8 @@ impl WorkspaceApp {
                 repo_root,
                 name_input,
                 mode,
+                template_id,
+                templates,
                 driver,
                 model_input,
                 sub_repos,
@@ -3240,6 +3293,8 @@ impl WorkspaceApp {
                 ensure_notify_on_field_change(&branch_in, cx);
                 let cur_mode = mode.clone();
                 let is_solo = cur_mode == "solo";
+                let cur_template_id = template_id.clone();
+                let tmpl_list = templates.clone();
                 let cur_driver = driver.clone();
                 let cur_model = model_in.read(cx).text().trim().to_string();
                 let cur_iso_enabled = *enable_isolation;
@@ -3251,6 +3306,71 @@ impl WorkspaceApp {
                 let selected_sub_count = sub_list.iter().filter(|s| s.selected).count();
                 let has_selected_git_sub = sub_list.iter().any(|s| s.selected && s.spec.is_git);
 
+                let mode_card = |id: &'static str,
+                                 val: &'static str,
+                                 title: &'static str,
+                                 desc: &'static str,
+                                 cur_mode: &str,
+                                 cx: &mut Context<Self>| {
+                    let act = cur_mode == val;
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .p_2()
+                        .rounded(px(7.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .bg(if act { p.accent_bg } else { p.bg_sidebar })
+                        .border_1()
+                        .border_color(if act { p.accent } else { p.border })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, _, cx| {
+                                if let Some(ModalState::NewSession {
+                                    mode,
+                                    template_id,
+                                    templates,
+                                    ..
+                                }) = &mut app.modal
+                                {
+                                    *mode = val.to_string();
+                                    if val == "solo" {
+                                        template_id.clear();
+                                    } else if !template_id.is_empty() {
+                                        let matches_mode = templates
+                                            .iter()
+                                            .find(|t| t.id == *template_id)
+                                            .map(|t| {
+                                                t.mode.trim().is_empty()
+                                                    || t.mode.eq_ignore_ascii_case(val)
+                                            })
+                                            .unwrap_or(false);
+                                        if !matches_mode {
+                                            template_id.clear();
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(crate::theme::ui_px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if act { p.accent } else { p.text_primary })
+                                .truncate()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .mt_0p5()
+                                .text_size(crate::theme::ui_px(10.0))
+                                .text_color(p.text_muted)
+                                .child(desc),
+                        )
+                };
+
                 let mut body = div()
                     .id("ns-body-scroll")
                     .flex()
@@ -3259,98 +3379,223 @@ impl WorkspaceApp {
                     .p_3()
                     .max_h(px(modal_body_max_h))
                     .overflow_y_scroll()
-                    // 1. Session Mode Switcher: Solo (Default) vs Team Collaboration
+                    // 1. Session Mode Switcher: 4-way compact 2x2 cards
                     .child(field_label("会话模式", p))
                     .child(
                         div()
                             .flex()
+                            .flex_col()
                             .flex_shrink_0()
-                            .gap_2()
+                            .gap_1p5()
                             .child(
                                 div()
-                                    .id("ns-mode-solo")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .p_2()
-                                    .rounded(px(7.0))
-                                    .cursor(CursorStyle::PointingHand)
-                                    .bg(if is_solo { p.accent_bg } else { p.bg_sidebar })
-                                    .border_1()
-                                    .border_color(if is_solo { p.accent } else { p.border })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|app, _, _, cx| {
-                                            if let Some(ModalState::NewSession { mode, .. }) =
-                                                &mut app.modal
-                                            {
-                                                *mode = "solo".to_string();
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )
+                                    .flex()
+                                    .gap_1p5()
+                                    .child(mode_card(
+                                        "ns-mode-solo",
+                                        "solo",
+                                        "标准原生 (solo)",
+                                        "纯净启动原生 CLI，不注入角色提示词，可随时加人",
+                                        &cur_mode,
+                                        cx,
+                                    ))
+                                    .child(mode_card(
+                                        "ns-mode-team",
+                                        "team",
+                                        "研发团队 (team)",
+                                        "启用协调官、留言板、代码写锁与红蓝评审流转",
+                                        &cur_mode,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1p5()
+                                    .child(mode_card(
+                                        "ns-mode-writing",
+                                        "writing",
+                                        "写作编审 (writing · 文档快照门控)",
+                                        "长文/文档撰写与编辑审校，自动核验 SHA-256 文档快照",
+                                        &cur_mode,
+                                        cx,
+                                    ))
+                                    .child(mode_card(
+                                        "ns-mode-research",
+                                        "research",
+                                        "并行调研 (research)",
+                                        "多路独立取证、交叉审校反证，输出结构化综合研报",
+                                        &cur_mode,
+                                        cx,
+                                    )),
+                            ),
+                    );
+
+                // 2. Team preset template cards when mode != solo
+                if !is_solo {
+                    let is_blank = cur_template_id.is_empty();
+                    let selected_tmpl = tmpl_list.iter().find(|t| t.id == cur_template_id);
+                    let roles_preview = match selected_tmpl {
+                        Some(t) if !t.roles.is_empty() => {
+                            let mut parts = vec!["@coord (coordinator)".to_string()];
+                            for r in &t.roles {
+                                parts.push(format!("@{} ({}/{})", r.name, r.role, r.driver));
+                            }
+                            format!("将自动创建角色：{}", parts.join(" · "))
+                        }
+                        _ => "将自动初始化：@coord (coordinator)，可后续按需加人".to_string(),
+                    };
+
+                    let mut tmpl_cards = div().flex().flex_wrap().flex_shrink_0().gap_1p5().child(
+                        div()
+                            .id("ns-tmpl-blank")
+                            .w(px(236.0))
+                            .p_2()
+                            .rounded(px(6.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if is_blank { p.accent_bg } else { p.bg_sidebar })
+                            .border_1()
+                            .border_color(if is_blank { p.accent } else { p.border })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|app, _, _, cx| {
+                                    if let Some(ModalState::NewSession { template_id, .. }) =
+                                        &mut app.modal
+                                    {
+                                        template_id.clear();
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
                                     .child(
                                         div()
-                                            .text_size(crate::theme::ui_px(12.0))
+                                            .text_size(crate::theme::ui_px(11.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if is_solo {
+                                            .text_color(if is_blank {
                                                 p.accent
                                             } else {
                                                 p.text_primary
                                             })
-                                            .child("标准原生会话"),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt_0p5()
-                                            .text_size(crate::theme::ui_px(10.5))
-                                            .text_color(p.text_muted)
-                                            .child("纯净启动原生 CLI，不注入角色提示词，可随时加人"),
+                                            .child("空白团队 (仅 @coord)"),
                                     ),
                             )
                             .child(
                                 div()
-                                    .id("ns-mode-team")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .p_2()
-                                    .rounded(px(7.0))
-                                    .cursor(CursorStyle::PointingHand)
-                                    .bg(if !is_solo { p.accent_bg } else { p.bg_sidebar })
-                                    .border_1()
-                                    .border_color(if !is_solo { p.accent } else { p.border })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|app, _, _, cx| {
-                                            if let Some(ModalState::NewSession { mode, .. }) =
-                                                &mut app.modal
-                                            {
-                                                *mode = "team".to_string();
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(crate::theme::ui_px(12.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if !is_solo {
-                                                p.accent
-                                            } else {
-                                                p.text_primary
-                                            })
-                                            .child("多智能体团队协作"),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt_0p5()
-                                            .text_size(crate::theme::ui_px(10.5))
-                                            .text_color(p.text_muted)
-                                            .child("启用协调官、留言板、代码写锁与红蓝评审流转"),
-                                    ),
+                                    .mt_0p5()
+                                    .text_size(crate::theme::ui_px(9.5))
+                                    .text_color(p.text_muted)
+                                    .child("不预设额外成员，由 @coord 按需动态孵化"),
                             ),
-                    )
+                    );
+
+                    for (ti, tmpl) in tmpl_list.iter().enumerate() {
+                        let is_sel = cur_template_id == tmpl.id;
+                        let tid = tmpl.id.clone();
+                        let tmode = tmpl.mode.clone();
+                        let tlabel = if tmpl.name.trim().is_empty() {
+                            tmpl.id.clone()
+                        } else {
+                            format!("{} · {}", tmpl.id, tmpl.name)
+                        };
+                        let tdesc = if tmpl.description.trim().is_empty() {
+                            format!("预设 {} 个角色", tmpl.roles.len())
+                        } else {
+                            tmpl.description.clone()
+                        };
+                        tmpl_cards = tmpl_cards.child(
+                            div()
+                                .id(("ns-tmpl", ti))
+                                .w(px(236.0))
+                                .p_2()
+                                .rounded(px(6.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(if is_sel { p.accent_bg } else { p.bg_sidebar })
+                                .border_1()
+                                .border_color(if is_sel { p.accent } else { p.border })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |app, _, _, cx| {
+                                        if let Some(ModalState::NewSession {
+                                            mode,
+                                            template_id,
+                                            ..
+                                        }) = &mut app.modal
+                                        {
+                                            *template_id = tid.clone();
+                                            if !tmode.trim().is_empty() {
+                                                *mode = tmode.clone();
+                                            }
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(crate::theme::ui_px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if is_sel {
+                                                    p.accent
+                                                } else {
+                                                    p.text_primary
+                                                })
+                                                .truncate()
+                                                .child(tlabel),
+                                        )
+                                        .when(!tmpl.mode.trim().is_empty(), |r| {
+                                            r.child(
+                                                div()
+                                                    .px_1()
+                                                    .rounded(px(3.0))
+                                                    .bg(p.bg_elevated)
+                                                    .font_family(SharedString::from("Menlo"))
+                                                    .text_size(crate::theme::ui_px(9.0))
+                                                    .text_color(p.text_muted)
+                                                    .child(tmpl.mode.clone()),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .mt_0p5()
+                                        .text_size(crate::theme::ui_px(9.5))
+                                        .text_color(p.text_muted)
+                                        .child(tdesc),
+                                ),
+                        );
+                    }
+
+                    body = body
+                        .child(field_label("团队预设模板", p))
+                        .child(tmpl_cards)
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(5.0))
+                                .bg(p.bg_sidebar)
+                                .border_1()
+                                .border_color(p.border)
+                                .text_size(crate::theme::ui_px(10.0))
+                                .text_color(p.text_secondary)
+                                .child(roles_preview),
+                        );
+                }
+
+                body = body
                     .child(field_label("项目目录", p))
                     .child(
                         div()
@@ -3912,10 +4157,11 @@ impl WorkspaceApp {
                                 let name = name_in.read(cx).text().trim().to_string();
                                 let model = model_in.read(cx).text().trim().to_string();
                                 let target_branch = branch_in.read(cx).text().trim().to_string();
-                                let (drv, sess_mode, chosen_subs) = match &app.modal {
+                                let (drv, sess_mode, chosen_tmpl, chosen_subs) = match &app.modal {
                                     Some(ModalState::NewSession {
                                         driver,
                                         mode,
+                                        template_id,
                                         sub_repos,
                                         enable_isolation,
                                         isolation_kind,
@@ -3939,16 +4185,27 @@ impl WorkspaceApp {
                                                 sp
                                             })
                                             .collect();
-                                        (driver.clone(), mode.clone(), subs)
+                                        let tmpl = if mode == "solo" {
+                                            String::new()
+                                        } else {
+                                            template_id.clone()
+                                        };
+                                        (driver.clone(), mode.clone(), tmpl, subs)
                                     }
-                                    _ => ("agy".to_string(), "solo".to_string(), Vec::new()),
+                                    _ => (
+                                        "agy".to_string(),
+                                        "solo".to_string(),
+                                        String::new(),
+                                        Vec::new(),
+                                    ),
                                 };
-                                match app.daemon.create_session_ext(
+                                match app.daemon.create_session_with_template(
                                     &name,
                                     &root,
                                     &drv,
                                     &model,
                                     &sess_mode,
+                                    &chosen_tmpl,
                                     &chosen_subs,
                                 ) {
                                     Ok(res) => {
@@ -3988,6 +4245,10 @@ impl WorkspaceApp {
                 model_input,
                 workspace_mode,
                 ext_path_input,
+                primary_repo,
+                remote_peer,
+                peers,
+                sub_repos,
             }) => {
                 let name_in = name_input.clone();
                 let model_in = model_input.clone();
@@ -3997,6 +4258,10 @@ impl WorkspaceApp {
                 let cur_role = role.clone();
                 let cur_drv = driver.clone();
                 let cur_ws = workspace_mode.clone();
+                let cur_primary_repo = primary_repo.clone();
+                let cur_remote_peer = remote_peer.clone();
+                let peer_list = peers.clone();
+                let sub_repo_list = sub_repos.clone();
                 let cur_model = model_in.read(cx).text().trim().to_string();
                 let discovered = discover_installed_agent_clis();
                 let presets = model_presets_for_driver(&cur_drv);
@@ -4226,6 +4491,162 @@ impl WorkspaceApp {
                         }
                         this.child(ext_sec)
                     })
+                    .when(!sub_repo_list.is_empty(), |this| {
+                        let mut repo_chips = div().flex().flex_wrap().gap_1p5().child(
+                            div()
+                                .id("aw-repo-main")
+                                .px_2()
+                                .py_1()
+                                .rounded(px(5.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(if cur_primary_repo.is_empty() {
+                                    p.accent_bg
+                                } else {
+                                    p.bg_sidebar
+                                })
+                                .border_1()
+                                .border_color(if cur_primary_repo.is_empty() {
+                                    p.accent
+                                } else {
+                                    p.border
+                                })
+                                .text_size(crate::theme::ui_px(11.0))
+                                .text_color(if cur_primary_repo.is_empty() {
+                                    p.accent
+                                } else {
+                                    p.text_primary
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        if let Some(ModalState::AddWorker { primary_repo, .. }) =
+                                            &mut app.modal
+                                        {
+                                            primary_repo.clear();
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("主工作区"),
+                        );
+                        for (ri, rname) in sub_repo_list.iter().enumerate() {
+                            let act = cur_primary_repo == *rname;
+                            let r_set = rname.clone();
+                            repo_chips = repo_chips.child(
+                                div()
+                                    .id(("aw-repo", ri))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(5.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(if act { p.accent_bg } else { p.bg_sidebar })
+                                    .border_1()
+                                    .border_color(if act { p.accent } else { p.border })
+                                    .text_size(crate::theme::ui_px(11.0))
+                                    .text_color(if act { p.accent } else { p.text_primary })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            if let Some(ModalState::AddWorker {
+                                                primary_repo, ..
+                                            }) = &mut app.modal
+                                            {
+                                                *primary_repo = r_set.clone();
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(rname.clone()),
+                            );
+                        }
+                        this.child(field_label("主责子仓库（多仓独立写锁）", p))
+                            .child(repo_chips)
+                    })
+                    .child(field_label("执行节点（本机 / 远端配对节点）", p))
+                    .child({
+                        let mut peer_chips = div().flex().flex_wrap().gap_1p5().child(
+                            div()
+                                .id("aw-peer-local")
+                                .px_2()
+                                .py_1()
+                                .rounded(px(5.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(if cur_remote_peer.is_empty() {
+                                    p.accent_bg
+                                } else {
+                                    p.bg_sidebar
+                                })
+                                .border_1()
+                                .border_color(if cur_remote_peer.is_empty() {
+                                    p.accent
+                                } else {
+                                    p.border
+                                })
+                                .text_size(crate::theme::ui_px(11.0))
+                                .text_color(if cur_remote_peer.is_empty() {
+                                    p.accent
+                                } else {
+                                    p.text_primary
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        if let Some(ModalState::AddWorker { remote_peer, .. }) =
+                                            &mut app.modal
+                                        {
+                                            remote_peer.clear();
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("本机 (Local)"),
+                        );
+                        for (pi, peer) in peer_list.iter().enumerate() {
+                            let act = cur_remote_peer == peer.name;
+                            let p_set = peer.name.clone();
+                            let tip_url = peer.url.clone();
+                            peer_chips = peer_chips.child(
+                                div()
+                                    .id(("aw-peer", pi))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(5.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(if act { p.accent_bg } else { p.bg_sidebar })
+                                    .border_1()
+                                    .border_color(if act { p.accent } else { p.border })
+                                    .text_size(crate::theme::ui_px(11.0))
+                                    .text_color(if act { p.accent } else { p.text_primary })
+                                    .tooltip(ui_tooltip("远端节点", tip_url, p))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            if let Some(ModalState::AddWorker {
+                                                remote_peer, ..
+                                            }) = &mut app.modal
+                                            {
+                                                *remote_peer = p_set.clone();
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(peer.name.clone()),
+                            );
+                        }
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(peer_chips)
+                            .when(peer_list.is_empty(), |box_el| {
+                                box_el.child(
+                                    div()
+                                        .text_size(crate::theme::ui_px(10.0))
+                                        .text_color(p.text_muted)
+                                        .child("可在 ⌘, 设置 → 远端节点 中配对"),
+                                )
+                            })
+                    })
                     .child(field_label("模型（点选预设或自定义输入）", p))
                     .child(
                         div().flex().flex_wrap().gap_1().children(
@@ -4285,20 +4706,28 @@ impl WorkspaceApp {
                                 let name = name_in.read(cx).text().trim().to_string();
                                 let model = model_in.read(cx).text().trim().to_string();
                                 let ext_p = expand_tilde_path(ext_in.read(cx).text().trim());
-                                let (r, d, ws) = match &app.modal {
+                                let (r, d, ws, pri_repo, rem_peer) = match &app.modal {
                                     Some(ModalState::AddWorker {
                                         role,
                                         driver,
                                         workspace_mode,
+                                        primary_repo,
+                                        remote_peer,
                                         ..
-                                    }) => (role.clone(), driver.clone(), workspace_mode.clone()),
+                                    }) => (
+                                        role.clone(),
+                                        driver.clone(),
+                                        workspace_mode.clone(),
+                                        primary_repo.clone(),
+                                        remote_peer.clone(),
+                                    ),
                                     _ => return,
                                 };
                                 if name.is_empty() {
                                     app.set_toast("请输入角色名称", true, cx);
                                     return;
                                 }
-                                match app.daemon.add_worker(
+                                match app.daemon.add_worker_full(
                                     &app.active_session_id,
                                     &name,
                                     &r,
@@ -4306,6 +4735,8 @@ impl WorkspaceApp {
                                     &model,
                                     &ws,
                                     &ext_p,
+                                    &pri_repo,
+                                    &rem_peer,
                                 ) {
                                     Ok(m) => {
                                         app.close_modal(cx);
@@ -4317,6 +4748,56 @@ impl WorkspaceApp {
                             }),
                         )
                         .child("确认添加"),
+                )
+                .into_any_element()
+            }
+
+            Some(ModalState::ArchiveSession {
+                session_id,
+                session_name,
+                note_input,
+            }) => {
+                let sid = session_id.clone();
+                let sname = session_name.clone();
+                let note_in = note_input.clone();
+                modal_shell(
+                    "归档会话并沉淀记忆",
+                    480.0,
+                    p,
+                    cx,
+                    div()
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .text_size(crate::theme::ui_px(12.0))
+                                .line_height(px(19.0))
+                                .text_color(p.text_secondary)
+                                .child(format!(
+                                    "归档会话「{sname}」并将经验摘要写入项目 .hive/MEMORY.md，供后续会话自动继承。"
+                                )),
+                        )
+                        .child(field_label("经验摘要（选填）", p))
+                        .child(note_in.clone()),
+                    div()
+                        .id("archive-sess-submit")
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(6.0))
+                        .bg(p.accent)
+                        .text_color(p.bg_canvas)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor(CursorStyle::PointingHand)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, _, cx| {
+                                let note = note_in.read(cx).text().trim().to_string();
+                                app.submit_archive_session(sid.clone(), sname.clone(), note, cx);
+                            }),
+                        )
+                        .child("归档并写入记忆"),
                 )
                 .into_any_element()
             }
