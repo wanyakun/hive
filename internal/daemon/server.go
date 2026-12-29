@@ -684,7 +684,14 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 			return errResp(req.ID, err)
 		}
 		respPayload := map[string]any{"archived": p.SessionID}
-		if strings.TrimSpace(p.MemoryNote) != "" {
+		hasMemoryNoteKey := false
+		if len(req.Params) > 0 {
+			var rawMap map[string]json.RawMessage
+			if json.Unmarshal(req.Params, &rawMap) == nil {
+				_, hasMemoryNoteKey = rawMap["memory_note"]
+			}
+		}
+		if strings.TrimSpace(p.MemoryNote) != "" || hasMemoryNoteKey {
 			memDoc, merr := s.appendArchiveMemory(ctx, p.SessionID, p.MemoryNote)
 			if merr != nil {
 				return errResp(req.ID, merr)
@@ -1540,9 +1547,18 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 		}
 		return okResp(req.ID, res)
 
-	case "memory.read", "memory.write", "template.list":
+	case "memory.read", "memory.write", "template.list", "soul.list", "soul.read", "soul.write":
 		resp, _ := s.HandleMemoryRPC(ctx, req)
 		return resp
+
+	case "notify.get_config":
+		return s.handleNotifyGetConfig(ctx, req)
+
+	case "notify.save_config":
+		return s.handleNotifySaveConfig(ctx, req)
+
+	case "notify.test":
+		return s.handleNotifyTest(ctx, req)
 
 	case "trigger.add":
 		return s.handleTriggerAdd(ctx, req)

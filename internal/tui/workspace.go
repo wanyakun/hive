@@ -272,6 +272,10 @@ func (m *BoardModel) nextAvailableSessionNameForRepo(repoRoot string) string {
 }
 
 func (m *BoardModel) createSessionForRepoCmd(repoRoot, name, coordDriver, coordModel string, openCoord bool) tea.Cmd {
+	return m.createSessionWithOptionsCmd(repoRoot, name, "", "", coordDriver, coordModel, openCoord)
+}
+
+func (m *BoardModel) createSessionWithOptionsCmd(repoRoot, name, mode, template, coordDriver, coordModel string, openCoord bool) tea.Cmd {
 	targetRepo := strings.TrimSpace(repoRoot)
 	if targetRepo == "" {
 		targetRepo = m.effectiveRepoRoot()
@@ -283,6 +287,8 @@ func (m *BoardModel) createSessionForRepoCmd(repoRoot, name, coordDriver, coordM
 		err := m.client.Call(ctx, "session.create", daemon.CreateSessionParams{
 			Name:        name,
 			RepoRoot:    targetRepo,
+			Mode:        strings.TrimSpace(mode),
+			Template:    strings.TrimSpace(template),
 			CoordDriver: coordDriver,
 			CoordModel:  coordModel,
 		}, &res)

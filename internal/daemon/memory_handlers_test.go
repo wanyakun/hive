@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/wanyakun/hive/internal/memory"
 	"github.com/wanyakun/hive/internal/store"
@@ -137,5 +138,187 @@ soul_prompt = "专注回归验收。"
 	}
 	if !strings.Contains(pkgArchDoc.Content, "手工归档补充经验") {
 		t.Fatalf("expected manual archive note in MEMORY.md")
+	}
+}
+
+func TestSoulListReadWriteAndPathTraversalGuard(t *testing.T) {
+	ctx := context.Background()
+	_, _, cli := startTestDaemon(t)
+	repo := initGitRepoForDaemon(t)
+
+	// Create a session with @coord and @coder.
+	var created store.CreateSessionResult
+	if err := cli.Call(ctx, "session.create", CreateSessionParams{
+		Name:     "soul-rpc-test",
+		RepoRoot: repo,
+		Empty:    true,
+	}, &created); err != nil {
+		t.Fatalf("session.create: %v", err)
+	}
+	sid := created.Session.ID
+
+	if err := cli.Call(ctx, "worker.add", AddWorkerParams{
+		SessionID:     sid,
+		Name:          "coder",
+		Role:          "worker",
+		Driver:        "codex",
+		WorkspaceMode: "readonly",
+	}, nil); err != nil {
+		t.Fatalf("worker.add coder: %v", err)
+	}
+
+	// Seed an extra role file on disk not currently in session roster.
+	rolesDir := memory.RolesDir(repo)
+	if err := os.MkdirAll(rolesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rolesDir, "reviewer.md"), []byte("# 红队审校\n\n重点核查并发竞态与边界条件。\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. soul.list merges session members + disk *.md files.
+	var listRes SoulListResult
+	if err := cli.Call(ctx, "soul.list", SoulListParams{SessionID: sid}, &listRes); err != nil {
+		t.Fatalf("soul.list: %v", err)
+	}
+	if listRes.RolesDir == "" || listRes.RepoRoot == "" {
+		t.Fatalf("expected non-empty repo_root and roles_dir, got %+v", listRes)
+	}
+	itemByName := make(map[string]RoleSoulItem)
+	for _, it := range listRes.Items {
+		itemByName[it.Name] = it
+	}
+	if _, ok := itemByName["coord"]; !ok {
+		t.Fatalf("expected coord in soul.list items: %+v", listRes.Items)
+	}
+	if coderItem, ok := itemByName["coder"]; !ok || coderItem.Exists || coderItem.Role != "worker" {
+		t.Fatalf("expected coder(role=worker, exists=false) in soul.list, got %+v", coderItem)
+	}
+	if revItem, ok := itemByName["reviewer"]; !ok || !revItem.Exists || !strings.Contains(revItem.Preview, "红队审校") {
+		t.Fatalf("expected reviewer(exists=true, preview) in soul.list, got %+v", revItem)
+	}
+
+	// 2. soul.read on non-existent target returns exists=false, content="", canonical path.
+	var missingRes SoulReadResult
+	if err := cli.Call(ctx, "soul.read", SoulReadParams{SessionID: sid, Target: "coder"}, &missingRes); err != nil {
+		t.Fatalf("soul.read missing: %v", err)
+	}
+	if missingRes.Exists || missingRes.Content != "" || missingRes.Target != "coder" || !strings.HasSuffix(missingRes.Path, filepath.Join(".hive", "roles", "coder.md")) {
+		t.Fatalf("unexpected soul.read missing result: %+v", missingRes)
+	}
+
+	// 3. soul.write persists atomically and soul.read / soul.list reflect updated content.
+	soulBody := "# 主程灵魂\n\n- 严格执行最小化修改\n- 提交前必跑 go test -race\n"
+	var writeRes SoulWriteResult
+	if err := cli.Call(ctx, "soul.write", SoulWriteParams{
+		SessionID: sid,
+		Target:    "@coder",
+		Content:   soulBody,
+	}, &writeRes); err != nil {
+		t.Fatalf("soul.write coder: %v", err)
+	}
+	if writeRes.Target != "coder" || writeRes.ByteSize != len(soulBody) || writeRes.Truncated {
+		t.Fatalf("unexpected soul.write result: %+v", writeRes)
+	}
+
+	var readRes SoulReadResult
+	if err := cli.Call(ctx, "soul.read", SoulReadParams{RepoRoot: repo, Target: "coder"}, &readRes); err != nil {
+		t.Fatalf("soul.read after write: %v", err)
+	}
+	if !readRes.Exists || readRes.Content != soulBody {
+		t.Fatalf("unexpected soul.read after write: %+v", readRes)
+	}
+
+	var listAfter SoulListResult
+	if err := cli.Call(ctx, "soul.list", SoulListParams{SessionID: sid}, &listAfter); err != nil {
+		t.Fatalf("soul.list after write: %v", err)
+	}
+	foundCoder := false
+	for _, it := range listAfter.Items {
+		if it.Name == "coder" {
+			foundCoder = true
+			if !it.Exists || !strings.Contains(it.Preview, "主程灵魂") {
+				t.Fatalf("expected updated coder preview in soul.list, got %+v", it)
+			}
+		}
+	}
+	if !foundCoder {
+		t.Fatalf("coder missing from soul.list after write")
+	}
+
+	// 4. Oversized CJK content (> 6 KiB MaxSoulBytes) is safely truncated on UTF-8 rune boundaries.
+	oversized := strings.Repeat("中文角色灵魂测试规范", 400) // ~12 KiB
+	var truncRes SoulWriteResult
+	if err := cli.Call(ctx, "soul.write", SoulWriteParams{
+		RepoRoot: repo,
+		Target:   "coder",
+		Content:  oversized,
+	}, &truncRes); err != nil {
+		t.Fatalf("soul.write oversized: %v", err)
+	}
+	if !truncRes.Truncated || truncRes.ByteSize > memory.MaxSoulBytes || truncRes.ByteSize <= 0 {
+		t.Fatalf("expected truncated <= %d bytes, got %+v", memory.MaxSoulBytes, truncRes)
+	}
+	var readTrunc SoulReadResult
+	if err := cli.Call(ctx, "soul.read", SoulReadParams{RepoRoot: repo, Target: "coder"}, &readTrunc); err != nil {
+		t.Fatalf("soul.read truncated: %v", err)
+	}
+	if !utf8.ValidString(readTrunc.Content) || len(readTrunc.Content) != truncRes.ByteSize {
+		t.Fatalf("truncated soul content must be valid UTF-8 and match byte_size=%d (got len=%d)", truncRes.ByteSize, len(readTrunc.Content))
+	}
+
+	// 5. Strict path traversal rejection on both soul.read and soul.write.
+	badTargets := []string{
+		"",
+		".",
+		"..",
+		"../MEMORY",
+		"../../etc/passwd",
+		"sub/coder",
+		`sub\coder`,
+		".hidden",
+		"coder.md",
+		"bad name",
+	}
+	for _, bad := range badTargets {
+		if err := cli.Call(ctx, "soul.read", SoulReadParams{RepoRoot: repo, Target: bad}, nil); err == nil || !strings.Contains(err.Error(), "BAD_PARAMS") {
+			t.Fatalf("soul.read(%q) expected BAD_PARAMS error, got %v", bad, err)
+		}
+		if err := cli.Call(ctx, "soul.write", SoulWriteParams{RepoRoot: repo, Target: bad, Content: "pwned"}, nil); err == nil || !strings.Contains(err.Error(), "BAD_PARAMS") {
+			t.Fatalf("soul.write(%q) expected BAD_PARAMS error, got %v", bad, err)
+		}
+	}
+	// Verify MEMORY.md was NOT overwritten by ../MEMORY attempt.
+	if _, err := os.Stat(memory.MemoryPath(repo)); err == nil {
+		t.Fatalf("path traversal test should never touch .hive/MEMORY.md")
+	}
+
+	// 6. Verify session.archive with explicit empty memory_note auto-summarizes milestones into MEMORY.md.
+	if err := cli.Call(ctx, "board.post", PostParams{
+		SessionID: sid,
+		Author:    "coord",
+		Type:      "DECISION",
+		Title:     "采用统一 SOUL 读写 RPC",
+		Body:      "前后端共用 soul.list / soul.read / soul.write。",
+		LockTo:    "keep",
+	}, nil); err != nil {
+		t.Fatalf("post milestone: %v", err)
+	}
+	var archRes map[string]any
+	if err := cli.Call(ctx, "session.archive", map[string]any{
+		"session_id":  sid,
+		"memory_note": "",
+	}, &archRes); err != nil {
+		t.Fatalf("session.archive with empty memory_note: %v", err)
+	}
+	if archRes["memory_version"] == nil {
+		t.Fatalf("expected memory_version returned when archiving with explicit memory_note key, got %+v", archRes)
+	}
+	var memAfter memory.MemoryDoc
+	if err := cli.Call(ctx, "memory.read", MemoryReadParams{RepoRoot: repo}, &memAfter); err != nil {
+		t.Fatalf("memory.read after archive: %v", err)
+	}
+	if !strings.Contains(memAfter.Content, "采用统一 SOUL 读写 RPC") {
+		t.Fatalf("expected auto-summarized milestone in MEMORY.md, got:\n%s", memAfter.Content)
 	}
 }

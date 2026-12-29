@@ -276,6 +276,27 @@ func LoadRepoConfig(repoRoot string) (*Config, error) {
 	return cfg, nil
 }
 
+// LoadGlobalConfig loads DefaultConfig merged with the specified global config.toml path
+// (or ~/.hive/config.toml when cfgPath is empty) and validates the result.
+func LoadGlobalConfig(cfgPath string) (*Config, error) {
+	cfg := DefaultConfig()
+	target := strings.TrimSpace(cfgPath)
+	if target == "" {
+		if paths, err := ResolveHomePaths(); err == nil {
+			target = paths.GlobalConfigPath
+		}
+	}
+	if target != "" {
+		if err := applyTOMLFile(cfg, target); err != nil {
+			return nil, err
+		}
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid config: %w", err)
+	}
+	return cfg, nil
+}
+
 func applyTOMLFile(cfg *Config, cfgPath string) error {
 	data, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -284,11 +305,14 @@ func applyTOMLFile(cfg *Config, cfgPath string) error {
 		}
 		return fmt.Errorf("read %s: %w", cfgPath, err)
 	}
+	return applyTOMLData(cfg, data, cfgPath)
+}
 
+func applyTOMLData(cfg *Config, data []byte, source string) error {
 	var parsed Config
 	meta, err := toml.Decode(string(data), &parsed)
 	if err != nil {
-		return fmt.Errorf("parse %s: %w", cfgPath, err)
+		return fmt.Errorf("parse %s: %w", source, err)
 	}
 
 	if meta.IsDefined("version") {
@@ -523,6 +547,287 @@ func saveResourceLimitsToPath(cfgPath string, limits LimitsConfig) error {
 	return os.Rename(tmp, cfgPath)
 }
 
+// SaveGlobalNotifyConfig atomically persists outbound notification channels and inbound webhook bridge
+// settings into ~/.hive/config.toml (preserving comments and all other TOML sections).
+func SaveGlobalNotifyConfig(notify NotifyConfig) error {
+	paths, err := ResolveHomePaths()
+	if err != nil {
+		return err
+	}
+	return saveNotifyConfigToPath(paths.GlobalConfigPath, notify)
+}
+
+// SaveNotifyConfigToPath atomically persists NotifyConfig into an explicit TOML config file path.
+func SaveNotifyConfigToPath(cfgPath string, notify NotifyConfig) error {
+	return saveNotifyConfigToPath(cfgPath, notify)
+}
+
+func normalizeNotifyConfig(notify NotifyConfig) NotifyConfig {
+	norm := NotifyConfig{
+		FeishuWebhookURL:  strings.TrimSpace(notify.FeishuWebhookURL),
+		FeishuSecret:      strings.TrimSpace(notify.FeishuSecret),
+		TelegramBotToken:  strings.TrimSpace(notify.TelegramBotToken),
+		TelegramChatID:    strings.TrimSpace(notify.TelegramChatID),
+		GenericWebhookURL: strings.TrimSpace(notify.GenericWebhookURL),
+		InboundListenAddr: strings.TrimSpace(notify.InboundListenAddr),
+		InboundToken:      strings.TrimSpace(notify.InboundToken),
+	}
+	if notify.Events == nil {
+		norm.Events = DefaultNotifyEvents()
+	} else {
+		norm.Events = make([]string, len(notify.Events))
+		for i, ev := range notify.Events {
+			norm.Events[i] = strings.TrimSpace(ev)
+		}
+	}
+	return norm
+}
+
+func formatTOMLStringArray(vals []string) string {
+	quoted := make([]string, len(vals))
+	for i, v := range vals {
+		quoted[i] = strconv.Quote(v)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
+// extractTOMLInlineComment returns any trailing `# ...` comment located outside quoted strings
+// and bracketed expressions on the right-hand side of a TOML assignment.
+func extractTOMLInlineComment(rhs string) string {
+	inDouble := false
+	inSingle := false
+	escaped := false
+	for i := 0; i < len(rhs); i++ {
+		ch := rhs[i]
+		if inDouble {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '#':
+			return " " + strings.TrimSpace(rhs[i:])
+		}
+	}
+	return ""
+}
+
+// tomlBracketDelta computes net '[' minus ']' balance outside quotes and comments on a TOML line.
+func tomlBracketDelta(s string) int {
+	inDouble := false
+	inSingle := false
+	escaped := false
+	delta := 0
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inDouble {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '#':
+			return delta
+		case '[':
+			delta++
+		case ']':
+			delta--
+		}
+	}
+	return delta
+}
+
+func saveNotifyConfigToPath(cfgPath string, notify NotifyConfig) error {
+	norm := normalizeNotifyConfig(notify)
+	if err := validateNotifyConfig(norm); err != nil {
+		return err
+	}
+
+	var raw string
+	if data, err := os.ReadFile(cfgPath); err == nil {
+		raw = string(data)
+	} else if os.IsNotExist(err) {
+		raw = RenderDefaultTOML()
+	} else {
+		return fmt.Errorf("read %s: %w", cfgPath, err)
+	}
+
+	updates := []struct {
+		key     string
+		val     string
+		comment string
+	}{
+		{"feishu_webhook_url", strconv.Quote(norm.FeishuWebhookURL), "飞书自定义机器人 Webhook URL"},
+		{"feishu_secret", strconv.Quote(norm.FeishuSecret), "飞书自定义机器人签名密钥（可选）"},
+		{"telegram_bot_token", strconv.Quote(norm.TelegramBotToken), "Telegram Bot Token"},
+		{"telegram_chat_id", strconv.Quote(norm.TelegramChatID), "Telegram 目标 Chat ID"},
+		{"generic_webhook_url", strconv.Quote(norm.GenericWebhookURL), "通用 Webhook 推送 URL"},
+		{"inbound_listen_addr", strconv.Quote(norm.InboundListenAddr), "入站拍板桥监听地址（如 127.0.0.1:9478）"},
+		{"inbound_token", strconv.Quote(norm.InboundToken), "入站拍板桥鉴权 Bearer Token"},
+		{"events", formatTOMLStringArray(norm.Events), "触发外发通知的事件类型列表"},
+	}
+	updateMap := make(map[string]string, len(updates))
+	for _, u := range updates {
+		updateMap[u.key] = u.val
+	}
+
+	srcLines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	outLines := make([]string, 0, len(srcLines)+len(updates)+2)
+
+	inNotify := false
+	foundNotifySection := false
+	notifyEndIdx := -1
+	writtenKeys := make(map[string]bool)
+
+	for i := 0; i < len(srcLines); i++ {
+		line := srcLines[i]
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && !strings.HasPrefix(trimmed, "#") {
+			if inNotify {
+				notifyEndIdx = len(outLines)
+				inNotify = false
+			}
+			if trimmed == "[notify]" {
+				inNotify = true
+				foundNotifySection = true
+			}
+			outLines = append(outLines, line)
+			continue
+		}
+		if !inNotify || trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			outLines = append(outLines, line)
+			continue
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			outLines = append(outLines, line)
+			continue
+		}
+		key := strings.TrimSpace(line[:eq])
+		val, ok := updateMap[key]
+		if !ok {
+			outLines = append(outLines, line)
+			continue
+		}
+
+		// Handle multi-line array values (e.g. `events = [\n  ...\n]`) without leaving stray lines.
+		rhs := line[eq+1:]
+		bracketDepth := tomlBracketDelta(rhs)
+		lastLineForComment := rhs
+		for bracketDepth > 0 && i+1 < len(srcLines) {
+			i++
+			nextLine := srcLines[i]
+			bracketDepth += tomlBracketDelta(nextLine)
+			lastLineForComment = nextLine
+		}
+
+		if writtenKeys[key] {
+			// Drop duplicate occurrences of the same key within [notify].
+			continue
+		}
+		commentSuffix := extractTOMLInlineComment(lastLineForComment)
+		outLines = append(outLines, fmt.Sprintf("%s = %s%s", key, val, commentSuffix))
+		writtenKeys[key] = true
+	}
+
+	if inNotify {
+		notifyEndIdx = len(outLines)
+	}
+
+	var missingLines []string
+	for _, u := range updates {
+		if !writtenKeys[u.key] {
+			missingLines = append(missingLines, fmt.Sprintf("%s = %s # %s", u.key, u.val, u.comment))
+		}
+	}
+
+	if len(missingLines) > 0 {
+		if foundNotifySection && notifyEndIdx >= 0 {
+			insertAt := notifyEndIdx
+			for insertAt > 0 && strings.TrimSpace(outLines[insertAt-1]) == "" {
+				insertAt--
+			}
+			head := append([]string{}, outLines[:insertAt]...)
+			tail := append([]string{}, outLines[insertAt:]...)
+			outLines = append(append(head, missingLines...), tail...)
+		} else {
+			for len(outLines) > 0 && strings.TrimSpace(outLines[len(outLines)-1]) == "" {
+				outLines = outLines[:len(outLines)-1]
+			}
+			if len(outLines) > 0 {
+				outLines = append(outLines, "")
+			}
+			outLines = append(outLines, "[notify]")
+			outLines = append(outLines, missingLines...)
+		}
+	}
+
+	out := strings.Join(outLines, "\n")
+	if !strings.HasSuffix(out, "\n") {
+		out += "\n"
+	}
+
+	// Verify generated TOML parses cleanly and passes full Config.Validate() before touching disk.
+	checkCfg := DefaultConfig()
+	if err := applyTOMLData(checkCfg, []byte(out), cfgPath); err != nil {
+		return fmt.Errorf("validate updated config.toml: %w", err)
+	}
+	if err := checkCfg.Validate(); err != nil {
+		return fmt.Errorf("validate updated config.toml: %w", err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.%d.tmp", cfgPath, time.Now().UnixNano())
+	if err := os.WriteFile(tmp, []byte(out), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, cfgPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 // Validate checks configuration invariants.
 func (c *Config) Validate() error {
 	if err := ValidateDriver(c.Coordinator.Driver); err != nil {
@@ -583,6 +888,11 @@ func (c *Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+// ValidateNotifyConfig checks NotifyConfig invariants (webhook URL schemes, listen address, events).
+func ValidateNotifyConfig(n NotifyConfig) error {
+	return validateNotifyConfig(n)
 }
 
 func validateNotifyConfig(n NotifyConfig) error {

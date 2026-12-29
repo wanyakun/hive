@@ -187,3 +187,164 @@ events = ["decision_card", "circuit_breaker"]
 		t.Fatalf("expected validation error for invalid inbound_listen_addr")
 	}
 }
+
+func TestSaveGlobalNotifyConfigPreservesCommentsSectionsAndValidates(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HIVE_HOME", home)
+	globalPath := filepath.Join(home, "config.toml")
+
+	// 1. First save when config.toml does not exist yet -> initializes from default template and inserts [notify].
+	initial := NotifyConfig{
+		FeishuWebhookURL:  "https://open.feishu.cn/open-apis/bot/v2/hook/init#frag",
+		FeishuSecret:      "sec#123\"quoted",
+		TelegramBotToken:  "1001:AA-bot",
+		TelegramChatID:    "-100888",
+		GenericWebhookURL: "http://127.0.0.1:9999/hook",
+		InboundListenAddr: "127.0.0.1:9478",
+		InboundToken:      "tok-initial",
+		Events:            []string{"decision_card", "circuit_breaker"},
+	}
+	if err := SaveGlobalNotifyConfig(initial); err != nil {
+		t.Fatalf("SaveGlobalNotifyConfig(create): %v", err)
+	}
+
+	raw1, err := os.ReadFile(globalPath)
+	if err != nil {
+		t.Fatalf("read generated config.toml: %v", err)
+	}
+	if !strings.Contains(string(raw1), "# 可选：双向人类拍板桥配置") || !strings.Contains(string(raw1), "[limits]") {
+		t.Fatalf("expected default comments and [limits] section preserved:\n%s", string(raw1))
+	}
+
+	loaded1, err := LoadGlobalConfig(globalPath)
+	if err != nil {
+		t.Fatalf("LoadGlobalConfig(1): %v", err)
+	}
+	if loaded1.Notify.FeishuWebhookURL != initial.FeishuWebhookURL ||
+		loaded1.Notify.FeishuSecret != initial.FeishuSecret ||
+		loaded1.Notify.TelegramBotToken != initial.TelegramBotToken ||
+		loaded1.Notify.TelegramChatID != initial.TelegramChatID ||
+		loaded1.Notify.GenericWebhookURL != initial.GenericWebhookURL ||
+		loaded1.Notify.InboundListenAddr != initial.InboundListenAddr ||
+		loaded1.Notify.InboundToken != initial.InboundToken {
+		t.Fatalf("round-trip mismatch after initial save: got %+v want %+v", loaded1.Notify, initial)
+	}
+	if len(loaded1.Notify.Events) != 2 || loaded1.Notify.Events[0] != "decision_card" || loaded1.Notify.Events[1] != "circuit_breaker" {
+		t.Fatalf("unexpected events after initial save: %+v", loaded1.Notify.Events)
+	}
+
+	// 2. Updating an existing file with custom sections, inline comments, and multi-line events array preserves everything cleanly.
+	customCfg := `# 全局顶部自定义注释
+version = 1
+
+[coordinator]
+driver = "codex" # 保留协调官行尾注释
+
+[notify]
+# notify 段内说明注释
+feishu_webhook_url = "https://old.example.com/hook" # 飞书旧注释
+events = [
+  "human_gate",
+  "milestone",
+] # 多行事件注释
+
+[charter]
+# 红线注释
+rules = ["custom-rule-keep"]
+`
+	customPath := filepath.Join(t.TempDir(), "custom-config.toml")
+	if err := os.WriteFile(customPath, []byte(customCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	updated := NotifyConfig{
+		FeishuWebhookURL:  "https://open.feishu.cn/open-apis/bot/v2/hook/updated",
+		FeishuSecret:      "new-secret",
+		TelegramBotToken:  "2002:BB-bot",
+		TelegramChatID:    "-200777",
+		GenericWebhookURL: "https://hooks.example.com/hive",
+		InboundListenAddr: "127.0.0.1:9480",
+		InboundToken:      "tok-updated",
+		Events:            []string{"human_gate", "decision_card", "milestone"},
+	}
+	if err := saveNotifyConfigToPath(customPath, updated); err != nil {
+		t.Fatalf("saveNotifyConfigToPath(update): %v", err)
+	}
+
+	raw2, err := os.ReadFile(customPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text2 := string(raw2)
+	for _, mustKeep := range []string{
+		"# 全局顶部自定义注释",
+		"# 保留协调官行尾注释",
+		"# notify 段内说明注释",
+		"# 飞书旧注释",
+		"# 多行事件注释",
+		"# 红线注释",
+		`rules = ["custom-rule-keep"]`,
+	} {
+		if !strings.Contains(text2, mustKeep) {
+			t.Fatalf("expected %q to be preserved in updated config.toml:\n%s", mustKeep, text2)
+		}
+	}
+
+	loaded2, err := LoadGlobalConfig(customPath)
+	if err != nil {
+		t.Fatalf("LoadGlobalConfig(custom): %v", err)
+	}
+	if loaded2.Coordinator.Driver != "codex" || len(loaded2.Charter.Rules) != 1 || loaded2.Charter.Rules[0] != "custom-rule-keep" {
+		t.Fatalf("other sections mutated unexpectedly: %+v", loaded2)
+	}
+	if loaded2.Notify.FeishuWebhookURL != updated.FeishuWebhookURL ||
+		loaded2.Notify.InboundListenAddr != "127.0.0.1:9480" ||
+		loaded2.Notify.InboundToken != "tok-updated" ||
+		len(loaded2.Notify.Events) != 3 {
+		t.Fatalf("updated notify values mismatch: %+v", loaded2.Notify)
+	}
+
+	// 3. Explicit empty Events slice disables all events, while nil Events falls back to defaults.
+	emptyEv := updated
+	emptyEv.Events = []string{}
+	if err := saveNotifyConfigToPath(customPath, emptyEv); err != nil {
+		t.Fatalf("saveNotifyConfigToPath(empty events): %v", err)
+	}
+	loadedEmpty, err := LoadGlobalConfig(customPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loadedEmpty.Notify.Events) != 0 {
+		t.Fatalf("expected explicit empty events to stay empty, got %+v", loadedEmpty.Notify.Events)
+	}
+
+	nilEv := updated
+	nilEv.Events = nil
+	if err := saveNotifyConfigToPath(customPath, nilEv); err != nil {
+		t.Fatalf("saveNotifyConfigToPath(nil events): %v", err)
+	}
+	loadedNil, err := LoadGlobalConfig(customPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loadedNil.Notify.Events) != len(DefaultNotifyEvents()) {
+		t.Fatalf("expected nil events to fall back to defaults, got %+v", loadedNil.Notify.Events)
+	}
+
+	// 4. Invalid notify configs must be rejected without modifying the existing file on disk.
+	beforeInvalid, _ := os.ReadFile(customPath)
+	for name, bad := range map[string]NotifyConfig{
+		"bad_feishu_url":  {FeishuWebhookURL: "ftp://invalid.local/hook"},
+		"bad_generic_url": {GenericWebhookURL: "not-a-url"},
+		"bad_listen_addr": {InboundListenAddr: "missing-port"},
+		"empty_event":     {Events: []string{"milestone", "  "}},
+	} {
+		if err := saveNotifyConfigToPath(customPath, bad); err == nil {
+			t.Fatalf("expected saveNotifyConfigToPath(%s) to fail validation", name)
+		}
+	}
+	afterInvalid, _ := os.ReadFile(customPath)
+	if string(beforeInvalid) != string(afterInvalid) {
+		t.Fatalf("failed validation must not mutate existing config file on disk")
+	}
+}

@@ -4,14 +4,19 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/wanyakun/hive/internal/bootstrap"
 	"github.com/wanyakun/hive/internal/cockpit"
 	"github.com/wanyakun/hive/internal/fsview"
+	"github.com/wanyakun/hive/internal/memory"
+	"github.com/wanyakun/hive/internal/remote"
+	"github.com/wanyakun/hive/internal/store"
 	"github.com/wanyakun/hive/internal/worktree"
 )
 
@@ -36,6 +41,8 @@ const (
 	modalHelp
 	modalConfirmQuitAll
 	modalConfirmDeleteProject
+	modalInfoViewer
+	modalArchiveMemory
 )
 
 type memberMenuItem struct {
@@ -56,15 +63,55 @@ type paletteItem struct {
 	actionID   string
 }
 
+type launchPresetOption struct {
+	label    string
+	mode     string
+	template string
+	desc     string
+}
+
+type labeledOption struct {
+	value string
+	label string
+}
+
+type addWorkerField int
+
+const (
+	addFieldRole addWorkerField = iota
+	addFieldDriver
+	addFieldWorkspace
+	addFieldName
+	addFieldModel
+	addFieldExternalPath
+	addFieldPrimaryRepo
+	addFieldRemotePeer
+)
+
 var (
-	launchDriverChoices = []string{"agy", "codex"}
-	launchDriverLabels  = []string{"agy (Antigravity)", "codex (OpenAI Codex)"}
+	launchDriverChoices = []string{"agy", "codex", "claude", "gemini", "opencode", "acp"}
+	launchDriverLabels  = []string{
+		"agy (Antigravity)",
+		"codex (OpenAI Codex)",
+		"claude (Claude Code)",
+		"gemini (Gemini CLI)",
+		"opencode (OpenCode)",
+		"acp (ACP Agent)",
+	}
+
+	launchPresetChoices = []launchPresetOption{
+		{label: "标准团队 (team)", mode: "team", template: "", desc: "默认仅创建 @coord，随时按需孵化角色"},
+		{label: "全栈红蓝组 (fullstack-redblue)", mode: "team", template: "fullstack-redblue", desc: "自动初始化 @coder + @verifier 红蓝协作"},
+		{label: "写作编审组 (writing-editorial)", mode: "writing", template: "writing-editorial", desc: "文档快照门控 · @writer + @fact-checker + @humanizer"},
+		{label: "调研综合组 (research-synthesis)", mode: "research", template: "research-synthesis", desc: "双路取证 · @researcher-a + @researcher-b + @synthesizer"},
+		{label: "单人原生 (solo)", mode: "solo", template: "", desc: "轻量单人原生会话模式"},
+	}
 
 	addRoleChoices      = []string{"worker", "verifier", "monitor"}
 	addRoleLabels       = []string{"worker 开发", "verifier 评审", "monitor 巡检"}
 	addRoleDefaultNames = []string{"coder", "verifier", "monitor"}
 
-	addDriverChoices    = []string{"codex", "agy"}
+	addDriverChoices    = []string{"codex", "agy", "claude", "gemini", "opencode", "acp"}
 	addWorkspaceChoices = []string{"inherit", "worktree", "external", "readonly"}
 	addWorkspaceLabels  = []string{"inherit 原地目录", "worktree 独立分支", "external 已有目录", "readonly 只读"}
 )
@@ -137,6 +184,7 @@ func (m *BoardModel) openLaunchpadModalForRepo(repoRoot string) {
 		}
 	}
 	m.launchModelIdx = 0
+	m.launchPresetIdx = 0
 	m.launchModelInput = newTextInput("自定义模型名（留空继承 CLI 默认）")
 	m.launchModelInput.SetValue("")
 	m.launchModelInput.Blur()
@@ -377,6 +425,10 @@ func (m *BoardModel) rebuildPaletteItems() {
 		actions := []paletteItem{
 			{kind: "action", badge: "ACT", label: "打开当前角色 Shell 终端 (T)", detail: m.activeWorkspaceDir(), actionID: "open_shell"},
 			{kind: "action", badge: "ACT", label: "新建 Hive Session (N)", detail: m.effectiveRepoRoot(), actionID: "new_session"},
+			{kind: "action", badge: "ACT", label: "查看项目长期记忆 (.hive/MEMORY.md)", detail: "阅读跨会话项目记忆与踩坑沉淀", actionID: "view_memory"},
+			{kind: "action", badge: "ACT", label: "查看当前会话自动触发器 (Triggers)", detail: "条件等待与定时 Cron 巡检任务", actionID: "view_triggers"},
+			{kind: "action", badge: "ACT", label: "查看远端配对节点 (Peers)", detail: "跨机器分布式执行节点列表", actionID: "view_peers"},
+			{kind: "action", badge: "ACT", label: "归档当前会话并沉淀记忆", detail: "归档当前 Session 并写入 .hive/MEMORY.md", actionID: "archive_with_memory"},
 			{kind: "action", badge: "ACT", label: "添加项目目录（0 强制 Worktree）", detail: "注册任意文件夹到左栏", actionID: "add_project"},
 			{kind: "action", badge: "ACT", label: "切换配色主题 (Ctrl+T)", detail: "当前: " + ThemeByID(m.themeID).Name, actionID: "theme_picker"},
 			{kind: "action", badge: "ACT", label: "打开设置中心 (Ctrl+, / /settings)", detail: "主题 / L0 内存·Swap·磁盘阈值 / 空闲休眠", actionID: "open_settings"},
@@ -528,7 +580,64 @@ func (m *BoardModel) syncEditPlanFocus() {
 	}
 }
 
-func (m *BoardModel) openAddWorkerModal() {
+func (m *BoardModel) addWorkerFields() []addWorkerField {
+	fields := []addWorkerField{
+		addFieldRole,
+		addFieldDriver,
+		addFieldWorkspace,
+		addFieldName,
+		addFieldModel,
+	}
+	if m.addWorkspaceIdx >= 0 && m.addWorkspaceIdx < len(addWorkspaceChoices) && addWorkspaceChoices[m.addWorkspaceIdx] == "external" {
+		fields = append(fields, addFieldExternalPath)
+	}
+	if len(m.status.Session.SubRepos) > 0 {
+		fields = append(fields, addFieldPrimaryRepo)
+	}
+	fields = append(fields, addFieldRemotePeer)
+	return fields
+}
+
+func (m *BoardModel) currentAddWorkerField() addWorkerField {
+	fields := m.addWorkerFields()
+	if m.addFocus < 0 || m.addFocus >= len(fields) {
+		m.addFocus = 0
+	}
+	return fields[m.addFocus]
+}
+
+func (m *BoardModel) addPrimaryRepoOptions() []labeledOption {
+	opts := []labeledOption{{value: "", label: "默认主仓"}}
+	for _, sr := range m.status.Session.SubRepos {
+		name := strings.TrimSpace(sr.Name)
+		if name == "" {
+			name = filepath.Base(strings.TrimSpace(sr.Path))
+		}
+		if name == "" {
+			continue
+		}
+		opts = append(opts, labeledOption{value: name, label: name})
+	}
+	return opts
+}
+
+func (m *BoardModel) addRemotePeerOptions() []labeledOption {
+	opts := []labeledOption{{value: "", label: "本机 (Local)"}}
+	for _, p := range m.addPeerList {
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
+			continue
+		}
+		lbl := name
+		if u := strings.TrimSpace(p.URL); u != "" {
+			lbl = fmt.Sprintf("%s (%s)", name, u)
+		}
+		opts = append(opts, labeledOption{value: name, label: lbl})
+	}
+	return opts
+}
+
+func (m *BoardModel) openAddWorkerModal() tea.Cmd {
 	m.modal = modalAddWorker
 	m.addFocus = 0
 	m.addRoleIdx = 0
@@ -542,6 +651,8 @@ func (m *BoardModel) openAddWorkerModal() {
 	}
 	m.addModelIdx = 0
 	m.addWorkspaceIdx = 0
+	m.addPrimaryRepoIdx = 0
+	m.addRemotePeerIdx = 0
 
 	defaultName := m.nextAvailableMemberName(addRoleDefaultNames[0])
 	m.addNameInput = newTextInput("角色名称（如 coder / verifier）")
@@ -559,6 +670,173 @@ func (m *BoardModel) openAddWorkerModal() {
 	m.addPathInput.Blur()
 	m.pathCandidateIdx = 0
 	m.refreshPathCompletion("")
+
+	if m.client != nil {
+		m.addPeersLoading = true
+		return m.loadPeersCmd(false)
+	}
+	m.addPeersLoading = false
+	return nil
+}
+
+func (m *BoardModel) openMemoryInfoModal(doc memory.MemoryDoc, repoRoot string) {
+	m.modal = modalInfoViewer
+	m.infoModalKind = "memory"
+	m.infoModalTitle = "项目长期记忆 (.hive/MEMORY.md)"
+	m.infoModalScroll = 0
+	m.infoModalRepoRoot = strings.TrimSpace(repoRoot)
+	if m.infoModalRepoRoot == "" && strings.TrimSpace(doc.Path) != "" {
+		m.infoModalRepoRoot = filepath.Dir(filepath.Dir(doc.Path))
+	}
+	m.infoModalMemExists = doc.Version > 0 || strings.TrimSpace(doc.Content) != ""
+
+	var lines []string
+	pathLabel := doc.Path
+	if pathLabel == "" && m.infoModalRepoRoot != "" {
+		pathLabel = memory.MemoryPath(m.infoModalRepoRoot)
+	}
+	meta := fmt.Sprintf("版本: v%d  ·  体积: %d B / 16 KiB", doc.Version, doc.ByteSize)
+	if doc.UpdatedAt > 0 {
+		meta += "  ·  更新: " + time.Unix(doc.UpdatedAt, 0).Format("2006-01-02 15:04")
+	}
+	lines = append(lines, styleHeaderMeta.Render(meta))
+	if pathLabel != "" {
+		lines = append(lines, styleMuted.Render("路径: "+pathLabel))
+	}
+	lines = append(lines, "")
+	if strings.TrimSpace(doc.Content) == "" {
+		lines = append(lines,
+			styleMuted.Render("当前项目尚无长期记忆记录。"),
+			styleMuted.Render("可在 Ctrl+K 选择「归档当前会话并沉淀记忆」，或执行 `hive memory write` 写入经验。"),
+		)
+	} else {
+		for _, ln := range strings.Split(strings.ReplaceAll(doc.Content, "\r\n", "\n"), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(ln), "## ") {
+				lines = append(lines, styleSectionTitle.Render(ln))
+			} else if strings.HasPrefix(strings.TrimSpace(ln), "# ") {
+				lines = append(lines, styleBrand.Render(ln))
+			} else {
+				lines = append(lines, ln)
+			}
+		}
+	}
+	m.infoModalLines = lines
+}
+
+func (m *BoardModel) openTriggersInfoModal(sessionID string, triggers []store.Trigger) {
+	m.modal = modalInfoViewer
+	m.infoModalKind = "triggers"
+	m.infoModalTitle = fmt.Sprintf("当前会话自动触发器 (Triggers · %d)", len(triggers))
+	m.infoModalScroll = 0
+	m.infoModalRepoRoot = ""
+	m.infoModalMemExists = false
+
+	var lines []string
+	lines = append(lines, styleMuted.Render("Session: "+sessionID))
+	lines = append(lines, "")
+	if len(triggers) == 0 {
+		lines = append(lines,
+			styleMuted.Render("当前会话暂无自动触发器。"),
+			styleMuted.Render("可通过 CLI 添加条件等待或定时巡检："),
+			styleFooterKey.Render("  hive trigger add --kind condition --expr 'test -f ready.flag' --wake coder"),
+			styleFooterKey.Render("  hive trigger add --kind cron --expr '@every 5m' --wake coord"),
+		)
+	} else {
+		for _, tr := range triggers {
+			name := strings.TrimSpace(tr.Name)
+			if name == "" {
+				name = tr.ID
+			}
+			statusStyle := styleMuted
+			switch strings.ToLower(strings.TrimSpace(tr.Status)) {
+			case "active":
+				statusStyle = styleOK
+			case "expired", "failed":
+				statusStyle = styleError
+			case "fired":
+				statusStyle = styleWarn
+			}
+			runs := fmt.Sprintf("runs=%d", tr.RunCount)
+			if tr.MaxRuns > 0 {
+				runs = fmt.Sprintf("runs=%d/%d", tr.RunCount, tr.MaxRuns)
+			}
+			lines = append(lines,
+				fmt.Sprintf("%s %s  %s  %s",
+					styleFooterKey.Render("["+tr.Kind+"]"),
+					styleHeaderMeta.Render(name),
+					statusStyle.Render("["+tr.Status+"]"),
+					styleMuted.Render(runs),
+				),
+				styleMuted.Render(fmt.Sprintf("  ID: %s  ·  表达式: %s  ·  唤醒: @%s", tr.ID, tr.Expr, tr.WakeMember)),
+			)
+			if strings.TrimSpace(tr.LastResult) != "" {
+				lines = append(lines, styleMuted.Render("  最近结果: "+strings.TrimSpace(tr.LastResult)))
+			}
+			lines = append(lines, "")
+		}
+	}
+	m.infoModalLines = lines
+}
+
+func (m *BoardModel) openPeersInfoModal(peers []remote.PeerConfig) {
+	m.modal = modalInfoViewer
+	m.infoModalKind = "peers"
+	m.infoModalTitle = fmt.Sprintf("远端配对节点 (Peers · %d)", len(peers))
+	m.infoModalScroll = 0
+	m.infoModalRepoRoot = ""
+	m.infoModalMemExists = false
+
+	var lines []string
+	if len(peers) == 0 {
+		lines = append(lines,
+			styleMuted.Render("本机尚未配对任何远端执行节点。"),
+			"",
+			styleHeaderMeta.Render("远端宿主机启动网关："),
+			styleFooterKey.Render("  hive serve --listen 0.0.0.0:9477 --token <你的密钥>"),
+			"",
+			styleHeaderMeta.Render("本机添加配对节点："),
+			styleFooterKey.Render("  hive peer add linux-gpu http://192.168.1.20:9477 --token <你的密钥>"),
+		)
+	} else {
+		for _, p := range peers {
+			lines = append(lines,
+				fmt.Sprintf("%s  %s",
+					styleOK.Render("● "+p.Name),
+					styleHeaderMeta.Render(p.URL),
+				),
+			)
+			meta := ""
+			if strings.TrimSpace(p.DefaultWorkDir) != "" {
+				meta = "默认目录: " + p.DefaultWorkDir
+			}
+			if p.AddedAt > 0 {
+				if meta != "" {
+					meta += "  ·  "
+				}
+				meta += "配对时间: " + time.Unix(p.AddedAt, 0).Format("2006-01-02 15:04")
+			}
+			if meta != "" {
+				lines = append(lines, styleMuted.Render("  "+meta))
+			}
+			lines = append(lines, "")
+		}
+		lines = append(lines, styleMuted.Render("在「添加角色」弹窗中可直接将新角色绑定至以上远端节点执行。"))
+	}
+	m.infoModalLines = lines
+}
+
+func (m *BoardModel) openArchiveMemoryModal(sid, name string) {
+	if strings.TrimSpace(sid) == "" {
+		m.setNotice("请先进入一个活跃 Session 再归档沉淀记忆", true)
+		return
+	}
+	m.modal = modalArchiveMemory
+	m.archiveMemSessionID = sid
+	m.archiveMemSessionName = name
+	m.archiveMemInput = newTextInput("留空则自动汇总里程碑，或手写关键结论写入 .hive/MEMORY.md")
+	m.archiveMemInput.CharLimit = 512
+	m.archiveMemInput.SetValue("")
+	m.archiveMemInput.Focus()
 }
 
 func (m *BoardModel) openMemberMenuModal() {
@@ -650,6 +928,7 @@ func (m *BoardModel) openSessionMenuModal(node treeNode) {
 		{id: "sess_add_worker", label: "➕ 向此 Session 添加新角色"},
 		{id: "sess_plan", label: "📋 编辑全局计划 (PLAN)"},
 		{id: "sess_shell", label: "⌨ 在此目录打开中列 Shell 终端 (T)"},
+		{id: "sess_archive_memory", label: "🧠 归档此 Session 并沉淀长期记忆"},
 		{id: "sess_archive", label: "📦 归档此 Session（释放主树）"},
 		{id: "sess_delete", label: "🗑 删除此 Session 及隔离 Worktree"},
 	}
@@ -671,7 +950,8 @@ func (m *BoardModel) openProjectMenuModal(node treeNode) {
 }
 
 func (m *BoardModel) syncAddWorkerFocus() {
-	if m.addFocus == 3 {
+	curField := m.currentAddWorkerField()
+	if curField == addFieldName {
 		m.addNameInput.Focus()
 	} else {
 		m.addNameInput.Blur()
@@ -685,12 +965,12 @@ func (m *BoardModel) syncAddWorkerFocus() {
 	if m.addModelIdx >= len(choices) {
 		m.addModelIdx = 0
 	}
-	if m.addFocus == 4 && len(choices) > 0 && choices[m.addModelIdx].value == customModelSentinel {
+	if curField == addFieldModel && len(choices) > 0 && choices[m.addModelIdx].value == customModelSentinel {
 		m.addModelInput.Focus()
 	} else {
 		m.addModelInput.Blur()
 	}
-	if m.addFocus == 5 {
+	if curField == addFieldExternalPath {
 		m.addPathInput.Focus()
 		m.refreshPathCompletion(m.addPathInput.Value())
 	} else {
@@ -742,6 +1022,49 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 	switch m.modal {
 	case modalHelp:
 		return m.updateHelpModal(msg)
+
+	case modalInfoViewer:
+		switch key {
+		case "q", "enter":
+			if m.isPopupMode() {
+				m.Close()
+				return tea.Quit
+			}
+			m.modal = modalNone
+			return nil
+		case "e":
+			if !m.isPopupMode() && m.infoModalKind == "memory" && m.infoModalMemExists && m.infoModalRepoRoot != "" {
+				root := m.infoModalRepoRoot
+				m.modal = modalNone
+				return m.openFilePreviewCmd(root, ".hive/MEMORY.md", "file", true)
+			}
+			return nil
+		case "up", "k":
+			if m.infoModalScroll > 0 {
+				m.infoModalScroll--
+			}
+		case "down", "j":
+			m.infoModalScroll++
+		case "pgup", "ctrl+u":
+			m.infoModalScroll = maxInt(0, m.infoModalScroll-8)
+		case "pgdown", "ctrl+d":
+			m.infoModalScroll += 8
+		}
+		return nil
+
+	case modalArchiveMemory:
+		if key == "enter" {
+			sid := m.archiveMemSessionID
+			name := m.archiveMemSessionName
+			note := strings.TrimSpace(m.archiveMemInput.Value())
+			if !m.isPopupMode() {
+				m.modal = modalNone
+			}
+			return m.archiveSessionWithMemoryCmd(sid, name, note)
+		}
+		var cmd tea.Cmd
+		m.archiveMemInput, cmd = m.archiveMemInput.Update(msg)
+		return cmd
 
 	case modalSettings:
 		return m.updateSettingsModal(msg)
@@ -1025,6 +1348,9 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 		if m.launchDriverIdx >= len(clis) {
 			m.launchDriverIdx = 0
 		}
+		if m.launchPresetIdx < 0 || m.launchPresetIdx >= len(launchPresetChoices) {
+			m.launchPresetIdx = 0
+		}
 		drv := clis[m.launchDriverIdx].ID
 		modelChoices := m.modelChoicesForDriver(drv)
 		if m.launchModelIdx >= len(modelChoices) {
@@ -1034,11 +1360,11 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 
 		switch key {
 		case "tab", "down":
-			m.launchFocus = (m.launchFocus + 1) % 4
+			m.launchFocus = (m.launchFocus + 1) % 5
 			m.syncLaunchpadFocus()
 			return nil
 		case "shift+tab", "up":
-			m.launchFocus = (m.launchFocus + 3) % 4
+			m.launchFocus = (m.launchFocus + 4) % 5
 			m.syncLaunchpadFocus()
 			return nil
 		case "left":
@@ -1054,6 +1380,10 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 				return nil
 			}
 			if m.launchFocus == 3 {
+				m.launchPresetIdx = (m.launchPresetIdx + len(launchPresetChoices) - 1) % len(launchPresetChoices)
+				return nil
+			}
+			if m.launchFocus == 4 {
 				m.launchActionIdx = (m.launchActionIdx + 1) % 2
 				return nil
 			}
@@ -1070,6 +1400,10 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 				return nil
 			}
 			if m.launchFocus == 3 {
+				m.launchPresetIdx = (m.launchPresetIdx + 1) % len(launchPresetChoices)
+				return nil
+			}
+			if m.launchFocus == 4 {
 				m.launchActionIdx = (m.launchActionIdx + 1) % 2
 				return nil
 			}
@@ -1083,12 +1417,13 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 			if chosenModel == customModelSentinel {
 				chosenModel = strings.TrimSpace(m.launchModelInput.Value())
 			}
-			openCoord := key == "ctrl+o" || (m.launchFocus == 3 && m.launchActionIdx == 1)
+			preset := launchPresetChoices[m.launchPresetIdx]
+			openCoord := key == "ctrl+o" || (m.launchFocus == 4 && m.launchActionIdx == 1)
 			if !m.isPopupMode() {
 				m.modal = modalNone
 			}
 			m.setNotice("正在创建 Hive Session...", false)
-			return m.createSessionForRepoCmd(targetRepo, name, drv, chosenModel, openCoord)
+			return m.createSessionWithOptionsCmd(targetRepo, name, preset.mode, preset.template, drv, chosenModel, openCoord)
 		}
 		if m.launchFocus == 0 {
 			var cmd tea.Cmd
@@ -1112,12 +1447,23 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 		if m.addModelIdx >= len(modelChoices) {
 			m.addModelIdx = 0
 		}
-		isCustomModel := m.addFocus == 4 && len(modelChoices) > 0 && modelChoices[m.addModelIdx].value == customModelSentinel
-		totalFields := 5
-		if addWorkspaceChoices[m.addWorkspaceIdx] == "external" {
-			totalFields = 6
+		fields := m.addWorkerFields()
+		totalFields := len(fields)
+		if m.addFocus < 0 || m.addFocus >= totalFields {
+			m.addFocus = 0
 		}
-		if m.addFocus == 5 {
+		curField := fields[m.addFocus]
+		isCustomModel := curField == addFieldModel && len(modelChoices) > 0 && modelChoices[m.addModelIdx].value == customModelSentinel
+		primaryOpts := m.addPrimaryRepoOptions()
+		if m.addPrimaryRepoIdx < 0 || m.addPrimaryRepoIdx >= len(primaryOpts) {
+			m.addPrimaryRepoIdx = 0
+		}
+		peerOpts := m.addRemotePeerOptions()
+		if m.addRemotePeerIdx < 0 || m.addRemotePeerIdx >= len(peerOpts) {
+			m.addRemotePeerIdx = 0
+		}
+
+		if curField == addFieldExternalPath {
 			switch key {
 			case "ctrl+p":
 				if m.pathCandidateIdx > 0 {
@@ -1163,54 +1509,60 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 			m.syncAddWorkerFocus()
 			return nil
 		case "left":
-			switch m.addFocus {
-			case 0:
+			switch curField {
+			case addFieldRole:
 				m.addRoleIdx = (m.addRoleIdx + len(addRoleChoices) - 1) % len(addRoleChoices)
 				m.maybeRefreshAutoMemberName()
 				return nil
-			case 1:
+			case addFieldDriver:
 				m.addDriverIdx = (m.addDriverIdx + len(clis) - 1) % len(clis)
 				m.addModelIdx = 0
 				m.syncAddWorkerFocus()
 				return nil
-			case 2:
+			case addFieldWorkspace:
 				m.addWorkspaceIdx = (m.addWorkspaceIdx + len(addWorkspaceChoices) - 1) % len(addWorkspaceChoices)
-				if m.addFocus >= 5 && addWorkspaceChoices[m.addWorkspaceIdx] != "external" {
-					m.addFocus = 2
-				}
 				m.syncAddWorkerFocus()
 				return nil
-			case 4:
+			case addFieldModel:
 				if !isCustomModel || m.addModelInput.Position() == 0 {
 					m.addModelIdx = (m.addModelIdx + len(modelChoices) - 1) % len(modelChoices)
 					m.syncAddWorkerFocus()
 					return nil
 				}
+			case addFieldPrimaryRepo:
+				m.addPrimaryRepoIdx = (m.addPrimaryRepoIdx + len(primaryOpts) - 1) % len(primaryOpts)
+				return nil
+			case addFieldRemotePeer:
+				m.addRemotePeerIdx = (m.addRemotePeerIdx + len(peerOpts) - 1) % len(peerOpts)
+				return nil
 			}
 		case "right", " ":
-			switch m.addFocus {
-			case 0:
+			switch curField {
+			case addFieldRole:
 				m.addRoleIdx = (m.addRoleIdx + 1) % len(addRoleChoices)
 				m.maybeRefreshAutoMemberName()
 				return nil
-			case 1:
+			case addFieldDriver:
 				m.addDriverIdx = (m.addDriverIdx + 1) % len(clis)
 				m.addModelIdx = 0
 				m.syncAddWorkerFocus()
 				return nil
-			case 2:
+			case addFieldWorkspace:
 				m.addWorkspaceIdx = (m.addWorkspaceIdx + 1) % len(addWorkspaceChoices)
-				if m.addFocus >= 5 && addWorkspaceChoices[m.addWorkspaceIdx] != "external" {
-					m.addFocus = 2
-				}
 				m.syncAddWorkerFocus()
 				return nil
-			case 4:
+			case addFieldModel:
 				if !isCustomModel || (key == "right" && m.addModelInput.Position() == len([]rune(m.addModelInput.Value()))) {
 					m.addModelIdx = (m.addModelIdx + 1) % len(modelChoices)
 					m.syncAddWorkerFocus()
 					return nil
 				}
+			case addFieldPrimaryRepo:
+				m.addPrimaryRepoIdx = (m.addPrimaryRepoIdx + 1) % len(primaryOpts)
+				return nil
+			case addFieldRemotePeer:
+				m.addRemotePeerIdx = (m.addRemotePeerIdx + 1) % len(peerOpts)
+				return nil
 			}
 		case "enter":
 			name := strings.TrimSpace(strings.TrimPrefix(m.addNameInput.Value(), "@"))
@@ -1227,13 +1579,21 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 			if ws == "external" {
 				extPath = strings.TrimSpace(m.addPathInput.Value())
 			}
+			primaryRepo := ""
+			if len(m.status.Session.SubRepos) > 0 && m.addPrimaryRepoIdx >= 0 && m.addPrimaryRepoIdx < len(primaryOpts) {
+				primaryRepo = primaryOpts[m.addPrimaryRepoIdx].value
+			}
+			remotePeer := ""
+			if m.addRemotePeerIdx >= 0 && m.addRemotePeerIdx < len(peerOpts) {
+				remotePeer = peerOpts[m.addRemotePeerIdx].value
+			}
 			if !m.isPopupMode() {
 				m.modal = modalNone
 			}
 			m.setNotice(fmt.Sprintf("正在创建角色 @%s (%s/%s)...", name, role, drv), false)
-			return m.addWorkerWithPathCmd(name, role, drv, ws, model, extPath)
+			return m.addWorkerWithOptionsCmd(name, role, drv, ws, model, extPath, primaryRepo, remotePeer)
 		}
-		if m.addFocus == 3 {
+		if curField == addFieldName {
 			var cmd tea.Cmd
 			m.addNameInput, cmd = m.addNameInput.Update(msg)
 			return cmd
@@ -1243,7 +1603,7 @@ func (m *BoardModel) updateModal(msg tea.KeyMsg) tea.Cmd {
 			m.addModelInput, cmd = m.addModelInput.Update(msg)
 			return cmd
 		}
-		if m.addFocus == 5 {
+		if curField == addFieldExternalPath {
 			var cmd tea.Cmd
 			m.addPathInput, cmd = m.addPathInput.Update(msg)
 			m.pathCandidateIdx = 0
@@ -1565,6 +1925,9 @@ func (m *BoardModel) executeSessionMenuAction(action string) tea.Cmd {
 		return nil
 	case "sess_shell":
 		return m.activateShellInCenterCmd()
+	case "sess_archive_memory":
+		m.openArchiveMemoryModal(sid, m.memberMenuTarget)
+		return nil
 	case "sess_archive":
 		return m.archiveSessionCmd(sid, m.memberMenuTarget)
 	case "sess_delete":
@@ -1617,6 +1980,15 @@ func (m *BoardModel) executePaletteItem(item paletteItem) tea.Cmd {
 			return m.activateShellInCenterCmd()
 		case "new_session":
 			m.openLaunchpadModalForRepo(m.activeProjectRoot())
+			return nil
+		case "view_memory":
+			return m.loadMemoryForViewerCmd()
+		case "view_triggers":
+			return m.loadTriggersForViewerCmd()
+		case "view_peers":
+			return m.loadPeersCmd(true)
+		case "archive_with_memory":
+			m.openArchiveMemoryModal(m.sessionID, m.status.Session.Name)
 			return nil
 		case "add_project":
 			m.openAddProjectModal()
@@ -1676,6 +2048,53 @@ func renderRadioGroup(labels []string, selected int) string {
 	return strings.Join(parts, "   ")
 }
 
+// renderWrappedRadioGroup renders a labeled radio option group across one or more lines,
+// guaranteeing every emitted line stays strictly within innerW display columns (CJK-safe).
+func renderWrappedRadioGroup(prefix string, labels []string, selected int, innerW int) []string {
+	if innerW < 12 {
+		innerW = 12
+	}
+	prefixW := ansi.StringWidth(prefix)
+	indentW := prefixW
+	if indentW >= innerW-12 {
+		indentW = 2
+	}
+	indent := strings.Repeat(" ", indentW)
+
+	var rows []string
+	curLine := prefix
+	curW := prefixW
+	countOnLine := 0
+
+	for i, lbl := range labels {
+		var opt string
+		if i == selected {
+			opt = styleRadioActive.Render("(●) " + lbl)
+		} else {
+			opt = styleRadioInactive.Render("(○) " + lbl)
+		}
+		optW := ansi.StringWidth(opt)
+		sep := ""
+		sepW := 0
+		if countOnLine > 0 {
+			sep = "  "
+			sepW = 2
+		}
+		if countOnLine > 0 && curW+sepW+optW > innerW {
+			rows = append(rows, truncateANSI(curLine, innerW))
+			curLine = indent + opt
+			curW = indentW + optW
+			countOnLine = 1
+			continue
+		}
+		curLine += sep + opt
+		curW += sepW + optW
+		countOnLine++
+	}
+	rows = append(rows, truncateANSI(curLine, innerW))
+	return rows
+}
+
 func (m *BoardModel) renderModal(width, height int) string {
 	preferredW := minInt(74, maxInt(36, width-6))
 	inputW := maxInt(16, preferredW-22)
@@ -1683,6 +2102,63 @@ func (m *BoardModel) renderModal(width, height int) string {
 	switch m.modal {
 	case modalHelp:
 		return m.renderHelpModal(width, height)
+
+	case modalInfoViewer:
+		boxW := minInt(86, maxInt(44, width-6))
+		if m.isPopupMode() {
+			boxW = maxInt(44, width)
+		}
+		innerW := maxInt(20, boxW-4)
+		var wrapped []string
+		for _, ln := range m.infoModalLines {
+			if ln == "" {
+				wrapped = append(wrapped, "")
+				continue
+			}
+			wrapped = append(wrapped, wrapTextANSI(ln, innerW)...)
+		}
+		maxBody := maxInt(5, height-9)
+		if m.isPopupMode() {
+			maxBody = maxInt(5, height-7)
+		}
+		if m.infoModalScroll > maxInt(0, len(wrapped)-maxBody) {
+			m.infoModalScroll = maxInt(0, len(wrapped)-maxBody)
+		}
+		end := minInt(len(wrapped), m.infoModalScroll+maxBody)
+		visible := append([]string{}, wrapped[m.infoModalScroll:end]...)
+		hint := "↑/↓ 或 PgUp/PgDn 滚动  │  Esc / q / Enter 关闭"
+		if !m.isPopupMode() && m.infoModalKind == "memory" && m.infoModalMemExists && m.infoModalRepoRoot != "" {
+			hint = "↑/↓ 滚动  │  e 在阅读器打开 MEMORY.md  │  Esc / q 关闭"
+		}
+		visible = append(visible, "", truncateANSI(styleMuted.Render(hint), innerW))
+		title := m.infoModalTitle
+		if title == "" {
+			title = "详情"
+		}
+		return m.renderModalFrame(title, visible, width, height, boxW)
+
+	case modalArchiveMemory:
+		boxW := minInt(78, maxInt(40, width-6))
+		if m.isPopupMode() {
+			boxW = maxInt(40, width)
+		}
+		innerW := maxInt(20, boxW-4)
+		m.archiveMemInput.Width = maxInt(18, innerW-4)
+		sessTitle := m.archiveMemSessionName
+		if sessTitle == "" {
+			sessTitle = m.archiveMemSessionID
+		} else if m.archiveMemSessionID != "" {
+			sessTitle = fmt.Sprintf("%s (%s)", sessTitle, m.archiveMemSessionID)
+		}
+		lines := []string{
+			truncateANSI(styleHeaderMeta.Render("目标会话: "+sessTitle), innerW),
+			truncateANSI(styleMuted.Render("归档后将释放主工作树并向 .hive/MEMORY.md 追加一条长期记忆："), innerW),
+			"",
+			renderSafeTextInput(m.archiveMemInput),
+			"",
+			truncateANSI(styleMuted.Render("留空直接按 Enter 将由 hived 自动汇总关键里程碑  │  Esc 取消"), innerW),
+		}
+		return m.renderModalFrame("归档当前会话并沉淀记忆", lines, width, height, boxW)
 
 	case modalSettings:
 		return m.renderSettingsModal(width, height)
@@ -1860,8 +2336,9 @@ func (m *BoardModel) renderModal(width, height int) string {
 		if m.isPopupMode() {
 			boxW = maxInt(44, width)
 		}
-		m.launchNameInput.Width = maxInt(18, boxW-22)
-		m.launchModelInput.Width = maxInt(18, boxW-22)
+		innerW := maxInt(20, boxW-4)
+		m.launchNameInput.Width = maxInt(18, innerW-16)
+		m.launchModelInput.Width = maxInt(18, innerW-16)
 		repoLabel := m.launchModalRepoRoot()
 		if repoLabel == "" {
 			repoLabel = "(当前目录)"
@@ -1869,6 +2346,9 @@ func (m *BoardModel) renderModal(width, height int) string {
 		clis := m.supportedCLIChoices()
 		if m.launchDriverIdx >= len(clis) {
 			m.launchDriverIdx = 0
+		}
+		if m.launchPresetIdx < 0 || m.launchPresetIdx >= len(launchPresetChoices) {
+			m.launchPresetIdx = 0
 		}
 		drvLabels := make([]string, len(clis))
 		for i, c := range clis {
@@ -1880,6 +2360,7 @@ func (m *BoardModel) renderModal(width, height int) string {
 			m.launchModelIdx = 0
 		}
 		curModelChoice := modelChoices[m.launchModelIdx]
+		curPreset := launchPresetChoices[m.launchPresetIdx]
 
 		pfx := func(idx int) string {
 			if m.launchFocus == idx {
@@ -1890,7 +2371,7 @@ func (m *BoardModel) renderModal(width, height int) string {
 
 		btn0 := styleButtonInactive.Render("立即创建并进入")
 		btn1 := styleButtonInactive.Render("创建并启动 @coord")
-		if m.launchFocus == 3 {
+		if m.launchFocus == 4 {
 			if m.launchActionIdx == 0 {
 				btn0 = styleButtonActive.Render("立即创建并进入")
 			} else {
@@ -1904,19 +2385,24 @@ func (m *BoardModel) renderModal(width, height int) string {
 		if curModelChoice.value == customModelSentinel {
 			modelLine = pfx(2) + styleHeaderMeta.Render("自定义模型: ") + renderSafeTextInput(m.launchModelInput) + styleMuted.Render(" (◀ 切回预设)")
 		}
+		presetLine := pfx(3) + styleHeaderMeta.Render("团队模板: ") + styleFooterKey.Render("◀ "+curPreset.label+" ▶")
 
 		lines := []string{
-			styleMuted.Render("目标项目: " + repoLabel),
+			truncateANSI(styleMuted.Render("目标项目: "+repoLabel), innerW),
 			"",
 			pfx(0) + styleHeaderMeta.Render("会话名称: ") + renderSafeTextInput(m.launchNameInput),
-			pfx(1) + styleHeaderMeta.Render("协调驱动: ") + renderRadioGroup(drvLabels, m.launchDriverIdx),
-			modelLine,
-			styleMuted.Render("  ✓=本机已检出 CLI，○=未在 PATH 检出；模型列表随驱动实时联动"),
-			"",
-			pfx(3) + btn0 + "   " + btn1,
-			"",
-			styleMuted.Render("Enter 立即创建  │  ↑/↓ 切换行  │  ←/→ 切换驱动与模型  │  Esc 取消"),
 		}
+		lines = append(lines, renderWrappedRadioGroup(pfx(1)+styleHeaderMeta.Render("协调驱动: "), drvLabels, m.launchDriverIdx, innerW)...)
+		lines = append(lines,
+			truncateANSI(modelLine, innerW),
+			truncateANSI(presetLine, innerW),
+			truncateANSI(styleMuted.Render("  模板说明: "+curPreset.desc), innerW),
+			truncateANSI(styleMuted.Render("  ✓=本机已检出 CLI，○=未在 PATH 检出；支持 6 大一等驱动"), innerW),
+			"",
+			pfx(4)+btn0+"   "+btn1,
+			"",
+			truncateANSI(styleMuted.Render("Enter 创建  │  ↑/↓ 换行  │  ←/→ 切换驱动/模型/模板  │  Esc 取消"), innerW),
+		)
 		return m.renderModalFrame("新建隔离 Hive Session", lines, width, height, boxW)
 
 	case modalAddWorker:
@@ -1925,9 +2411,9 @@ func (m *BoardModel) renderModal(width, height int) string {
 			boxW = maxInt(44, width)
 		}
 		innerW := maxInt(20, boxW-4)
-		m.addNameInput.Width = maxInt(18, boxW-22)
-		m.addModelInput.Width = maxInt(18, boxW-22)
-		m.addPathInput.Width = maxInt(18, boxW-22)
+		m.addNameInput.Width = maxInt(18, innerW-16)
+		m.addModelInput.Width = maxInt(18, innerW-16)
+		m.addPathInput.Width = maxInt(18, innerW-16)
 
 		clis := m.supportedCLIChoices()
 		if m.addDriverIdx >= len(clis) {
@@ -1943,45 +2429,69 @@ func (m *BoardModel) renderModal(width, height int) string {
 			m.addModelIdx = 0
 		}
 		curModelChoice := modelChoices[m.addModelIdx]
+		curField := m.currentAddWorkerField()
+		primaryOpts := m.addPrimaryRepoOptions()
+		if m.addPrimaryRepoIdx < 0 || m.addPrimaryRepoIdx >= len(primaryOpts) {
+			m.addPrimaryRepoIdx = 0
+		}
+		peerOpts := m.addRemotePeerOptions()
+		if m.addRemotePeerIdx < 0 || m.addRemotePeerIdx >= len(peerOpts) {
+			m.addRemotePeerIdx = 0
+		}
 
-		pfx := func(idx int) string {
-			if m.addFocus == idx {
+		pfxField := func(f addWorkerField) string {
+			if curField == f {
 				return "▸ "
 			}
 			return "  "
 		}
-		modelRow := pfx(4) + styleHeaderMeta.Render("指定模型: ") + styleFooterKey.Render("◀ "+curModelChoice.label+" ▶")
+		modelRow := pfxField(addFieldModel) + styleHeaderMeta.Render("指定模型: ") + styleFooterKey.Render("◀ "+curModelChoice.label+" ▶")
 		if curModelChoice.value == customModelSentinel {
-			modelRow = pfx(4) + styleHeaderMeta.Render("自定义模型: ") + renderSafeTextInput(m.addModelInput) + styleMuted.Render(" (◀ 切回预设)")
+			modelRow = pfxField(addFieldModel) + styleHeaderMeta.Render("自定义模型: ") + renderSafeTextInput(m.addModelInput) + styleMuted.Render(" (◀ 切回预设)")
 		}
-		lines := []string{
-			pfx(0) + styleHeaderMeta.Render("角色职责: ") + renderRadioGroup(addRoleLabels, m.addRoleIdx),
-			pfx(1) + styleHeaderMeta.Render("底层驱动: ") + renderRadioGroup(drvLabels, m.addDriverIdx),
-			pfx(2) + styleHeaderMeta.Render("工作区:   ") + renderRadioGroup(addWorkspaceLabels, m.addWorkspaceIdx),
-			pfx(3) + styleHeaderMeta.Render("角色名称: ") + renderSafeTextInput(m.addNameInput),
-			modelRow,
-		}
+		var lines []string
+		lines = append(lines, renderWrappedRadioGroup(pfxField(addFieldRole)+styleHeaderMeta.Render("角色职责: "), addRoleLabels, m.addRoleIdx, innerW)...)
+		lines = append(lines, renderWrappedRadioGroup(pfxField(addFieldDriver)+styleHeaderMeta.Render("底层驱动: "), drvLabels, m.addDriverIdx, innerW)...)
+		lines = append(lines, renderWrappedRadioGroup(pfxField(addFieldWorkspace)+styleHeaderMeta.Render("工作区:   "), addWorkspaceLabels, m.addWorkspaceIdx, innerW)...)
+		lines = append(lines,
+			pfxField(addFieldName)+styleHeaderMeta.Render("角色名称: ")+renderSafeTextInput(m.addNameInput),
+			truncateANSI(modelRow, innerW),
+		)
 		if addWorkspaceChoices[m.addWorkspaceIdx] == "external" {
-			pathLine := pfx(5) + styleHeaderMeta.Render("已有目录: ") + renderSafeTextInput(m.addPathInput)
-			if m.addFocus == 5 && m.pathInlineSuffix != "" {
+			pathLine := pfxField(addFieldExternalPath) + styleHeaderMeta.Render("已有目录: ") + renderSafeTextInput(m.addPathInput)
+			if curField == addFieldExternalPath && m.pathInlineSuffix != "" {
 				pathLine += styleMuted.Render("  → " + m.pathInlineSuffix)
 			}
 			lines = append(lines, pathLine)
-			if m.addFocus == 5 && len(m.pathCandidates) > 0 {
+			if curField == addFieldExternalPath && len(m.pathCandidates) > 0 {
 				maxShow := minInt(4, len(m.pathCandidates))
 				for i := 0; i < maxShow; i++ {
 					cand := m.pathCandidates[i]
 					if i == m.pathCandidateIdx {
 						lines = append(lines, renderHighlightRow("    ▎ 📁 "+cand, innerW))
 					} else {
-						lines = append(lines, styleMuted.Render("      📁 "+cand))
+						lines = append(lines, truncateANSI(styleMuted.Render("      📁 "+cand), innerW))
 					}
 				}
 			}
 		}
+		if len(m.status.Session.SubRepos) > 0 {
+			curRepo := primaryOpts[m.addPrimaryRepoIdx]
+			repoRow := pfxField(addFieldPrimaryRepo) + styleHeaderMeta.Render("主责子仓: ") + styleFooterKey.Render("◀ "+curRepo.label+" ▶")
+			lines = append(lines, truncateANSI(repoRow, innerW))
+		}
+		curPeer := peerOpts[m.addRemotePeerIdx]
+		peerSuffix := ""
+		if m.addPeersLoading {
+			peerSuffix = styleMuted.Render(" (加载节点中...)")
+		} else if len(m.addPeerList) == 0 {
+			peerSuffix = styleMuted.Render(" (无已配对远端节点)")
+		}
+		peerRow := pfxField(addFieldRemotePeer) + styleHeaderMeta.Render("执行节点: ") + styleFooterKey.Render("◀ "+curPeer.label+" ▶") + peerSuffix
+		lines = append(lines, truncateANSI(peerRow, innerW))
 		lines = append(lines,
 			"",
-			styleOK.Render("任意行按 Enter 立即添加角色")+styleMuted.Render("  │  ↑/↓ 换行  │  ←/→ 切换驱动/模型  │  Tab 补全目录  │  Esc 取消"),
+			truncateANSI(styleOK.Render("任意行 Enter 创建")+styleMuted.Render(" │ ↑/↓ 换行 │ ←/→ 切驱动/模型/子仓/节点 │ Esc 取消"), innerW),
 		)
 		return m.renderModalFrame("向当前 Session 添加角色", lines, width, height, boxW)
 

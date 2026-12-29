@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -445,5 +446,265 @@ func TestDaemonBridgeInboundDecisionAndUntrustedEventAndOutboundNotify(t *testin
 	defer mu.Unlock()
 	if len(woken) == 0 {
 		t.Fatalf("expected worker1 to be woken after remote decide / untrusted event")
+	}
+}
+
+func TestNotifyConfigGetSaveHotReloadInboundAndTestRPC(t *testing.T) {
+	ctx := context.Background()
+	paths, srv, cli := startTestDaemon(t)
+	repo := initGitRepoForDaemon(t)
+
+	// Create a session with a pending decision card so we can verify live inbound HTTP /decide after hot-reload.
+	var created store.CreateSessionResult
+	if err := cli.Call(ctx, "session.create", CreateSessionParams{
+		Name:     "notify-hotreload",
+		RepoRoot: repo,
+		Empty:    true,
+	}, &created); err != nil {
+		t.Fatalf("session.create: %v", err)
+	}
+	sid := created.Session.ID
+
+	if err := cli.Call(ctx, "board.post", PostParams{
+		SessionID: sid,
+		Author:    "coord",
+		Mentions:  []string{"human"},
+		Type:      "QUESTION",
+		Title:     "热重载拍板测试",
+		Ask:       "确认方案？",
+		Options: []store.DecisionOption{
+			{ID: "opt_a", Label: "方案A", Recommended: true},
+			{ID: "opt_b", Label: "方案B"},
+		},
+	}, nil); err != nil {
+		t.Fatalf("post decision card: %v", err)
+	}
+
+	// 1. notify.get_config returns defaults & config_path.
+	var getRes NotifyConfigResult
+	if err := cli.Call(ctx, "notify.get_config", nil, &getRes); err != nil {
+		t.Fatalf("notify.get_config: %v", err)
+	}
+	if getRes.ConfigPath != paths.GlobalConfigPath {
+		t.Fatalf("expected config_path=%q, got %q", paths.GlobalConfigPath, getRes.ConfigPath)
+	}
+	if getRes.InboundListeningAddr != "" {
+		t.Fatalf("expected empty initial inbound_listening_addr, got %q", getRes.InboundListeningAddr)
+	}
+	if len(getRes.Notify.Events) != len(config.DefaultNotifyEvents()) {
+		t.Fatalf("unexpected default events: %+v", getRes.Notify.Events)
+	}
+
+	// 2. notify.test fails with clear Chinese error when no outbound channel is configured.
+	if err := cli.Call(ctx, "notify.test", nil, nil); err == nil || !strings.Contains(err.Error(), "尚未配置任何出站通知渠道") {
+		t.Fatalf("expected Chinese error when no outbound channel configured, got %v", err)
+	}
+
+	// 3. Start httptest receivers for Feishu and Generic Webhook.
+	var (
+		mu             sync.Mutex
+		feishuPayloads []string
+		genericEvents  []bridge.NotificationEvent
+	)
+	feishuSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		mu.Lock()
+		feishuPayloads = append(feishuPayloads, buf.String())
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"code":0,"msg":"ok"}`))
+	}))
+	defer feishuSrv.Close()
+
+	genericSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		var ev bridge.NotificationEvent
+		if err := json.NewDecoder(r.Body).Decode(&ev); err == nil {
+			mu.Lock()
+			genericEvents = append(genericEvents, ev)
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer genericSrv.Close()
+
+	srv.SetBridgeNotifier(bridge.NewNotifier(bridge.NotifierOptions{HTTPClient: feishuSrv.Client()}))
+
+	// 4. notify.save_config (direct object) saves global config and hot-starts inbound HTTP listener on port 1.
+	var saveRes1 NotifyConfigResult
+	if err := cli.Call(ctx, "notify.save_config", config.NotifyConfig{
+		FeishuWebhookURL:  feishuSrv.URL,
+		FeishuSecret:      "feishu-sec-1",
+		InboundListenAddr: "127.0.0.1:0",
+		InboundToken:      "tok-v1",
+		Events:            []string{"human_gate"},
+	}, &saveRes1); err != nil {
+		t.Fatalf("notify.save_config(v1): %v", err)
+	}
+	addr1 := saveRes1.InboundListeningAddr
+	if addr1 == "" {
+		t.Fatalf("expected non-empty inbound_listening_addr after save_config(v1)")
+	}
+
+	httpCli := &http.Client{Timeout: 3 * time.Second}
+	// Verify unauthorized call gets 401.
+	unauthReq, _ := http.NewRequest(http.MethodPost, "http://"+addr1, bytes.NewBufferString(`{"action":"event","session_id":"`+sid+`","title":"unauth"}`))
+	unauthResp, err := httpCli.Do(unauthReq)
+	if err != nil {
+		t.Fatalf("call inbound v1 (unauth): %v", err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 from inbound v1 without token, got %d", unauthResp.StatusCode)
+	}
+
+	// Verify authorized call with tok-v1 succeeds.
+	okReq1, _ := http.NewRequest(http.MethodPost, "http://"+addr1, bytes.NewBufferString(`{"action":"event","session_id":"`+sid+`","source":"webhook:v1","title":"热重载v1事件","body":"ok"}`))
+	okReq1.Header.Set("Authorization", "Bearer tok-v1")
+	okResp1, err := httpCli.Do(okReq1)
+	if err != nil {
+		t.Fatalf("call inbound v1 (auth): %v", err)
+	}
+	okResp1.Body.Close()
+	if okResp1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from inbound v1 with tok-v1, got %d", okResp1.StatusCode)
+	}
+
+	// 5a. Hot-reload on the EXACT SAME fixed listening address with a new token (must cleanly release old socket before rebinding).
+	var saveSamePort NotifyConfigResult
+	if err := cli.Call(ctx, "notify.save_config", config.NotifyConfig{
+		FeishuWebhookURL:  feishuSrv.URL,
+		FeishuSecret:      "feishu-sec-1",
+		InboundListenAddr: addr1,
+		InboundToken:      "tok-v1b",
+		Events:            []string{"human_gate"},
+	}, &saveSamePort); err != nil {
+		t.Fatalf("notify.save_config(same port hot-reload): %v", err)
+	}
+	if saveSamePort.InboundListeningAddr != addr1 {
+		t.Fatalf("expected same port %s after in-place hot-reload, got %s", addr1, saveSamePort.InboundListeningAddr)
+	}
+	samePortReq, _ := http.NewRequest(http.MethodPost, "http://"+addr1, bytes.NewBufferString(`{"action":"event","session_id":"`+sid+`","source":"webhook:v1b","title":"同端口热切换事件","body":"ok"}`))
+	samePortReq.Header.Set("Authorization", "Bearer tok-v1b")
+	samePortResp, err := httpCli.Do(samePortReq)
+	if err != nil {
+		t.Fatalf("call inbound same port with tok-v1b: %v", err)
+	}
+	samePortResp.Body.Close()
+	if samePortResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on same-port hot-reloaded listener with tok-v1b, got %d", samePortResp.StatusCode)
+	}
+
+	// 5b. notify.save_config (wrapped {"notify": ...} object) hot-reloads to a new listener & token tok-v2.
+	var saveRes2 NotifyConfigResult
+	if err := cli.Call(ctx, "notify.save_config", map[string]any{
+		"notify": config.NotifyConfig{
+			FeishuWebhookURL:  feishuSrv.URL,
+			FeishuSecret:      "feishu-sec-1",
+			InboundListenAddr: "127.0.0.1:0",
+			InboundToken:      "tok-v2",
+			Events:            []string{"human_gate"},
+		},
+	}, &saveRes2); err != nil {
+		t.Fatalf("notify.save_config(v2): %v", err)
+	}
+	addr2 := saveRes2.InboundListeningAddr
+	if addr2 == "" {
+		t.Fatalf("expected non-empty inbound_listening_addr after hot-reload v2")
+	}
+
+	// Old listener addr1 should now be closed; new listener addr2 rejects tok-v1 and accepts tok-v2.
+	if addr2 != addr1 {
+		if _, dialErr := net.DialTimeout("tcp", addr1, 300*time.Millisecond); dialErr == nil {
+			t.Fatalf("expected old inbound listener %s to be shut down after hot-reload", addr1)
+		}
+	}
+	oldTokReq, _ := http.NewRequest(http.MethodPost, "http://"+addr2, bytes.NewBufferString(`{"text":"/decide `+sid+` #1 1"}`))
+	oldTokReq.Header.Set("Authorization", "Bearer tok-v1")
+	oldTokResp, err := httpCli.Do(oldTokReq)
+	if err != nil {
+		t.Fatalf("call inbound v2 with old token: %v", err)
+	}
+	oldTokResp.Body.Close()
+	if oldTokResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when using stale tok-v1 on hot-reloaded listener, got %d", oldTokResp.StatusCode)
+	}
+
+	newTokReq, _ := http.NewRequest(http.MethodPost, "http://"+addr2, bytes.NewBufferString(`{"text":"/decide `+sid+` #1 1 同意方案A"}`))
+	newTokReq.Header.Set("Authorization", "Bearer tok-v2")
+	newTokResp, err := httpCli.Do(newTokReq)
+	if err != nil {
+		t.Fatalf("call inbound v2 with tok-v2: %v", err)
+	}
+	newTokResp.Body.Close()
+	if newTokResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on hot-reloaded inbound v2 with tok-v2, got %d", newTokResp.StatusCode)
+	}
+
+	// 6. notify.test without params falls back to saved Feishu config (even when Events only enables human_gate).
+	var testRes1 NotifyTestResult
+	if err := cli.Call(ctx, "notify.test", nil, &testRes1); err != nil {
+		t.Fatalf("notify.test (saved fallback): %v", err)
+	}
+	if !testRes1.Sent || len(testRes1.Channels) != 1 || testRes1.Channels[0] != "feishu" {
+		t.Fatalf("unexpected notify.test(1) result: %+v", testRes1)
+	}
+
+	// 7. notify.test with temporary generic_webhook_url merges over saved Feishu and pushes to both channels.
+	var testRes2 NotifyTestResult
+	if err := cli.Call(ctx, "notify.test", config.NotifyConfig{
+		GenericWebhookURL: genericSrv.URL,
+	}, &testRes2); err != nil {
+		t.Fatalf("notify.test (merged temp): %v", err)
+	}
+	if !testRes2.Sent || len(testRes2.Channels) != 2 || testRes2.Channels[0] != "feishu" || testRes2.Channels[1] != "generic_webhook" {
+		t.Fatalf("unexpected notify.test(2) result: %+v", testRes2)
+	}
+
+	mu.Lock()
+	if len(feishuPayloads) != 2 || !strings.Contains(feishuPayloads[0], "Hive 通知通道连通性测试") {
+		mu.Unlock()
+		t.Fatalf("expected 2 feishu test deliveries with Chinese title, got %d (%+v)", len(feishuPayloads), feishuPayloads)
+	}
+	if len(genericEvents) != 1 || !strings.Contains(genericEvents[0].Title, "Hive 通知通道连通性测试") {
+		mu.Unlock()
+		t.Fatalf("expected 1 generic webhook test event, got %+v", genericEvents)
+	}
+	mu.Unlock()
+
+	// 8. Port conflict on notify.save_config returns a clear bind error.
+	occupiedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("occupy test port: %v", err)
+	}
+	defer occupiedLn.Close()
+	if err := cli.Call(ctx, "notify.save_config", config.NotifyConfig{
+		FeishuWebhookURL:  feishuSrv.URL,
+		InboundListenAddr: occupiedLn.Addr().String(),
+		InboundToken:      "tok-conflict",
+	}, nil); err == nil || !strings.Contains(err.Error(), "绑定失败") {
+		t.Fatalf("expected bind failure error on occupied port, got %v", err)
+	}
+
+	// 9. Clearing inbound_listen_addr stops listener cleanly and notify.get_config reflects latest state.
+	var saveRes3 NotifyConfigResult
+	if err := cli.Call(ctx, "notify.save_config", config.NotifyConfig{
+		FeishuWebhookURL:  feishuSrv.URL,
+		InboundListenAddr: "",
+		InboundToken:      "",
+		Events:            []string{"decision_card", "milestone"},
+	}, &saveRes3); err != nil {
+		t.Fatalf("notify.save_config(disable inbound): %v", err)
+	}
+	if saveRes3.InboundListeningAddr != "" {
+		t.Fatalf("expected inbound_listening_addr empty after disabling, got %q", saveRes3.InboundListeningAddr)
+	}
+	var getAfter NotifyConfigResult
+	if err := cli.Call(ctx, "notify.get_config", nil, &getAfter); err != nil {
+		t.Fatalf("notify.get_config(after): %v", err)
+	}
+	if getAfter.Notify.FeishuWebhookURL != feishuSrv.URL || getAfter.InboundListeningAddr != "" || len(getAfter.Notify.Events) != 2 {
+		t.Fatalf("unexpected notify.get_config after save: %+v", getAfter)
 	}
 }

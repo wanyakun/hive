@@ -46,9 +46,12 @@ func (m *BoardModel) supportedCLIChoices() []driver.DetectedAgentCLI {
 	out := append(installed, rest...)
 	if len(out) == 0 {
 		return []driver.DetectedAgentCLI{
-			{ID: "agy", Name: "Antigravity", Binary: "agy", Supported: true},
-			{ID: "codex", Name: "OpenAI Codex", Binary: "codex", Supported: true},
-			{ID: "claude", Name: "Claude Code", Binary: "claude", Supported: true},
+			{ID: "agy", Name: "Antigravity", Binary: "agy", Supported: true, Models: []string{"gemini-4-carbon-high", "gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-4-helium-high"}},
+			{ID: "codex", Name: "OpenAI Codex", Binary: "codex", Supported: true, Models: []string{"gpt-5.4", "gpt-5.3-codex", "o3", "o4-mini"}},
+			{ID: "claude", Name: "Claude Code", Binary: "claude", Supported: true, Models: []string{"opus", "sonnet", "haiku"}},
+			{ID: "gemini", Name: "Gemini CLI", Binary: "gemini", Supported: true, Models: []string{"gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"}},
+			{ID: "opencode", Name: "OpenCode", Binary: "opencode", Supported: true, Models: []string{"anthropic/claude-sonnet-4-5", "openai/gpt-5.4", "google/gemini-2.5-pro"}},
+			{ID: "acp", Name: "ACP Agent", Binary: "acp-agent", Supported: true, Models: []string{"default"}},
 		}
 	}
 	return out
@@ -186,8 +189,7 @@ func (m *BoardModel) openAddWorkerAction() tea.Cmd {
 	if launched, cmd := m.launchGlobalPopupCmd("add-worker", " 添加团队新角色 ", m.activeProjectRoot(), ""); launched {
 		return cmd
 	}
-	m.openAddWorkerModal()
-	return nil
+	return m.openAddWorkerModal()
 }
 
 func (m *BoardModel) openSwitchModelAction() tea.Cmd {
@@ -276,7 +278,7 @@ func (m *BoardModel) renderHelpModal(width, height int) string {
 	var all []string
 	all = append(all,
 		styleSectionTitle.Render("一、Hive 系统核心介绍"),
-		"  • "+styleHeaderMeta.Render("三层隔离模型：")+"项目目录 ➔ 一等公民 Hive Session ➔ 异构多 Agent 团队（agy / codex / claude）",
+		"  • "+styleHeaderMeta.Render("三层隔离模型：")+"项目目录 ➔ 一等公民 Hive Session ➔ 异构多 Agent 团队（agy / codex / claude / gemini / opencode / acp）",
 		"  • "+styleHeaderMeta.Render("0 强制 Worktree：")+"任意文件夹、主 Git 仓或 Linked Worktree 直接纳入；Worktree 下沉为角色级按需选择",
 		"  • "+styleHeaderMeta.Render("共驾不打断唤醒：")+"打开原生 CLI 即亮绿色在线状态点，新任务自动投递前台终端；关窗秒回无头托管",
 		"  • "+styleHeaderMeta.Render("L0 安全气囊：")+"单 Turn 6G / 全机汇总 10G 物理足迹 + 12G Swap + 8G 磁盘熔断 + 递归整树清除孤儿",
@@ -300,10 +302,10 @@ func (m *BoardModel) renderHelpModal(width, height int) string {
 		"    T / f              在中列打开当前真实工作树目录的 Shell 终端 / 代码与红绿 Diff 阅读器",
 		"",
 		styleHeaderMeta.Render("  全局弹窗与系统工具"),
-		"    Ctrl+K             全局快速命令与跳转面板（Session / @成员 / 文件 / 主题 / 动作）",
+		"    Ctrl+K             全局快速命令与跳转面板（Session / @成员 / 文件 / 记忆 / 触发器 / 远端节点 / 归档）",
 		"    Ctrl+, / ,         设置中心（主题热切 / L0 内存·Swap·磁盘阈值 / 空闲终端休眠分钟数）",
 		"    ? / /help          打开本系统介绍与快捷键中心",
-		"    /                  临时呼出命令行（/settings /help /theme /add /lock /pause /quit）",
+		"    /                  临时呼出命令行（/memory /triggers /peers /archive-memory /settings /add /lock /quit）",
 	)
 
 	// Show detected CLIs summary at bottom of help.

@@ -126,6 +126,23 @@ type delayedLeftActionMsg struct {
 
 func (m *BoardModel) handleMouseMsg(msg tea.MouseMsg) tea.Cmd {
 	if m.modal != modalNone {
+		if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
+			up := msg.Button == tea.MouseButtonWheelUp
+			switch m.modal {
+			case modalInfoViewer:
+				if up {
+					m.infoModalScroll = maxInt(0, m.infoModalScroll-3)
+				} else {
+					m.infoModalScroll += 3
+				}
+			case modalHelp:
+				if up {
+					m.helpScroll = maxInt(0, m.helpScroll-3)
+				} else {
+					m.helpScroll += 3
+				}
+			}
+		}
 		return nil
 	}
 

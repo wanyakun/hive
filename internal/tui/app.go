@@ -18,6 +18,8 @@ import (
 	"github.com/wanyakun/hive/internal/daemon"
 	"github.com/wanyakun/hive/internal/driver"
 	"github.com/wanyakun/hive/internal/fsview"
+	"github.com/wanyakun/hive/internal/memory"
+	"github.com/wanyakun/hive/internal/remote"
 	"github.com/wanyakun/hive/internal/store"
 	"github.com/wanyakun/hive/internal/worktree"
 )
@@ -188,6 +190,24 @@ type attachFinishedMsg struct {
 	err        error
 }
 
+type peersLoadedMsg struct {
+	peers     []remote.PeerConfig
+	openModal bool
+	err       error
+}
+
+type memoryLoadedMsg struct {
+	doc      memory.MemoryDoc
+	repoRoot string
+	err      error
+}
+
+type triggersLoadedMsg struct {
+	sessionID string
+	triggers  []store.Trigger
+	err       error
+}
+
 // BoardModel is the BubbleTea state machine for the `hive` Session Home Lobby & Session Control Room.
 type BoardModel struct {
 	client backendClient
@@ -229,21 +249,37 @@ type BoardModel struct {
 	input               textinput.Model
 	launchFocus         int
 	launchNameInput     textinput.Model
+	launchPresetIdx     int
 	launchDriverIdx     int
 	launchModelIdx      int
 	launchModelInput    textinput.Model
 	launchActionIdx     int
 	launchAutoPrefilled string
 
-	addFocus         int
-	addRoleIdx       int
-	addDriverIdx     int
-	addModelIdx      int
-	addWorkspaceIdx  int
-	addNameInput     textinput.Model
-	addModelInput    textinput.Model
-	addPathInput     textinput.Model
-	addAutoPrefilled string
+	addFocus          int
+	addRoleIdx        int
+	addDriverIdx      int
+	addModelIdx       int
+	addWorkspaceIdx   int
+	addPrimaryRepoIdx int
+	addRemotePeerIdx  int
+	addPeerList       []remote.PeerConfig
+	addPeersLoading   bool
+	addNameInput      textinput.Model
+	addModelInput     textinput.Model
+	addPathInput      textinput.Model
+	addAutoPrefilled  string
+
+	infoModalTitle     string
+	infoModalLines     []string
+	infoModalScroll    int
+	infoModalKind      string // "memory" | "triggers" | "peers"
+	infoModalRepoRoot  string
+	infoModalMemExists bool
+
+	archiveMemSessionID   string
+	archiveMemSessionName string
+	archiveMemInput       textinput.Model
 
 	switchModelIdx    int
 	switchModelCustom bool
@@ -603,6 +639,9 @@ func (m *BoardModel) Init() tea.Cmd {
 			if m.sessionID != "" {
 				cmds = append(cmds, m.loadSnapshotCmd(m.sessionID, false))
 			}
+		}
+		if kind == "add-worker" {
+			cmds = append(cmds, m.loadPeersCmd(false))
 		}
 		return tea.Batch(cmds...)
 	}
@@ -990,6 +1029,39 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.delProjWTInfo = msg.info
 			m.delProjChecking = false
 		}
+		return m, nil
+
+	case peersLoadedMsg:
+		m.addPeersLoading = false
+		if msg.err == nil {
+			m.addPeerList = msg.peers
+			if m.addRemotePeerIdx > len(m.addPeerList) {
+				m.addRemotePeerIdx = 0
+			}
+		}
+		if msg.openModal {
+			if msg.err != nil {
+				m.setNotice("读取远端配对节点失败: "+msg.err.Error(), true)
+				return m, nil
+			}
+			m.openPeersInfoModal(msg.peers)
+		}
+		return m, nil
+
+	case memoryLoadedMsg:
+		if msg.err != nil {
+			m.setNotice("读取项目长期记忆失败: "+msg.err.Error(), true)
+			return m, nil
+		}
+		m.openMemoryInfoModal(msg.doc, msg.repoRoot)
+		return m, nil
+
+	case triggersLoadedMsg:
+		if msg.err != nil {
+			m.setNotice("读取自动触发器失败: "+msg.err.Error(), true)
+			return m, nil
+		}
+		m.openTriggersInfoModal(msg.sessionID, msg.triggers)
 		return m, nil
 
 	case projectsUpdatedMsg:
@@ -1541,12 +1613,11 @@ func (m *BoardModel) executeCommandBar(raw string) tea.Cmd {
 
 	case "/add":
 		if m.mode != viewSession || m.sessionID == "" {
-			m.setNotice("请先进入某个 Session 后使用 /add <name> [codex|agy] [worker|verifier|monitor]", true)
+			m.setNotice("请先进入某个 Session 后使用 /add <name> [agy|codex|claude|gemini|opencode|acp] [worker|verifier|monitor]", true)
 			return nil
 		}
 		if len(args) < 1 {
-			m.openAddWorkerModal()
-			return nil
+			return m.openAddWorkerModal()
 		}
 		name := strings.TrimPrefix(args[0], "@")
 		drv, role, ws := "codex", "worker", "worktree"
@@ -1675,8 +1746,28 @@ func (m *BoardModel) executeCommandBar(raw string) tea.Cmd {
 	case "/palette", "/jump":
 		return m.openPaletteAction()
 
+	case "/memory", "/mem":
+		return m.loadMemoryForViewerCmd()
+
+	case "/triggers", "/trigger":
+		return m.loadTriggersForViewerCmd()
+
+	case "/peers", "/peer":
+		return m.loadPeersCmd(true)
+
+	case "/archive-memory", "/archive-mem":
+		if m.sessionID == "" {
+			m.setNotice("请先进入一个活跃 Session 后再归档沉淀记忆", true)
+			return nil
+		}
+		if len(args) > 0 {
+			return m.archiveSessionWithMemoryCmd(m.sessionID, m.status.Session.Name, strings.Join(args, " "))
+		}
+		m.openArchiveMemoryModal(m.sessionID, m.status.Session.Name)
+		return nil
+
 	default:
-		m.setNotice(fmt.Sprintf("未知命令 %q（可用: /new /open /rm /help /settings /theme /shell /file /diff /add-project /palette /coord /cockpit /zoom /close /rename /plan /add /lock /pause /quit）", cmdName), true)
+		m.setNotice(fmt.Sprintf("未知命令 %q（可用: /new /open /rm /memory /triggers /peers /archive-memory /help /settings /theme /shell /file /diff /add-project /palette /coord /cockpit /zoom /close /rename /plan /add /lock /pause /quit）", cmdName), true)
 		return nil
 	}
 }
@@ -2091,8 +2182,7 @@ func (m *BoardModel) handleSessionKey(msg tea.KeyMsg) tea.Cmd {
 	case "enter":
 		if m.focusPane == focusLeft {
 			if m.isAddMemberSelected() {
-				m.openAddWorkerModal()
-				return nil
+				return m.openAddWorkerModal()
 			}
 			if m.isPlanSelected() {
 				m.openEditPlanModal()
@@ -2145,15 +2235,13 @@ func (m *BoardModel) handleSessionKey(msg tea.KeyMsg) tea.Cmd {
 
 	case "o":
 		if m.isAddMemberSelected() {
-			m.openAddWorkerModal()
-			return nil
+			return m.openAddWorkerModal()
 		}
 		return m.attachCurrentMemberWithLayoutCmd(bootstrap.LayoutSplit, false)
 
 	case "t":
 		if m.isAddMemberSelected() {
-			m.openAddWorkerModal()
-			return nil
+			return m.openAddWorkerModal()
 		}
 		return m.attachCurrentMemberWithLayoutCmd(bootstrap.LayoutTab, false)
 
@@ -2710,6 +2798,88 @@ func (m *BoardModel) archiveSessionCmd(sid, name string) tea.Cmd {
 	}
 }
 
+type archiveSessionWithMemoryParams struct {
+	SessionID  string `json:"session_id"`
+	MemoryNote string `json:"memory_note"`
+}
+
+func (m *BoardModel) archiveSessionWithMemoryCmd(sid, name, note string) tea.Cmd {
+	if strings.TrimSpace(sid) == "" {
+		m.setNotice("请先选择要归档的 Session", true)
+		return nil
+	}
+	cleanNote := strings.TrimSpace(note)
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var res map[string]any
+		err := m.client.Call(ctx, "session.archive", archiveSessionWithMemoryParams{
+			SessionID:  sid,
+			MemoryNote: cleanNote,
+		}, &res)
+		notice := fmt.Sprintf("已归档 Session %s (%s) 并沉淀长期记忆至 .hive/MEMORY.md", name, sid)
+		if ver, ok := res["memory_version"]; ok && ver != nil {
+			notice = fmt.Sprintf("已归档 Session %s (%s) 并沉淀记忆至 .hive/MEMORY.md (v%v)", name, sid, ver)
+		}
+		return actionResultMsg{notice: notice, err: err, reload: true}
+	}
+}
+
+func (m *BoardModel) loadPeersCmd(openModal bool) tea.Cmd {
+	if m.client == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		var peers []remote.PeerConfig
+		err := m.client.Call(ctx, "peer.list", nil, &peers)
+		return peersLoadedMsg{peers: peers, openModal: openModal, err: err}
+	}
+}
+
+func (m *BoardModel) loadMemoryForViewerCmd() tea.Cmd {
+	if m.client == nil {
+		return nil
+	}
+	sid := m.sessionID
+	repoRoot := m.activeProjectRoot()
+	if strings.TrimSpace(sid) == "" && strings.TrimSpace(repoRoot) == "" {
+		m.setNotice("当前未关联项目目录或 Session，无法读取 .hive/MEMORY.md", true)
+		return nil
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		var doc memory.MemoryDoc
+		err := m.client.Call(ctx, "memory.read", daemon.MemoryReadParams{
+			SessionID: sid,
+			RepoRoot:  repoRoot,
+		}, &doc)
+		return memoryLoadedMsg{doc: doc, repoRoot: repoRoot, err: err}
+	}
+}
+
+func (m *BoardModel) loadTriggersForViewerCmd() tea.Cmd {
+	if m.client == nil {
+		return nil
+	}
+	sid := m.sessionID
+	if strings.TrimSpace(sid) == "" {
+		m.setNotice("请先进入一个活跃 Session 再查看自动触发器", true)
+		return nil
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		var list []store.Trigger
+		err := m.client.Call(ctx, "trigger.list", daemon.TriggerListParams{
+			SessionID: sid,
+		}, &list)
+		return triggersLoadedMsg{sessionID: sid, triggers: list, err: err}
+	}
+}
+
 func (m *BoardModel) removeWorkerCmd(memberName string, force bool) tea.Cmd {
 	sid := m.sessionID
 	return func() tea.Msg {
@@ -3167,6 +3337,10 @@ func (m *BoardModel) addWorkerCmd(name, role, drv, ws, model string) tea.Cmd {
 }
 
 func (m *BoardModel) addWorkerWithPathCmd(name, role, drv, ws, model, extPath string) tea.Cmd {
+	return m.addWorkerWithOptionsCmd(name, role, drv, ws, model, extPath, "", "")
+}
+
+func (m *BoardModel) addWorkerWithOptionsCmd(name, role, drv, ws, model, extPath, primaryRepo, remotePeer string) tea.Cmd {
 	sid := m.sessionID
 	if role == "" {
 		role = "worker"
@@ -3189,6 +3363,8 @@ func (m *BoardModel) addWorkerWithPathCmd(name, role, drv, ws, model, extPath st
 			WorkspaceMode: ws,
 			WorktreePath:  strings.TrimSpace(extPath),
 			CreatedBy:     "human",
+			PrimaryRepo:   strings.TrimSpace(primaryRepo),
+			RemotePeer:    strings.TrimSpace(remotePeer),
 		}, nil)
 		return actionResultMsg{notice: fmt.Sprintf("已添加成员 @%s (%s/%s)", name, role, drv), err: err, reload: true}
 	}
