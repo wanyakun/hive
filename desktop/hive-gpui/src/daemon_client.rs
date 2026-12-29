@@ -14,10 +14,18 @@ use std::os::unix::net::UnixStream;
 
 use crate::models::{
     BoardPost, CreateSessionResult, CreateWorktreeProjectInput, CreateWorktreeProjectResult,
-    GitCommitSummary, GitContext, GitFileStatus, Member, PlanThread, RepoBranchInfo, Session,
-    SessionStatus, StreamEvent, SubRepoSpec, TerminalWakeEvent, TurnEvent, WorktreeProgressEvent,
-    WriteLease,
+    DecisionOption, GitCommitSummary, GitContext, GitFileStatus, Member, MemoryDocDto, PeerDto,
+    PlanThread, RepoBranchInfo, RoleSoulItemDto, RoleSoulReadDto, RoleSoulWriteDto, Session,
+    SessionStatus,
+    StreamEvent, SubRepoSpec, TeamTemplateDto, TerminalWakeEvent, TriggerDto, TurnEvent,
+    WorktreeProgressEvent, WriteLease,
 };
+
+#[derive(Debug, Default, Deserialize)]
+struct RoleSoulListResponse {
+    #[serde(default)]
+    items: Vec<RoleSoulItemDto>,
+}
 
 #[derive(Debug, Serialize)]
 struct RpcRequest<P: Serialize> {
@@ -218,17 +226,59 @@ impl DaemonClient {
         mode: &str,
         sub_repos: &[SubRepoSpec],
     ) -> Result<CreateSessionResult> {
+        self.create_session_with_template(
+            name,
+            repo_root,
+            coord_driver,
+            coord_model,
+            mode,
+            "",
+            sub_repos,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_with_template(
+        &self,
+        name: &str,
+        repo_root: &str,
+        coord_driver: &str,
+        coord_model: &str,
+        mode: &str,
+        template: &str,
+        sub_repos: &[SubRepoSpec],
+    ) -> Result<CreateSessionResult> {
         self.call(
             "session.create",
             Some(json!({
                 "name": name,
                 "repo_root": repo_root,
                 "mode": mode,
+                "template": template.trim(),
                 "sub_repos": sub_repos,
                 "coord_driver": coord_driver,
                 "coord_model": coord_model,
                 "phase": "PLANNING",
                 "empty": false
+            })),
+        )
+    }
+
+    pub fn list_templates(&self) -> Result<Vec<TeamTemplateDto>> {
+        let res: Option<Vec<TeamTemplateDto>> = self.call("template.list", None::<Value>)?;
+        Ok(res.unwrap_or_default())
+    }
+
+    pub fn archive_session_with_note(
+        &self,
+        session_id: &str,
+        memory_note: &str,
+    ) -> Result<Value> {
+        self.call(
+            "session.archive",
+            Some(json!({
+                "session_id": session_id,
+                "memory_note": memory_note
             })),
         )
     }
@@ -523,19 +573,49 @@ impl DaemonClient {
         lock_to: &str,
         silent: bool,
     ) -> Result<Value> {
-        self.call(
-            "board.post",
-            Some(json!({
-                "session_id": session_id,
-                "author": "human",
-                "mentions": mentions,
-                "type": post_type,
-                "title": title,
-                "body": body,
-                "lock_to": lock_to,
-                "silent": silent,
-            })),
+        self.post_board_full(
+            session_id, post_type, mentions, title, body, lock_to, silent, "", &[], "",
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_board_full(
+        &self,
+        session_id: &str,
+        post_type: &str,
+        mentions: Vec<String>,
+        title: &str,
+        body: &str,
+        lock_to: &str,
+        silent: bool,
+        ask: &str,
+        options: &[DecisionOption],
+        complete_thread_id: &str,
+    ) -> Result<Value> {
+        let mut params = json!({
+            "session_id": session_id,
+            "author": "human",
+            "mentions": mentions,
+            "type": post_type,
+            "title": title,
+            "body": body,
+            "lock_to": lock_to,
+            "silent": silent,
+        });
+        if let Some(obj) = params.as_object_mut() {
+            let ask_t = ask.trim();
+            if !ask_t.is_empty() {
+                obj.insert("ask".to_string(), json!(ask_t));
+            }
+            if !options.is_empty() {
+                obj.insert("options".to_string(), json!(options));
+            }
+            let tid = complete_thread_id.trim();
+            if !tid.is_empty() {
+                obj.insert("complete_thread_id".to_string(), json!(tid));
+            }
+        }
+        self.call("board.post", Some(params))
     }
 
     pub fn answer_decision(
@@ -714,11 +794,28 @@ impl DaemonClient {
         Ok(())
     }
 
-    pub fn transfer_lock(&self, session_id: &str, to_member: &str, reason: &str) -> Result<WriteLease> {
+    #[allow(dead_code)]
+    pub fn transfer_lock(
+        &self,
+        session_id: &str,
+        to_member: &str,
+        reason: &str,
+    ) -> Result<WriteLease> {
+        self.transfer_repo_lock(session_id, "", to_member, reason)
+    }
+
+    pub fn transfer_repo_lock(
+        &self,
+        session_id: &str,
+        repo_root: &str,
+        to_member: &str,
+        reason: &str,
+    ) -> Result<WriteLease> {
         self.call(
             "lock.transfer",
             Some(json!({
                 "session_id": session_id,
+                "repo_root": repo_root.trim(),
                 "actor": "human",
                 "to_member": to_member,
                 "reason": reason
@@ -726,6 +823,173 @@ impl DaemonClient {
         )
     }
 
+    pub fn read_memory(&self, session_id: &str, repo_root: &str) -> Result<MemoryDocDto> {
+        self.call(
+            "memory.read",
+            Some(json!({
+                "session_id": session_id,
+                "repo_root": repo_root
+            })),
+        )
+    }
+
+    pub fn write_memory_append(
+        &self,
+        session_id: &str,
+        repo_root: &str,
+        title: &str,
+        summary: &str,
+    ) -> Result<MemoryDocDto> {
+        self.call(
+            "memory.write",
+            Some(json!({
+                "session_id": session_id,
+                "repo_root": repo_root,
+                "mode": "append",
+                "title": title,
+                "summary": summary
+            })),
+        )
+    }
+
+    pub fn write_memory_set(
+        &self,
+        session_id: &str,
+        repo_root: &str,
+        content: &str,
+        expected_version: i32,
+    ) -> Result<MemoryDocDto> {
+        self.call(
+            "memory.write",
+            Some(json!({
+                "session_id": session_id,
+                "repo_root": repo_root,
+                "mode": "set",
+                "content": content,
+                "expected_version": expected_version
+            })),
+        )
+    }
+
+    pub fn list_role_souls(
+        &self,
+        session_id: &str,
+        repo_root: &str,
+    ) -> Result<Vec<RoleSoulItemDto>> {
+        match self.call::<Value, RoleSoulListResponse>(
+            "soul.list",
+            Some(json!({
+                "session_id": session_id,
+                "repo_root": repo_root
+            })),
+        ) {
+            Ok(res) => Ok(res.items),
+            Err(err) if is_unknown_rpc_method(&err) && !repo_root.trim().is_empty() => {
+                Ok(list_role_souls_local(repo_root))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn read_role_soul(
+        &self,
+        session_id: &str,
+        repo_root: &str,
+        target: &str,
+    ) -> Result<RoleSoulReadDto> {
+        match self.call::<Value, RoleSoulReadDto>(
+            "soul.read",
+            Some(json!({
+                "session_id": session_id,
+                "repo_root": repo_root,
+                "target": target
+            })),
+        ) {
+            Ok(res) => Ok(res),
+            Err(err) if is_unknown_rpc_method(&err) && !repo_root.trim().is_empty() => {
+                read_role_soul_local(repo_root, target)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn write_role_soul(
+        &self,
+        session_id: &str,
+        repo_root: &str,
+        target: &str,
+        content: &str,
+    ) -> Result<RoleSoulWriteDto> {
+        match self.call::<Value, RoleSoulWriteDto>(
+            "soul.write",
+            Some(json!({
+                "session_id": session_id,
+                "repo_root": repo_root,
+                "target": target,
+                "content": content
+            })),
+        ) {
+            Ok(res) => Ok(res),
+            Err(err) if is_unknown_rpc_method(&err) && !repo_root.trim().is_empty() => {
+                write_role_soul_local(repo_root, target, content)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn list_triggers(&self, session_id: &str) -> Result<Vec<TriggerDto>> {
+        let res: Option<Vec<TriggerDto>> = self.call(
+            "trigger.list",
+            Some(json!({ "session_id": session_id })),
+        )?;
+        Ok(res.unwrap_or_default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_trigger(
+        &self,
+        session_id: &str,
+        kind: &str,
+        name: &str,
+        expr: &str,
+        interval_secs: i32,
+        timeout_secs: i32,
+        wake_member: &str,
+        wake_prompt: &str,
+        max_runs: i32,
+    ) -> Result<TriggerDto> {
+        self.call(
+            "trigger.add",
+            Some(json!({
+                "session_id": session_id,
+                "kind": kind,
+                "name": name,
+                "expr": expr,
+                "interval_secs": interval_secs,
+                "timeout_secs": timeout_secs,
+                "wake_member": wake_member,
+                "wake_prompt": wake_prompt,
+                "max_runs": max_runs
+            })),
+        )
+    }
+
+    pub fn cancel_trigger(&self, session_id: &str, trigger_id: &str) -> Result<Value> {
+        self.call(
+            "trigger.cancel",
+            Some(json!({
+                "session_id": session_id,
+                "trigger_id": trigger_id
+            })),
+        )
+    }
+
+    pub fn list_peers(&self) -> Result<Vec<PeerDto>> {
+        let res: Option<Vec<PeerDto>> = self.call("peer.list", None::<Value>)?;
+        Ok(res.unwrap_or_default())
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn add_worker(
         &self,
         session_id: &str,
@@ -735,6 +999,32 @@ impl DaemonClient {
         model: &str,
         workspace_mode: &str,
         worktree_path: &str,
+    ) -> Result<Member> {
+        self.add_worker_full(
+            session_id,
+            name,
+            role,
+            driver,
+            model,
+            workspace_mode,
+            worktree_path,
+            "",
+            "",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_worker_full(
+        &self,
+        session_id: &str,
+        name: &str,
+        role: &str,
+        driver: &str,
+        model: &str,
+        workspace_mode: &str,
+        worktree_path: &str,
+        primary_repo: &str,
+        remote_peer: &str,
     ) -> Result<Member> {
         self.call(
             "worker.add",
@@ -746,6 +1036,8 @@ impl DaemonClient {
                 "model": model,
                 "workspace_mode": workspace_mode,
                 "worktree_path": worktree_path,
+                "primary_repo": primary_repo.trim(),
+                "remote_peer": remote_peer.trim(),
                 "created_by": "human"
             })),
         )
@@ -1036,6 +1328,105 @@ impl DaemonClient {
         }
         Ok(())
     }
+}
+
+fn is_unknown_rpc_method(err: &anyhow::Error) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("unknown_method")
+        || lower.contains("unknown method")
+        || lower.contains("not implemented")
+}
+
+fn sanitize_role_soul_target(target: &str) -> String {
+    target
+        .trim()
+        .trim_start_matches('@')
+        .replace(['/', '\\'], "")
+        .replace("..", "")
+}
+
+fn list_role_souls_local(repo_root: &str) -> Vec<RoleSoulItemDto> {
+    let roles_dir = Path::new(repo_root.trim()).join(".hive").join("roles");
+    let Ok(rd) = std::fs::read_dir(&roles_dir) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for ent in rd.flatten() {
+        let path = ent.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let preview = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().chars().take(80).collect())
+            })
+            .unwrap_or_default();
+        items.push(RoleSoulItemDto {
+            name: stem.to_string(),
+            role: String::new(),
+            path: path.to_string_lossy().to_string(),
+            exists: true,
+            preview,
+        });
+    }
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    items
+}
+
+fn read_role_soul_local(repo_root: &str, target: &str) -> Result<RoleSoulReadDto> {
+    let clean = sanitize_role_soul_target(target);
+    if clean.is_empty() {
+        return Err(anyhow!("无效的角色名称"));
+    }
+    let path = Path::new(repo_root.trim())
+        .join(".hive")
+        .join("roles")
+        .join(format!("{clean}.md"));
+    let exists = path.is_file();
+    let content = if exists {
+        std::fs::read_to_string(&path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    Ok(RoleSoulReadDto {
+        target: clean,
+        path: path.to_string_lossy().to_string(),
+        exists,
+        content,
+    })
+}
+
+fn write_role_soul_local(repo_root: &str, target: &str, content: &str) -> Result<RoleSoulWriteDto> {
+    const MAX_SOUL_BYTES: usize = 6 * 1024;
+    let clean = sanitize_role_soul_target(target);
+    if clean.is_empty() {
+        return Err(anyhow!("无效的角色名称"));
+    }
+    let roles_dir = Path::new(repo_root.trim()).join(".hive").join("roles");
+    std::fs::create_dir_all(&roles_dir)?;
+    let path = roles_dir.join(format!("{clean}.md"));
+    let (final_content, truncated) = if content.len() > MAX_SOUL_BYTES {
+        let mut cut = MAX_SOUL_BYTES;
+        while cut > 0 && !content.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        (&content[..cut], true)
+    } else {
+        (content, false)
+    };
+    std::fs::write(&path, final_content)?;
+    Ok(RoleSoulWriteDto {
+        target: clean,
+        path: path.to_string_lossy().to_string(),
+        byte_size: final_content.len(),
+        truncated,
+    })
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -1831,5 +2222,328 @@ mod tests {
         assert_eq!(reqs[3]["params"]["type"], "HUMAN_STEER");
         assert_eq!(reqs[3]["params"]["mentions"], json!(["coord"]));
         assert_eq!(reqs[3]["params"]["silent"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_six_pillars_rpc_contracts_templates_archive_worker_memory_soul_triggers_peers_board() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::Mutex;
+
+        let tmp = tempfile::Builder::new()
+            .prefix("hgp-6p-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock_path = tmp.path().join("hive.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = stop_srv.clone();
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_bg = captured.clone();
+
+        let srv_handle = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_srv_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.set_nonblocking(false);
+                        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(conn.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].as_str().unwrap_or("").to_string();
+                        let method = req["method"].as_str().unwrap_or("").to_string();
+                        captured_bg.lock().unwrap().push(req);
+                        let result = match method.as_str() {
+                            "template.list" => json!([
+                                {
+                                    "id": "writing-editorial",
+                                    "name": "写作编审组",
+                                    "description": "多角色写作",
+                                    "mode": "writing",
+                                    "charter_rules": ["可溯源"],
+                                    "roles": [
+                                        {
+                                            "name": "writer",
+                                            "role": "worker",
+                                            "driver": "claude",
+                                            "workspace": "inherit"
+                                        }
+                                    ]
+                                }
+                            ]),
+                            "session.create" => json!({
+                                "session": { "id": "hs_new", "name": "doc-run", "mode": "writing" },
+                                "lease": { "session_id": "hs_new", "owner_member": "coord" },
+                                "members": [{ "name": "coord", "role": "coordinator" }]
+                            }),
+                            "session.archive" => json!({ "archived": true }),
+                            "worker.add" => json!({
+                                "name": "py-api",
+                                "role": "worker",
+                                "driver": "codex",
+                                "primary_repo": "api-py",
+                                "remote_peer": "mac-mini"
+                            }),
+                            "lock.transfer" => json!({
+                                "session_id": "hs_new",
+                                "repo_root": "/ws/api-py",
+                                "owner_member": "py-api"
+                            }),
+                            "memory.read" | "memory.write" => json!({
+                                "version": 2,
+                                "content": "note",
+                                "path": "/ws/.hive/MEMORY.md",
+                                "updated_at": 1735000000,
+                                "byte_size": 128
+                            }),
+                            "soul.list" => json!({
+                                "repo_root": "/ws",
+                                "roles_dir": "/ws/.hive/roles",
+                                "items": [
+                                    {
+                                        "name": "coder",
+                                        "role": "worker",
+                                        "path": "/ws/.hive/roles/coder.md",
+                                        "exists": true,
+                                        "preview": "# Coder"
+                                    }
+                                ]
+                            }),
+                            "soul.read" => json!({
+                                "target": "coder",
+                                "path": "/ws/.hive/roles/coder.md",
+                                "exists": true,
+                                "content": "# Coder Soul"
+                            }),
+                            "soul.write" => json!({
+                                "target": "coder",
+                                "path": "/ws/.hive/roles/coder.md",
+                                "byte_size": 9
+                            }),
+                            "trigger.list" => json!([
+                                {
+                                    "id": "trg_1",
+                                    "session_id": "hs_new",
+                                    "kind": "cron",
+                                    "name": "巡检",
+                                    "expr": "@every 5m",
+                                    "interval_secs": 15,
+                                    "timeout_secs": 3600,
+                                    "wake_member": "coord",
+                                    "wake_prompt": "检查进展",
+                                    "max_runs": 0,
+                                    "run_count": 1,
+                                    "status": "active",
+                                    "last_result": "",
+                                    "created_at": 1735000000
+                                }
+                            ]),
+                            "trigger.add" => json!({
+                                "id": "trg_2",
+                                "session_id": "hs_new",
+                                "kind": "condition",
+                                "name": "等文件",
+                                "expr": "test -f ready.flag",
+                                "interval_secs": 15,
+                                "timeout_secs": 3600,
+                                "wake_member": "coder",
+                                "wake_prompt": "继续联调",
+                                "max_runs": 1,
+                                "run_count": 0,
+                                "status": "active",
+                                "last_result": "",
+                                "created_at": 1735000001
+                            }),
+                            "trigger.cancel" => json!({ "id": "trg_2", "status": "cancelled" }),
+                            "peer.list" => json!([
+                                {
+                                    "name": "mac-mini",
+                                    "url": "http://10.0.0.8:18899",
+                                    "default_work_dir": "/srv/work",
+                                    "added_at": 1735000000
+                                }
+                            ]),
+                            _ => json!({ "ok": true }),
+                        };
+                        let resp = json!({ "id": id, "ok": true, "result": result });
+                        let _ = writeln!(conn, "{resp}");
+                        let _ = conn.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = DaemonClient::new(tmp.path().to_path_buf());
+
+        let tmpls = client.list_templates().unwrap();
+        assert_eq!(tmpls.len(), 1);
+        assert_eq!(tmpls[0].id, "writing-editorial");
+
+        let created = client
+            .create_session_with_template(
+                "doc-run",
+                "/ws",
+                "claude",
+                "",
+                "writing",
+                "writing-editorial",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(created.session.id, "hs_new");
+
+        client
+            .archive_session_with_note("hs_new", "归档关键结论")
+            .unwrap();
+
+        let worker = client
+            .add_worker_full(
+                "hs_new",
+                "py-api",
+                "worker",
+                "codex",
+                "gpt-5.4",
+                "worktree",
+                "",
+                "api-py",
+                "mac-mini",
+            )
+            .unwrap();
+        assert_eq!(worker.primary_repo, "api-py");
+        assert_eq!(worker.remote_peer, "mac-mini");
+
+        let lease = client
+            .transfer_repo_lock("hs_new", "/ws/api-py", "py-api", "切给后端")
+            .unwrap();
+        assert_eq!(lease.repo_root, "/ws/api-py");
+
+        let mem = client.read_memory("hs_new", "/ws").unwrap();
+        assert_eq!(mem.version, 2);
+        client
+            .write_memory_append("hs_new", "/ws", "踩坑", "避免全表扫描")
+            .unwrap();
+        client
+            .write_memory_set("hs_new", "/ws", "# Full Memory", 2)
+            .unwrap();
+
+        let souls = client.list_role_souls("hs_new", "/ws").unwrap();
+        assert_eq!(souls.len(), 1);
+        let soul = client.read_role_soul("hs_new", "/ws", "coder").unwrap();
+        assert_eq!(soul.target, "coder");
+        assert!(soul.exists);
+        let written_soul = client
+            .write_role_soul("hs_new", "/ws", "coder", "# Updated")
+            .unwrap();
+        assert_eq!(written_soul.target, "coder");
+        assert_eq!(written_soul.path, "/ws/.hive/roles/coder.md");
+        assert_eq!(written_soul.byte_size, 9);
+        assert!(!written_soul.truncated);
+
+        let trigs = client.list_triggers("hs_new").unwrap();
+        assert_eq!(trigs.len(), 1);
+        let added = client
+            .add_trigger(
+                "hs_new",
+                "condition",
+                "等文件",
+                "test -f ready.flag",
+                15,
+                3600,
+                "coder",
+                "继续联调",
+                1,
+            )
+            .unwrap();
+        assert_eq!(added.id, "trg_2");
+        client.cancel_trigger("hs_new", "trg_2").unwrap();
+
+        let peers = client.list_peers().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].name, "mac-mini");
+
+        let opts = vec![
+            DecisionOption {
+                id: "opt_1".into(),
+                label: "方案A".into(),
+                description: String::new(),
+                recommended: true,
+            },
+            DecisionOption {
+                id: "opt_2".into(),
+                label: "方案B".into(),
+                description: String::new(),
+                recommended: false,
+            },
+        ];
+        client
+            .post_board_full(
+                "hs_new",
+                "QUESTION",
+                vec!["coord".into()],
+                "选型",
+                "请确认",
+                "",
+                false,
+                "选择哪种部署？",
+                &opts,
+                "t1",
+            )
+            .unwrap();
+
+        stop_srv.store(true, Ordering::Release);
+        let _ = srv_handle.join();
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 16);
+
+        assert_eq!(reqs[0]["method"], "template.list");
+        assert_eq!(reqs[1]["method"], "session.create");
+        assert_eq!(reqs[1]["params"]["mode"], "writing");
+        assert_eq!(reqs[1]["params"]["template"], "writing-editorial");
+        assert_eq!(reqs[2]["method"], "session.archive");
+        assert_eq!(reqs[2]["params"]["session_id"], "hs_new");
+        assert_eq!(reqs[2]["params"]["memory_note"], "归档关键结论");
+        assert_eq!(reqs[3]["method"], "worker.add");
+        assert_eq!(reqs[3]["params"]["primary_repo"], "api-py");
+        assert_eq!(reqs[3]["params"]["remote_peer"], "mac-mini");
+        assert_eq!(reqs[4]["method"], "lock.transfer");
+        assert_eq!(reqs[4]["params"]["repo_root"], "/ws/api-py");
+        assert_eq!(reqs[4]["params"]["actor"], "human");
+        assert_eq!(reqs[4]["params"]["to_member"], "py-api");
+        assert_eq!(reqs[5]["method"], "memory.read");
+        assert_eq!(reqs[6]["method"], "memory.write");
+        assert_eq!(reqs[6]["params"]["mode"], "append");
+        assert_eq!(reqs[6]["params"]["title"], "踩坑");
+        assert_eq!(reqs[6]["params"]["summary"], "避免全表扫描");
+        assert_eq!(reqs[7]["method"], "memory.write");
+        assert_eq!(reqs[7]["params"]["mode"], "set");
+        assert_eq!(reqs[7]["params"]["expected_version"], 2);
+        assert_eq!(reqs[8]["method"], "soul.list");
+        assert_eq!(reqs[9]["method"], "soul.read");
+        assert_eq!(reqs[9]["params"]["target"], "coder");
+        assert_eq!(reqs[10]["method"], "soul.write");
+        assert_eq!(reqs[10]["params"]["target"], "coder");
+        assert_eq!(reqs[11]["method"], "trigger.list");
+        assert_eq!(reqs[12]["method"], "trigger.add");
+        assert_eq!(reqs[12]["params"]["kind"], "condition");
+        assert_eq!(reqs[12]["params"]["expr"], "test -f ready.flag");
+        assert_eq!(reqs[12]["params"]["interval_secs"], 15);
+        assert_eq!(reqs[12]["params"]["timeout_secs"], 3600);
+        assert_eq!(reqs[13]["method"], "trigger.cancel");
+        assert_eq!(reqs[13]["params"]["trigger_id"], "trg_2");
+        assert_eq!(reqs[14]["method"], "peer.list");
+        assert_eq!(reqs[15]["method"], "board.post");
+        assert_eq!(reqs[15]["params"]["ask"], "选择哪种部署？");
+        assert_eq!(reqs[15]["params"]["options"][0]["recommended"], true);
+        assert_eq!(reqs[15]["params"]["complete_thread_id"], "t1");
+        assert_eq!(reqs[15]["params"]["silent"], false);
     }
 }

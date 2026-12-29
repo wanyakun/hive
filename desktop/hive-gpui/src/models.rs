@@ -1117,6 +1117,8 @@ pub enum SettingsCategory {
     Appearance,
     Terminal,
     Agents,
+    Notifications,
+    RemotePeers,
     #[allow(dead_code)]
     QuickCommands,
     SkillsMcp,
@@ -1128,6 +1130,227 @@ pub enum DiffViewMode {
     #[default]
     Unified,
     SideBySide,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TemplateRoleDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub role: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub driver: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub model: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub workspace: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub primary_repo: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub soul_prompt: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamTemplateDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub description: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub mode: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub charter_rules: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub roles: Vec<TemplateRoleDto>,
+}
+
+impl TeamTemplateDto {
+    /// Offline fallback presets matching the 3 built-in Go backend templates.
+    pub fn builtin_fallbacks() -> Vec<Self> {
+        vec![
+            Self {
+                id: "fullstack-redblue".into(),
+                name: "全栈红蓝对抗组".into(),
+                description: "coder 负责最小化实现与单测，verifier 在独立 worktree 审校阻断回归。".into(),
+                mode: "team".into(),
+                charter_rules: vec![],
+                roles: vec![
+                    TemplateRoleDto {
+                        name: "coder".into(),
+                        role: "worker".into(),
+                        driver: "codex".into(),
+                        workspace: "inherit".into(),
+                        ..Default::default()
+                    },
+                    TemplateRoleDto {
+                        name: "verifier".into(),
+                        role: "verifier".into(),
+                        driver: "agy".into(),
+                        workspace: "worktree".into(),
+                        ..Default::default()
+                    },
+                ],
+            },
+            Self {
+                id: "writing-editorial".into(),
+                name: "多智能体写作编审组".into(),
+                description: "writer 执笔成稿，fact-checker 事实核查，humanizer 去 AI 味自然润色。".into(),
+                mode: "writing".into(),
+                charter_rules: vec![],
+                roles: vec![
+                    TemplateRoleDto {
+                        name: "writer".into(),
+                        role: "worker".into(),
+                        driver: "claude".into(),
+                        workspace: "inherit".into(),
+                        ..Default::default()
+                    },
+                    TemplateRoleDto {
+                        name: "fact-checker".into(),
+                        role: "verifier".into(),
+                        driver: "agy".into(),
+                        workspace: "readonly".into(),
+                        ..Default::default()
+                    },
+                    TemplateRoleDto {
+                        name: "humanizer".into(),
+                        role: "verifier".into(),
+                        driver: "claude".into(),
+                        workspace: "inherit".into(),
+                        ..Default::default()
+                    },
+                ],
+            },
+            Self {
+                id: "research-synthesis".into(),
+                name: "并行调研综合组".into(),
+                description: "双路独立调研员交叉取证避免确认偏差，synthesizer 综合输出研报。".into(),
+                mode: "research".into(),
+                charter_rules: vec![],
+                roles: vec![
+                    TemplateRoleDto {
+                        name: "researcher-a".into(),
+                        role: "worker".into(),
+                        driver: "agy".into(),
+                        workspace: "worktree".into(),
+                        ..Default::default()
+                    },
+                    TemplateRoleDto {
+                        name: "researcher-b".into(),
+                        role: "worker".into(),
+                        driver: "codex".into(),
+                        workspace: "worktree".into(),
+                        ..Default::default()
+                    },
+                    TemplateRoleDto {
+                        name: "synthesizer".into(),
+                        role: "verifier".into(),
+                        driver: "claude".into(),
+                        workspace: "inherit".into(),
+                        ..Default::default()
+                    },
+                ],
+            },
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryDocDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub version: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub content: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub updated_at: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub byte_size: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoleSoulItemDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub role: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub exists: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoleSoulReadDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub target: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub exists: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoleSoulWriteDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub target: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub byte_size: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TriggerDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub expr: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub interval_secs: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub timeout_secs: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub wake_member: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub wake_prompt: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub max_runs: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub run_count: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub last_result: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub default_work_dir: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub added_at: i64,
 }
 
 #[cfg(test)]
@@ -1643,5 +1866,129 @@ mod tests {
         let agg = aggregate_candidate_branches(&[row_a, row_b]);
         assert_eq!(agg.first().map(|x| (x.0.as_str(), x.2)), Some(("main", 2)));
         assert!(agg.iter().any(|(name, is_remote, _)| name == "topic/v2" && *is_remote));
+    }
+
+    #[test]
+    fn test_six_pillars_new_dtos_deserialization_and_null_tolerance() {
+        let tmpl_json = r##"{
+            "id": "fullstack-redblue",
+            "name": "全栈红蓝对抗工程团队",
+            "description": "红蓝对抗协作",
+            "mode": "team",
+            "charter_rules": ["规则1", "规则2"],
+            "roles": [
+                {
+                    "name": "coder",
+                    "role": "worker",
+                    "driver": "codex",
+                    "model": "gpt-5.4",
+                    "workspace": "inherit",
+                    "primary_repo": "api-py",
+                    "soul_prompt": "# Coder"
+                }
+            ]
+        }"##;
+        let tmpl: TeamTemplateDto = serde_json::from_str(tmpl_json).unwrap();
+        assert_eq!(tmpl.id, "fullstack-redblue");
+        assert_eq!(tmpl.mode, "team");
+        assert_eq!(tmpl.charter_rules.len(), 2);
+        assert_eq!(tmpl.roles.len(), 1);
+        assert_eq!(tmpl.roles[0].primary_repo, "api-py");
+        assert_eq!(tmpl.roles[0].soul_prompt, "# Coder");
+
+        let fallbacks = TeamTemplateDto::builtin_fallbacks();
+        assert_eq!(fallbacks.len(), 3);
+        assert_eq!(fallbacks[0].id, "fullstack-redblue");
+        assert_eq!(fallbacks[1].id, "writing-editorial");
+        assert_eq!(fallbacks[1].mode, "writing");
+        assert_eq!(fallbacks[2].id, "research-synthesis");
+        assert_eq!(fallbacks[2].mode, "research");
+
+        let mem_json = r###"{
+            "version": 4,
+            "content": "## 经验\n- 覆盖索引",
+            "path": "/repo/.hive/MEMORY.md",
+            "updated_at": 1735000000,
+            "byte_size": 512
+        }"###;
+        let mem: MemoryDocDto = serde_json::from_str(mem_json).unwrap();
+        assert_eq!(mem.version, 4);
+        assert_eq!(mem.byte_size, 512);
+        assert_eq!(mem.path, "/repo/.hive/MEMORY.md");
+
+        let soul_item: RoleSoulItemDto = serde_json::from_str(
+            r##"{ "name": "coder", "role": "worker", "path": "/repo/.hive/roles/coder.md", "exists": true, "preview": "主程" }"##,
+        )
+        .unwrap();
+        assert!(soul_item.exists);
+        assert_eq!(soul_item.name, "coder");
+
+        let soul_read: RoleSoulReadDto = serde_json::from_str(
+            r##"{ "target": "coder", "path": "/repo/.hive/roles/coder.md", "exists": true, "content": "# Coder Soul" }"##,
+        )
+        .unwrap();
+        assert_eq!(soul_read.target, "coder");
+        assert_eq!(soul_read.content, "# Coder Soul");
+
+        let soul_write: RoleSoulWriteDto = serde_json::from_str(
+            r##"{ "target": "writer", "path": "/repo/.hive/roles/writer.md", "byte_size": 49 }"##,
+        )
+        .unwrap();
+        assert_eq!(soul_write.target, "writer");
+        assert_eq!(soul_write.path, "/repo/.hive/roles/writer.md");
+        assert_eq!(soul_write.byte_size, 49);
+        assert!(!soul_write.truncated);
+
+        let soul_write_trunc: RoleSoulWriteDto = serde_json::from_str(
+            r##"{ "target": "writer", "path": "/repo/.hive/roles/writer.md", "byte_size": 6144, "truncated": true }"##,
+        )
+        .unwrap();
+        assert_eq!(soul_write_trunc.byte_size, 6144);
+        assert!(soul_write_trunc.truncated);
+
+        let trig: TriggerDto = serde_json::from_str(
+            r#"{
+                "id": "trg_01",
+                "session_id": "hs_01",
+                "kind": "cron",
+                "name": "巡检",
+                "expr": "@every 5m",
+                "interval_secs": 60,
+                "timeout_secs": 3600,
+                "wake_member": "coord",
+                "wake_prompt": "检查进度",
+                "max_runs": 0,
+                "run_count": 2,
+                "status": "active",
+                "last_result": "ok",
+                "created_at": 1735000100
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(trig.id, "trg_01");
+        assert_eq!(trig.kind, "cron");
+        assert_eq!(trig.run_count, 2);
+        assert_eq!(trig.wake_member, "coord");
+
+        let peer: PeerDto = serde_json::from_str(
+            r#"{ "name": "mac-mini", "url": "http://10.0.0.8:18899", "default_work_dir": "/srv/work", "added_at": 1735000200 }"#,
+        )
+        .unwrap();
+        assert_eq!(peer.name, "mac-mini");
+        assert_eq!(peer.default_work_dir, "/srv/work");
+
+        // Explicit nulls deserialize safely to defaults.
+        let null_tmpl: TeamTemplateDto =
+            serde_json::from_str(r#"{ "id": null, "charter_rules": null, "roles": null }"#)
+                .unwrap();
+        assert!(null_tmpl.roles.is_empty());
+        assert!(null_tmpl.charter_rules.is_empty());
+
+        let null_trig: TriggerDto = serde_json::from_str(
+            r#"{ "id": null, "run_count": null, "last_result": null, "max_runs": null }"#,
+        )
+        .unwrap();
+        assert_eq!(null_trig.run_count, 0);
+        assert!(null_trig.last_result.is_empty());
     }
 }
