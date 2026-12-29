@@ -514,9 +514,15 @@ func TestThemesQuickPaletteAndGeometryInWorkspaceMode(t *testing.T) {
 		t.Fatal("expected openFilePreviewCmd from Ctrl+K file pick")
 	}
 	m.Update(openCmd())
-	if !m.inlineViewerOpen || !strings.Contains(ansi.Strip(m.View()), "# Workspace Test") {
-		t.Fatalf("expected inline README preview open, inline=%v view:\n%s", m.inlineViewerOpen, ansi.Strip(m.View()))
+	if !m.inlineViewerOpen || !strings.Contains(ansi.Strip(m.View()), "Workspace Test") {
+		t.Fatalf("expected inline README reading preview open, inline=%v view:\n%s", m.inlineViewerOpen, ansi.Strip(m.View()))
 	}
+	// Toggle Markdown source mode via 'm' key and verify raw heading `# Workspace Test` renders cleanly.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
+	if !strings.Contains(ansi.Strip(m.View()), "# Workspace Test") {
+		t.Fatalf("expected raw markdown view after pressing 'm', view:\n%s", ansi.Strip(m.View()))
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
 
 	// 4. Geometry & zero broken ANSI across all themes and screen sizes.
 	unterminatedESC := regexp.MustCompile(`\x1b\[[0-9;]*$`)

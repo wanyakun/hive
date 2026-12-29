@@ -337,14 +337,15 @@ type BoardModel struct {
 	contextSessionID string
 	contextRepoRoot  string
 
-	centerMode       string // "" | "agent" | "shell" | "file" | "diff"
-	previewRoot      string
-	previewPath      string
-	previewMode      string
-	filePreview      *fsview.FilePreview
-	filePreviewErr   string
-	previewScroll    int
-	inlineViewerOpen bool
+	centerMode         string // "" | "agent" | "shell" | "file" | "diff"
+	previewRoot        string
+	previewPath        string
+	previewMode        string
+	filePreview        *fsview.FilePreview
+	filePreviewErr     string
+	previewScroll      int
+	previewMarkdownRaw bool
+	inlineViewerOpen   bool
 
 	gitFileIdx     int
 	fileTree       *fsview.Tree

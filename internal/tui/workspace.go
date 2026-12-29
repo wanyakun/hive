@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -1095,6 +1096,22 @@ func (m *BoardModel) handleCenterViewerKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 			m.previewMode = nextMode
 			m.previewScroll = 0
 			return true, m.loadFilePreviewCmd(m.previewRoot, m.previewPath, nextMode)
+		}
+		return true, nil
+	case "m":
+		if m.filePreview != nil && m.filePreview.Language == "markdown" {
+			m.previewMarkdownRaw = !m.previewMarkdownRaw
+			m.previewScroll = 0
+		}
+		return true, nil
+	case "v":
+		if m.filePreview != nil && m.filePreview.AbsPath != "" {
+			_ = exec.Command("/usr/bin/qlmanage", "-p", m.filePreview.AbsPath).Start()
+		}
+		return true, nil
+	case "o":
+		if m.filePreview != nil && m.filePreview.AbsPath != "" {
+			_ = exec.Command("/usr/bin/open", m.filePreview.AbsPath).Start()
 		}
 		return true, nil
 	case "r":

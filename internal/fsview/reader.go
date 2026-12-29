@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -39,6 +40,27 @@ func ReadFile(root, relPath string, opts ReadOptions) (*FilePreview, error) {
 	if err != nil {
 		return nil, err
 	}
+	return readResolvedFile(absPath, normRel, opts)
+}
+
+// ReadAbsoluteFile reads an explicit local file path clicked by the user (for example
+// pasted screenshots under ~/.hive/pasted-images/ or files in sibling repositories).
+func ReadAbsoluteFile(absPath string, opts ReadOptions) (*FilePreview, error) {
+	cleaned := strings.TrimSpace(absPath)
+	if cleaned == "" {
+		return nil, fmt.Errorf("文件路径为空")
+	}
+	resolved, err := filepath.Abs(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	if realP, serr := filepath.EvalSymlinks(resolved); serr == nil {
+		resolved = realP
+	}
+	return readResolvedFile(resolved, filepath.Base(resolved), opts)
+}
+
+func readResolvedFile(absPath, normRel string, opts ReadOptions) (*FilePreview, error) {
 	fi, err := os.Stat(absPath)
 	if err != nil {
 		return nil, err

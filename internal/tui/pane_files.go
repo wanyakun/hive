@@ -187,6 +187,14 @@ func renderCenterCodeViewerBox(m *BoardModel, width, height int) string {
 	modeTag := "源码高亮"
 	if m.centerMode == "diff" || m.filePreview.Language == "diff" {
 		modeTag = "红绿 Diff"
+	} else if fsview.DetectMediaKind(m.filePreview.AbsPath) != fsview.MediaNone {
+		modeTag = "多媒体预览"
+	} else if m.filePreview.Language == "markdown" {
+		if m.previewMarkdownRaw {
+			modeTag = "Markdown 源码"
+		} else {
+			modeTag = "Markdown 阅读"
+		}
 	}
 	metaLine := fmt.Sprintf("%s  │  %s  │  %s  │  %s",
 		lipgloss.NewStyle().Bold(true).Foreground(colorPrimary).Render(m.filePreview.RelPath),
@@ -197,7 +205,7 @@ func renderCenterCodeViewerBox(m *BoardModel, width, height int) string {
 	header = append(header, metaLine)
 	header = append(header, styleDivider.Render(strings.Repeat("─", innerW)))
 
-	rendered := m.renderedPreviewLines()
+	rendered := m.renderedPreviewLines(innerW, innerH-len(header)-1)
 	bodyH := innerH - len(header) - 1 // reserve 1 line for bottom status hint
 	if bodyH < 1 {
 		bodyH = 1
@@ -225,8 +233,14 @@ func renderCenterCodeViewerBox(m *BoardModel, width, height int) string {
 	}
 	hintBar := styleMuted.Render(posInfo+"  ") +
 		styleFooterKey.Render("[↑↓/PgUp/Dn]") + "滚 " +
-		styleFooterKey.Render("[d]") + "切源码/Diff " +
-		styleFooterKey.Render("[a]") + "CLI " +
+		styleFooterKey.Render("[d]") + "Diff "
+	if m.filePreview.Language == "markdown" {
+		hintBar += styleFooterKey.Render("[m]") + "阅读/源码 "
+	}
+	if fsview.DetectMediaKind(m.filePreview.AbsPath) != fsview.MediaNone {
+		hintBar += styleFooterKey.Render("[v]") + "QuickLook " + styleFooterKey.Render("[o]") + "打开 "
+	}
+	hintBar += styleFooterKey.Render("[a]") + "CLI " +
 		styleFooterKey.Render("[T]") + "Shell " +
 		styleFooterKey.Render("[Esc]") + "返回"
 	bodySlice = append(bodySlice, hintBar)
@@ -235,10 +249,30 @@ func renderCenterCodeViewerBox(m *BoardModel, width, height int) string {
 	return m.renderSurface(title, true, append(header, bodySlice...), width, height)
 }
 
-func (m *BoardModel) renderedPreviewLines() []string {
+func (m *BoardModel) renderedPreviewLines(innerW, bodyH int) []string {
 	if m.filePreview == nil {
 		return nil
 	}
 	pal := fsview.PaletteForTheme(m.themeID)
+	if m.centerMode != "diff" && m.filePreview.Language != "diff" {
+		if m.filePreview.IsBinary && fsview.DetectMediaKind(m.filePreview.AbsPath) != fsview.MediaNone {
+			if mp, err := fsview.BuildMediaPreview(m.filePreview.AbsPath, innerW, bodyH); err == nil && mp != nil {
+				out := make([]string, 0, len(mp.MetaLines)+len(mp.CanvasRows)+2)
+				for _, ml := range mp.MetaLines {
+					out = append(out, styleHeaderMeta.Render(ml))
+				}
+				if len(mp.CanvasRows) > 0 {
+					out = append(out, "")
+					out = append(out, mp.CanvasRows...)
+				} else {
+					out = append(out, "", styleMuted.Render("按 [v] 调起系统 Quick Look，按 [o] 使用默认应用打开"))
+				}
+				return out
+			}
+		}
+		if m.filePreview.Language == "markdown" && !m.previewMarkdownRaw {
+			return fsview.RenderMarkdownDocument(m.filePreview, pal, innerW)
+		}
+	}
 	return fsview.RenderNumberedLines(m.filePreview, pal, 4)
 }

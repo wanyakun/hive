@@ -121,6 +121,9 @@ func newRootCmd() *cobra.Command {
 		newCockpitHealCmd(),
 		newCockpitModalCmd(),
 		newCockpitToggleSideCmd(),
+		newCockpitClickLinkCmd(),
+		newCockpitOpenPreviewCmd(),
+		newCockpitPreviewCmd(),
 	)
 
 	return rootCmd

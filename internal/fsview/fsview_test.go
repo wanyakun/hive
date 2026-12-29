@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -366,5 +369,78 @@ func TestSearchFilesAndThemePalettes(t *testing.T) {
 		if !strings.HasPrefix(pal.Keyword, "#") || !strings.HasPrefix(pal.DiffAdd, "#") {
 			t.Fatalf("invalid palette for theme %q: %+v", themeID, pal)
 		}
+	}
+}
+
+func TestSwiftHighlightMarkdownReadingAndMediaHalfBlock(t *testing.T) {
+	tmp := t.TempDir()
+	pal := DarkPalette()
+
+	// 1. Swift syntax highlighting
+	swiftPath := filepath.Join(tmp, "ViewModel.swift")
+	swiftSrc := "import SwiftUI\nstruct AppView: View {\n    let title: String = \"Hive\"\n}\n"
+	if err := os.WriteFile(swiftPath, []byte(swiftSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	swPrev, err := ReadAbsoluteFile(swiftPath, ReadOptions{})
+	if err != nil {
+		t.Fatalf("ReadAbsoluteFile swift failed: %v", err)
+	}
+	if swPrev.Language != "swift" {
+		t.Fatalf("expected swift language, got %q", swPrev.Language)
+	}
+	swLines := RenderNumberedLinesWithTarget(swPrev, pal, 4, 2)
+	if len(swLines) < 3 || !strings.Contains(swLines[1], "▶") || !strings.Contains(swLines[1], "\x1b[1;38;2;") {
+		t.Fatalf("expected highlighted swift target line, got: %q", swLines[1])
+	}
+
+	// 2. Markdown rich reading view (headings, table, task list, code block)
+	mdPath := filepath.Join(tmp, "README.md")
+	mdSrc := "# Hive Guide\n\n- [x] Done item\n- [ ] Todo item\n\n| Name | Status |\n| --- | --- |\n| Core | OK |\n\n```go\nfunc main() {}\n```\n"
+	if err := os.WriteFile(mdPath, []byte(mdSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mdPrev, err := ReadAbsoluteFile(mdPath, ReadOptions{})
+	if err != nil {
+		t.Fatalf("ReadAbsoluteFile md failed: %v", err)
+	}
+	mdRendered := strings.Join(RenderMarkdownDocument(mdPrev, pal, 64), "\n")
+	if !strings.Contains(mdRendered, "Hive Guide") ||
+		!strings.Contains(mdRendered, "☑") ||
+		!strings.Contains(mdRendered, "☐") ||
+		!strings.Contains(mdRendered, "┌") ||
+		!strings.Contains(mdRendered, "╭─ go") {
+		t.Fatalf("markdown reading view missing expected rich elements:\n%s", mdRendered)
+	}
+
+	// 3. Multimedia PNG half-block TrueColor rendering
+	pngPath := filepath.Join(tmp, "sample.png")
+	img := image.NewRGBA(image.Rect(0, 0, 16, 12))
+	for y := 0; y < 12; y++ {
+		for x := 0; x < 16; x++ {
+			img.Set(x, y, color.RGBA{R: 60, G: 180, B: 240, A: 255})
+		}
+	}
+	f, err := os.Create(pngPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, img); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	if DetectMediaKind(pngPath) != MediaImage {
+		t.Fatalf("expected MediaImage for png")
+	}
+	mp, err := BuildMediaPreview(pngPath, 60, 20)
+	if err != nil {
+		t.Fatalf("BuildMediaPreview failed: %v", err)
+	}
+	if mp.WidthPx != 16 || mp.HeightPx != 12 || len(mp.CanvasRows) == 0 {
+		t.Fatalf("unexpected media preview: %+v", mp)
+	}
+	if !strings.Contains(mp.CanvasRows[0], "▀") || !strings.Contains(mp.CanvasRows[0], "\x1b[38;2;") {
+		t.Fatalf("expected 24-bit TrueColor half-block row, got: %q", mp.CanvasRows[0])
 	}
 }

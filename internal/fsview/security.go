@@ -33,12 +33,13 @@ var defaultIgnoredNames = map[string]bool{
 }
 
 var binaryExtensions = map[string]bool{
-	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".bmp": true, ".ico": true, ".icns": true,
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".bmp": true, ".ico": true, ".icns": true, ".tif": true, ".tiff": true, ".heic": true, ".heif": true,
 	".pdf": true, ".zip": true, ".tar": true, ".gz": true, ".tgz": true, ".bz2": true, ".xz": true, ".7z": true, ".rar": true,
 	".wasm": true, ".exe": true, ".dll": true, ".dylib": true, ".so": true, ".o": true, ".a": true, ".bin": true,
 	".db": true, ".sqlite": true, ".sqlite3": true, ".db-wal": true, ".db-shm": true,
 	".ttf": true, ".otf": true, ".woff": true, ".woff2": true,
-	".mp3": true, ".wav": true, ".flac": true, ".ogg": true, ".mp4": true, ".mov": true, ".mkv": true, ".avi": true,
+	".mp3": true, ".wav": true, ".flac": true, ".ogg": true, ".m4a": true, ".aac": true, ".opus": true,
+	".mp4": true, ".mov": true, ".m4v": true, ".webm": true, ".mkv": true, ".avi": true,
 	".class": true, ".jar": true, ".pyc": true, ".pyo": true,
 }
 
@@ -198,12 +199,26 @@ func DetectLanguage(path string) string {
 		return "sql"
 	case ".c", ".h":
 		return "c"
-	case ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".mm":
+	case ".cc", ".cpp", ".cxx", ".hpp", ".hh":
 		return "cpp"
+	case ".m", ".mm":
+		return "objc"
 	case ".swift":
 		return "swift"
-	case ".java", ".kt", ".kts":
+	case ".kt", ".kts":
+		return "kotlin"
+	case ".java":
 		return "java"
+	case ".cs":
+		return "csharp"
+	case ".rb":
+		return "ruby"
+	case ".php":
+		return "php"
+	case ".dart":
+		return "dart"
+	case ".vue", ".svelte":
+		return "html"
 	case ".html", ".htm", ".xml", ".svg":
 		return "html"
 	case ".css", ".scss", ".less":

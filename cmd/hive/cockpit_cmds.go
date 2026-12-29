@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"os"
+	"os/exec"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -255,5 +257,141 @@ func newCockpitToggleSideCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&tmuxSess, "tmux-session", cockpit.WorkspaceTmuxSession, "目标 tmux 工作台会话名")
 	cmd.Flags().StringVar(&side, "side", "right", "要折叠或展开的侧栏 (left|right)")
+	return cmd
+}
+
+func newCockpitClickLinkCmd() *cobra.Command {
+	var (
+		tmuxSess  string
+		paneID    string
+		mouseX    int
+		mouseY    int
+		hyperlink string
+		paneCWD   string
+		direct    bool
+	)
+	cmd := &cobra.Command{
+		Use:    "_cockpit-click-link",
+		Hidden: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			// Assemble candidate search roots: pane cwd -> active workspace focus root -> sub-repos.
+			var roots []string
+			addRoot := func(r string) {
+				tr := strings.TrimSpace(r)
+				if tr == "" {
+					return
+				}
+				for _, ex := range roots {
+					if ex == tr {
+						return
+					}
+				}
+				roots = append(roots, tr)
+			}
+			addRoot(paneCWD)
+			if foc, _, err := cockpit.ReadWorkspaceFocus(); err == nil {
+				addRoot(foc.RepoRoot)
+				for _, sub := range worktree.ExpandSourceRepoDirs([]string{foc.RepoRoot}) {
+					addRoot(sub)
+				}
+			}
+			if paneCWD != "" {
+				for _, sub := range worktree.ExpandSourceRepoDirs([]string{paneCWD}) {
+					addRoot(sub)
+				}
+			}
+
+			var hit *cockpit.DetectedClickLink
+			if h, ok := cockpit.ResolveClickedHyperlink(hyperlink, roots); ok {
+				hit = h
+			} else {
+				lines, paneW, rowIdx, err := cockpit.CapturePaneLinesForClick(paneID, mouseY)
+				if err == nil && len(lines) > 0 {
+					if h, ok := cockpit.DetectLinkInPaneLines(lines, paneW, rowIdx, mouseX, roots); ok {
+						hit = h
+					}
+				}
+			}
+			if hit == nil {
+				return nil
+			}
+
+			exe, err := os.Executable()
+			if err != nil {
+				exe = "hive"
+			}
+			if direct {
+				if hit.Kind == cockpit.LinkKindURL {
+					if runtime.GOOS == "darwin" {
+						return exec.Command("/usr/bin/open", hit.URL).Start()
+					}
+					return exec.Command("xdg-open", hit.URL).Start()
+				}
+				if hit.IsDir {
+					if runtime.GOOS == "darwin" {
+						return exec.Command("/usr/bin/open", hit.AbsPath).Start()
+					}
+					return nil
+				}
+				return cockpit.OpenSplitPreviewInWorkspace(exe, tmuxSess, hit.AbsPath, hit.Line, false)
+			}
+			return cockpit.ShowLinkActionMenu(exe, tmuxSess, paneID, hit)
+		},
+	}
+	cmd.Flags().StringVar(&tmuxSess, "tmux-session", cockpit.WorkspaceTmuxSession, "目标 tmux 会话")
+	cmd.Flags().StringVar(&paneID, "pane", "", "被点击的 tmux pane ID")
+	cmd.Flags().IntVar(&mouseX, "x", 0, "鼠标列坐标")
+	cmd.Flags().IntVar(&mouseY, "y", 0, "鼠标行坐标")
+	cmd.Flags().StringVar(&hyperlink, "hyperlink", "", "OSC-8 超链接内容")
+	cmd.Flags().StringVar(&paneCWD, "cwd", "", "窗格当前工作目录")
+	cmd.Flags().BoolVar(&direct, "direct", false, "跳过菜单直接打开预览")
+	return cmd
+}
+
+func newCockpitOpenPreviewCmd() *cobra.Command {
+	var (
+		tmuxSess string
+		filePath string
+		lineNo   int
+		popup    bool
+	)
+	cmd := &cobra.Command{
+		Use:    "_cockpit-open-preview",
+		Hidden: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			exe, err := os.Executable()
+			if err != nil {
+				exe = "hive"
+			}
+			return cockpit.OpenSplitPreviewInWorkspace(exe, tmuxSess, filePath, lineNo, popup)
+		},
+	}
+	cmd.Flags().StringVar(&tmuxSess, "tmux-session", cockpit.WorkspaceTmuxSession, "目标 tmux 会话")
+	cmd.Flags().StringVar(&filePath, "file", "", "待预览文件的绝对路径")
+	cmd.Flags().IntVar(&lineNo, "line", 0, "目标行号")
+	cmd.Flags().BoolVar(&popup, "popup", false, "以居中大弹窗打开预览")
+	return cmd
+}
+
+func newCockpitPreviewCmd() *cobra.Command {
+	var (
+		filePath string
+		lineNo   int
+		themeID  string
+	)
+	cmd := &cobra.Command{
+		Use:    "_cockpit-preview",
+		Hidden: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return tui.RunStandaloneFilePreview(tui.StandalonePreviewOptions{
+				FilePath:   filePath,
+				TargetLine: lineNo,
+				ThemeID:    themeID,
+			})
+		},
+	}
+	cmd.Flags().StringVar(&filePath, "file", "", "待预览文件的绝对路径")
+	cmd.Flags().IntVar(&lineNo, "line", 0, "目标行号")
+	cmd.Flags().StringVar(&themeID, "theme", "", "预览主题 ID")
 	return cmd
 }

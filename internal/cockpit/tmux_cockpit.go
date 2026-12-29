@@ -465,6 +465,16 @@ func writeCommonTmuxSetup(sb *strings.Builder, sess, hiveBin string) {
 	// Auto-heal center column whenever any center CLI/Shell pane exits.
 	healHook := fmt.Sprintf("run-shell %s", shellQuote(buildHealShellSnippet(hiveBin, sess)))
 	fmt.Fprintf(sb, "tmux -L %s set-hook -t %s pane-exited %s\n", TmuxSocketName, shellQuote(sess), shellQuote(healHook))
+	// Enable OSC-8 hyperlinks tracking so `#{mouse_hyperlink}` resolves terminal links natively.
+	fmt.Fprintf(sb, "tmux -L %s set-option -as terminal-features %s\n", TmuxSocketName, shellQuote(",*:hyperlinks"))
+	for _, args := range centerLinkMouseBindings(hiveBin) {
+		sb.WriteString("tmux -L " + TmuxSocketName)
+		for _, tok := range args {
+			sb.WriteByte(' ')
+			sb.WriteString(shellQuote(tok))
+		}
+		sb.WriteByte('\n')
+	}
 	// Seamless prefix-free pane focus switching across all 3 columns (including native Agent CLIs):
 	// Shift+Left/Right, Alt+Arrows & F1/F2/F3.
 	fmt.Fprintf(sb, "tmux -L %s bind-key -n S-Left select-pane -L\n", TmuxSocketName)
@@ -529,7 +539,7 @@ func ApplyCockpitThemePalette(tmuxSess string, pal CockpitPalette) error {
 			switch p.Slot {
 			case "left", "right":
 				setPaneSurfaceStyle(p.ID, sideStyle)
-			case "center":
+			case "center", "preview":
 				setPaneSurfaceStyle(p.ID, centerStyle)
 			}
 		}
@@ -555,6 +565,7 @@ func ApplyLiveStyleAndBindings(tmuxSess, hiveBin string) error {
 	opts := [][]string{
 		{"set-option", "-t", sess, "focus-events", "on"},
 		{"set-option", "-t", sess, "mouse", "on"},
+		{"set-option", "-as", "terminal-features", ",*:hyperlinks"},
 		{"bind-key", "-n", "S-Left", "select-pane", "-L"},
 		{"bind-key", "-n", "S-Right", "select-pane", "-R"},
 		{"bind-key", "-n", "M-Left", "select-pane", "-L"},
@@ -566,6 +577,7 @@ func ApplyLiveStyleAndBindings(tmuxSess, hiveBin string) error {
 		{"bind-key", "-n", "MouseDown1StatusLeft", "run-shell", toggleCmd("left")},
 		{"bind-key", "-n", "MouseDown1StatusRight", "run-shell", toggleCmd("right")},
 	}
+	opts = append(opts, centerLinkMouseBindings(hiveBin)...)
 	var firstErr error
 	for _, args := range opts {
 		if _, err := runTmux(args...); err != nil && firstErr == nil {
@@ -2066,4 +2078,149 @@ func ConsumeExitIntent(sessionID string) string {
 		return "quit"
 	}
 	return intent
+}
+
+func centerLinkMouseBindings(hiveBin string) [][]string {
+	bin := shellQuote(resolveHiveBin(hiveBin))
+	cond := "#{&&:#{==:#{@hive_slot},center},#{!=:#{@hive_role},__placeholder__}}"
+	clickCmd := fmt.Sprintf(
+		`%s _cockpit-click-link --tmux-session "#{session_name}" --pane "#{pane_id}" --x "#{mouse_x}" --y "#{mouse_y}" --hyperlink "#{q:mouse_hyperlink}" --cwd "#{q:pane_current_path}" >/dev/null 2>&1 || true`,
+		bin,
+	)
+	directCmd := fmt.Sprintf(
+		`%s _cockpit-click-link --direct --tmux-session "#{session_name}" --pane "#{pane_id}" --x "#{mouse_x}" --y "#{mouse_y}" --hyperlink "#{q:mouse_hyperlink}" --cwd "#{q:pane_current_path}" >/dev/null 2>&1 || true`,
+		bin,
+	)
+	onUpCenter := fmt.Sprintf(`if-shell -F "#{mouse_any_flag}" "send-keys -M" "" ; run-shell -b %s`, shellQuote(clickCmd))
+	onDirectCenter := fmt.Sprintf(`select-pane -t = ; run-shell -b %s`, shellQuote(directCmd))
+	return [][]string{
+		{"bind-key", "-T", "root", "MouseUp1Pane", "if-shell", "-F", cond, onUpCenter, "send-keys -M"},
+		{"bind-key", "-T", "root", "C-MouseDown1Pane", "if-shell", "-F", cond, onDirectCenter, "select-pane -t = ; send-keys -M"},
+		{"bind-key", "-T", "root", "M-MouseDown1Pane", "if-shell", "-F", cond, onDirectCenter, "select-pane -t = ; send-keys -M"},
+	}
+}
+
+// ShowLinkActionMenu opens a native tmux context menu anchored at the clicked mouse cell (`-x M -y M`)
+// mirroring the desktop link popover (Right-Split Preview / Popup Preview / QuickLook / Default App / Finder / Copy).
+func ShowLinkActionMenu(hiveBin, tmuxSess, paneID string, link *DetectedClickLink) error {
+	if !IsSupported() || link == nil {
+		return nil
+	}
+	sess := resolveTmuxSession(tmuxSess)
+	bin := shellQuote(resolveHiveBin(hiveBin))
+	title := link.Display
+	if len([]rune(title)) > 48 {
+		rs := []rune(title)
+		title = "…" + string(rs[len(rs)-47:])
+	}
+
+	args := []string{"display-menu", "-O", "-t", paneID, "-x", "M", "-y", "M", "-T", " " + title + " "}
+	if link.Kind == LinkKindURL {
+		openCmd := fmt.Sprintf("/usr/bin/open %s >/dev/null 2>&1 &", shellQuote(link.URL))
+		copyCmd := fmt.Sprintf("printf %%s %s | /usr/bin/pbcopy; tmux -L %s set-buffer -- %s",
+			shellQuote(link.URL), TmuxSocketName, shellQuote(link.URL))
+		args = append(args,
+			"🌐 在默认浏览器打开", "o", fmt.Sprintf("run-shell -b %s", shellQuote(openCmd)),
+			"📋 复制链接地址", "c", fmt.Sprintf("run-shell -b %s", shellQuote(copyCmd)),
+		)
+	} else if link.IsDir {
+		finderCmd := fmt.Sprintf("/usr/bin/open %s >/dev/null 2>&1 &", shellQuote(link.AbsPath))
+		copyCmd := fmt.Sprintf("printf %%s %s | /usr/bin/pbcopy; tmux -L %s set-buffer -- %s",
+			shellQuote(link.AbsPath), TmuxSocketName, shellQuote(link.AbsPath))
+		args = append(args,
+			"📁 在 Finder 中打开目录", "f", fmt.Sprintf("run-shell -b %s", shellQuote(finderCmd)),
+			"📋 复制目录路径", "c", fmt.Sprintf("run-shell -b %s", shellQuote(copyCmd)),
+		)
+	} else {
+		splitCmd := fmt.Sprintf("%s _cockpit-open-preview --tmux-session %s --file %s --line %d >/dev/null 2>&1 || true",
+			bin, shellQuote(sess), shellQuote(link.AbsPath), link.Line)
+		popupCmd := fmt.Sprintf("%s _cockpit-open-preview --popup --tmux-session %s --file %s --line %d >/dev/null 2>&1 || true",
+			bin, shellQuote(sess), shellQuote(link.AbsPath), link.Line)
+		qlCmd := fmt.Sprintf("/usr/bin/qlmanage -p %s >/dev/null 2>&1 &", shellQuote(link.AbsPath))
+		openCmd := fmt.Sprintf("/usr/bin/open %s >/dev/null 2>&1 &", shellQuote(link.AbsPath))
+		finderCmd := fmt.Sprintf("/usr/bin/open -R %s >/dev/null 2>&1 &", shellQuote(link.AbsPath))
+		copyTarget := link.AbsPath
+		if link.Line > 0 {
+			copyTarget = fmt.Sprintf("%s:%d", link.AbsPath, link.Line)
+		}
+		copyCmd := fmt.Sprintf("printf %%s %s | /usr/bin/pbcopy; tmux -L %s set-buffer -- %s",
+			shellQuote(copyTarget), TmuxSocketName, shellQuote(copyTarget))
+		args = append(args,
+			"⤢ 右侧分屏预览", "p", fmt.Sprintf("run-shell -b %s", shellQuote(splitCmd)),
+			"🪟 居中大窗预览", "m", fmt.Sprintf("run-shell -b %s", shellQuote(popupCmd)),
+			"", "", "",
+			"🔍 Quick Look 系统预览", "v", fmt.Sprintf("run-shell -b %s", shellQuote(qlCmd)),
+			"🚀 使用默认应用打开", "o", fmt.Sprintf("run-shell -b %s", shellQuote(openCmd)),
+			"📁 在 Finder 中显示", "f", fmt.Sprintf("run-shell -b %s", shellQuote(finderCmd)),
+			"📋 复制完整路径", "c", fmt.Sprintf("run-shell -b %s", shellQuote(copyCmd)),
+		)
+	}
+
+	_, err := runTmux(args...)
+	return err
+}
+
+// OpenSplitPreviewInWorkspace opens `hive _cockpit-preview` for `absFile` right beside the live center
+// Agent CLI / Shell pane (reusing an existing `@hive_slot=preview` split pane if already open, or
+// automatically falling back to a centered 86% display-popup when the center pane is too narrow).
+func OpenSplitPreviewInWorkspace(hiveBin, tmuxSess, absFile string, line int, forcePopup bool) error {
+	if !IsSupported() || strings.TrimSpace(absFile) == "" {
+		return nil
+	}
+	sess := resolveTmuxSession(tmuxSess)
+	resolvedBin := resolveHiveBin(hiveBin)
+	previewCmd := fmt.Sprintf("%s _cockpit-preview --file %s --line %d",
+		shellQuote(resolvedBin), shellQuote(absFile), line)
+
+	panes, err := listTmuxSessionPanes(sess)
+	if err != nil {
+		return err
+	}
+	var leftPane, curCenter, rightPane, previewPane string
+	var leftW, centerW, rightW int
+	for _, p := range panes {
+		if p.Window != "main" || p.Dead {
+			continue
+		}
+		switch p.Slot {
+		case "left":
+			leftPane = p.ID
+			leftW = p.Width
+		case "center":
+			curCenter = p.ID
+			centerW = p.Width
+		case "right":
+			rightPane = p.ID
+			rightW = p.Width
+		case "preview":
+			previewPane = p.ID
+		}
+	}
+
+	if forcePopup || curCenter == "" || (previewPane == "" && centerW > 0 && centerW < 72) {
+		title := " 预览 · " + filepath.Base(absFile) + " "
+		_, perr := runTmux("display-popup", "-t", sess+":main", "-E", "-w", "86%", "-h", "86%", "-T", title, previewCmd)
+		return perr
+	}
+
+	if previewPane != "" {
+		if _, rerr := runTmux("respawn-pane", "-k", "-t", previewPane, previewCmd); rerr != nil {
+			return rerr
+		}
+		applyCenterPaneSurface(previewPane)
+		_, _ = runTmux("select-pane", "-t", previewPane)
+		return nil
+	}
+
+	newID, serr := runTmux("split-window", "-h", "-t", curCenter, "-p", "48", "-P", "-F", "#{pane_id}", previewCmd)
+	if serr != nil {
+		return serr
+	}
+	newPane := strings.TrimSpace(newID)
+	_, _ = runTmux("set-option", "-p", "-t", newPane, "@hive_slot", "preview")
+	_, _ = runTmux("set-option", "-p", "-t", newPane, "@hive_role", "preview:split")
+	applyCenterPaneSurface(newPane)
+	lockSideColumnWidths(leftPane, leftW, rightPane, rightW, false)
+	_, _ = runTmux("select-pane", "-t", newPane)
+	return nil
 }

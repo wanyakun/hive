@@ -219,6 +219,12 @@ func parseHexColor(hex string) (int, int, int, bool) {
 
 // RenderNumberedLines highlights preview lines and prefixes each line with aligned line numbers.
 func RenderNumberedLines(preview *FilePreview, pal Palette, tabWidth int) []string {
+	return RenderNumberedLinesWithTarget(preview, pal, tabWidth, 0)
+}
+
+// RenderNumberedLinesWithTarget highlights preview lines, prefixing each line with aligned
+// line numbers and highlighting `targetLine` (1-indexed) when > 0.
+func RenderNumberedLinesWithTarget(preview *FilePreview, pal Palette, tabWidth, targetLine int) []string {
 	if preview == nil {
 		return nil
 	}
@@ -244,14 +250,21 @@ func RenderNumberedLines(preview *FilePreview, pal Palette, tabWidth int) []stri
 	}
 	numFmt := fmt.Sprintf("%%%dd", digits)
 	sep := fgHex(pal.Gutter, false, " │ ")
+	hitSep := fgHex(pal.Heading, true, " ▶ ")
 
 	state := highlightState{lang: preview.Language}
 	out := make([]string, 0, len(preview.Lines)+1)
 	for i, raw := range preview.Lines {
+		lineNo := i + 1
 		expanded := expandTabs(raw, tabWidth)
 		hl := state.highlightLine(expanded, pal)
-		numStr := fgHex(pal.LineNum, false, fmt.Sprintf(numFmt, i+1))
-		out = append(out, numStr+sep+hl)
+		if targetLine > 0 && lineNo == targetLine {
+			numStr := fgHex(pal.Heading, true, fmt.Sprintf(numFmt, lineNo))
+			out = append(out, "\x1b[48;2;34;52;74m"+numStr+hitSep+hl+"\x1b[0m")
+		} else {
+			numStr := fgHex(pal.LineNum, false, fmt.Sprintf(numFmt, lineNo))
+			out = append(out, numStr+sep+hl)
+		}
 	}
 	if preview.Truncated && preview.TruncateReason != "" {
 		out = append(out, fgHex(pal.Number, true, "… "+preview.TruncateReason))
@@ -641,6 +654,18 @@ func keywordsForLang(lang string) map[string]bool {
 		return wordSet("and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "False", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "None", "nonlocal", "not", "or", "pass", "raise", "return", "True", "try", "while", "with", "yield")
 	case "typescript", "javascript":
 		return wordSet("async", "await", "break", "case", "catch", "class", "const", "continue", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "from", "function", "if", "implements", "import", "in", "instanceof", "interface", "let", "new", "null", "of", "private", "protected", "public", "readonly", "return", "static", "super", "switch", "this", "throw", "true", "try", "type", "typeof", "undefined", "var", "void", "while", "yield")
+	case "swift":
+		return wordSet("actor", "any", "as", "associatedtype", "async", "await", "break", "case", "catch", "class", "continue", "default", "defer", "deinit", "do", "else", "enum", "extension", "fallthrough", "false", "fileprivate", "for", "func", "guard", "if", "import", "in", "indirect", "infix", "init", "inout", "internal", "is", "isolated", "lazy", "let", "mutating", "nil", "nonisolated", "open", "operator", "optional", "override", "postfix", "prefix", "private", "protocol", "public", "repeat", "required", "rethrows", "return", "self", "Self", "some", "static", "struct", "subscript", "super", "switch", "throw", "throws", "true", "try", "typealias", "unowned", "var", "weak", "where", "while")
+	case "kotlin":
+		return wordSet("abstract", "actual", "annotation", "as", "break", "by", "catch", "class", "companion", "const", "constructor", "continue", "crossinline", "data", "do", "else", "enum", "expect", "external", "false", "final", "finally", "for", "fun", "if", "import", "in", "infix", "init", "inline", "inner", "interface", "internal", "is", "lateinit", "noinline", "null", "object", "open", "operator", "out", "override", "package", "private", "protected", "public", "reified", "return", "sealed", "super", "suspend", "tailrec", "this", "throw", "true", "try", "typealias", "val", "var", "vararg", "when", "where", "while")
+	case "java", "csharp":
+		return wordSet("abstract", "async", "await", "boolean", "break", "byte", "case", "catch", "char", "class", "const", "continue", "default", "do", "double", "else", "enum", "extends", "false", "final", "finally", "float", "for", "if", "implements", "import", "instanceof", "int", "interface", "long", "namespace", "new", "null", "override", "package", "private", "protected", "public", "readonly", "record", "return", "sealed", "short", "static", "struct", "super", "switch", "synchronized", "this", "throw", "throws", "true", "try", "using", "var", "virtual", "void", "volatile", "while")
+	case "c", "cpp", "objc":
+		return wordSet("auto", "break", "case", "catch", "class", "const", "constexpr", "continue", "default", "delete", "do", "else", "enum", "explicit", "extern", "false", "for", "friend", "goto", "if", "inline", "mutable", "namespace", "new", "nil", "NO", "noexcept", "nullptr", "operator", "override", "private", "protected", "public", "register", "return", "self", "sizeof", "static", "struct", "super", "switch", "template", "this", "throw", "true", "try", "typedef", "typename", "union", "unsigned", "using", "virtual", "void", "volatile", "while", "YES")
+	case "dart":
+		return wordSet("abstract", "as", "assert", "async", "await", "break", "case", "catch", "class", "const", "continue", "default", "deferred", "do", "dynamic", "else", "enum", "export", "extends", "extension", "external", "factory", "false", "final", "finally", "for", "get", "if", "implements", "import", "in", "is", "late", "library", "mixin", "new", "null", "on", "operator", "part", "required", "rethrow", "return", "sealed", "set", "static", "super", "switch", "sync", "this", "throw", "true", "try", "typedef", "var", "void", "while", "with", "yield")
+	case "ruby", "php":
+		return wordSet("and", "as", "begin", "break", "case", "catch", "class", "const", "continue", "def", "default", "do", "echo", "else", "elsif", "elseif", "end", "ensure", "extends", "false", "finally", "fn", "for", "foreach", "function", "if", "implements", "import", "in", "interface", "match", "module", "namespace", "new", "nil", "next", "not", "null", "or", "private", "protected", "public", "raise", "rescue", "return", "self", "static", "super", "switch", "then", "throw", "trait", "true", "try", "unless", "until", "use", "when", "while", "yield")
 	case "shell", "makefile":
 		return wordSet("if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "case", "esac", "function", "local", "export", "return", "exit", "set", "unset", "true", "false")
 	case "sql":
@@ -660,6 +685,14 @@ func typesForLang(lang string) map[string]bool {
 		return wordSet("string", "number", "boolean", "any", "unknown", "never", "object", "Promise", "Record", "Array", "Map", "Set")
 	case "python":
 		return wordSet("int", "float", "str", "bool", "list", "dict", "tuple", "set", "bytes", "Any", "Optional", "List", "Dict")
+	case "swift":
+		return wordSet("Any", "AnyObject", "Array", "Bool", "CGFloat", "CGRect", "CGSize", "Character", "Data", "Date", "Dictionary", "Double", "Error", "Float", "Int", "Int32", "Int64", "NSObject", "Optional", "Result", "Set", "String", "Task", "UInt", "UIView", "UIViewController", "URL", "UUID", "View", "Void")
+	case "kotlin", "java", "csharp":
+		return wordSet("Any", "Array", "Boolean", "Byte", "Char", "Double", "Float", "Int", "Integer", "List", "Long", "Map", "MutableList", "MutableMap", "Object", "Pair", "Result", "Set", "Short", "String", "Task", "Unit", "Void")
+	case "c", "cpp", "objc":
+		return wordSet("BOOL", "CGFloat", "NSArray", "NSData", "NSDictionary", "NSError", "NSInteger", "NSNumber", "NSObject", "NSString", "NSURL", "bool", "char", "double", "float", "int", "int32_t", "int64_t", "long", "short", "size_t", "std", "string", "uint32_t", "uint64_t", "uint8_t", "unique_ptr", "vector")
+	case "dart":
+		return wordSet("bool", "BuildContext", "double", "dynamic", "Future", "int", "Iterable", "List", "Map", "num", "Object", "Set", "State", "StatefulWidget", "StatelessWidget", "Stream", "String", "Widget")
 	default:
 		return map[string]bool{}
 	}
