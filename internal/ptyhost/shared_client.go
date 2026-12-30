@@ -289,10 +289,10 @@ func writeViewportsAtomicLocked(hiveHome string, vf sharedViewportFile) {
 }
 
 // computeEffectiveViewportClients matches Rust `compute_effective_viewport_size`:
-// - Active visible `terminal:*` clients dictate `effCols` so external terminals always fill 100%
-//   width without blank right space, while Desktop GPUI smoothly auto-scales to fit `effCols`.
-// - When no active `terminal:*` client is attached/visible, active Desktop clients dictate `effCols`.
-// - `effRows` uses the minimum across all active clients.
+// - Active visible `terminal:*` clients dictate BOTH `effCols` and `effRows` so resizing Desktop
+//   windows sends zero SIGWINCH and never causes Terminal flicker or blank margins, while Desktop
+//   reflows display rows at constant native font size.
+// - When no active `terminal:*` client is attached/visible, active Desktop clients dictate both.
 func computeEffectiveViewportClients(clients []SharedPtyClientViewport) (uint16, uint16, bool) {
 	valid := make([]SharedPtyClientViewport, 0, len(clients))
 	active := make([]SharedPtyClientViewport, 0, len(clients))
@@ -312,7 +312,7 @@ func computeEffectiveViewportClients(clients []SharedPtyClientViewport) (uint16,
 	if len(pool) == 0 {
 		pool = valid
 	}
-	var termMinC, allMinC, allMinR uint16
+	var termMinC, termMinR, allMinC, allMinR uint16
 	hasTerm := false
 	hasAll := false
 	for _, c := range pool {
@@ -328,20 +328,26 @@ func computeEffectiveViewportClients(clients []SharedPtyClientViewport) (uint16,
 			}
 		}
 		if strings.HasPrefix(c.ClientID, "terminal:") {
-			if !hasTerm || c.Cols < termMinC {
-				termMinC = c.Cols
+			if !hasTerm {
+				termMinC, termMinR = c.Cols, c.Rows
 				hasTerm = true
+			} else {
+				if c.Cols < termMinC {
+					termMinC = c.Cols
+				}
+				if c.Rows < termMinR {
+					termMinR = c.Rows
+				}
 			}
 		}
 	}
 	if !hasAll {
 		return 0, 0, false
 	}
-	effC := allMinC
 	if hasTerm {
-		effC = termMinC
+		return termMinC, termMinR, true
 	}
-	return effC, allMinR, true
+	return allMinC, allMinR, true
 }
 
 func pruneDeadViewportClientsLocked(vf *sharedViewportFile) bool {

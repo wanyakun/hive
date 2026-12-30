@@ -2,7 +2,9 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alacritty_terminal::index::Side;
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point as TermPoint, Side};
+use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags as CellFlags;
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor};
 use gpui::{
@@ -426,6 +428,7 @@ pub struct TerminalView {
     search_query: String,
     active_search_match: Option<TerminalSearchMatch>,
     detected_links: Vec<TerminalDetectedLink>,
+    row_term_origins: Vec<Vec<(i32, usize)>>,
     hovered_link_id: Option<usize>,
     last_rendered_gen: u64,
     marked_text: String,
@@ -488,6 +491,7 @@ impl TerminalView {
             search_query: String::new(),
             active_search_match: None,
             detected_links: Vec::new(),
+            row_term_origins: Vec::new(),
             hovered_link_id: None,
             last_rendered_gen: initial_gen,
             marked_text: String::new(),
@@ -594,6 +598,17 @@ impl TerminalView {
         })
     }
 
+    fn resolve_term_point(&self, col: usize, row: usize) -> Option<(i32, usize)> {
+        let row_map = self.row_term_origins.get(row)?;
+        if row_map.is_empty() {
+            return None;
+        }
+        if let Some(&origin) = row_map.get(col) {
+            return Some(origin);
+        }
+        row_map.last().map(|&(ln, tc)| (ln, tc.saturating_add(1)))
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -642,7 +657,12 @@ impl TerminalView {
         self.is_selecting = true;
         self.mouse_down_cell = Some((col, row));
         self.mouse_dragged = false;
-        self.session.start_selection(col, row, side);
+        if let Some((t_line, t_col)) = self.resolve_term_point(col, row) {
+            self.session
+                .start_selection_at_term_point(t_line, t_col, side);
+        } else {
+            self.session.start_selection(col, row, side);
+        }
         cx.notify();
     }
 
@@ -664,7 +684,12 @@ impl TerminalView {
             if self.mouse_down_cell != Some((col, row)) {
                 self.mouse_dragged = true;
                 self.pending_plain_link = None;
-                self.session.update_selection(col, row, side);
+                if let Some((t_line, t_col)) = self.resolve_term_point(col, row) {
+                    self.session
+                        .update_selection_at_term_point(t_line, t_col, side);
+                } else {
+                    self.session.update_selection(col, row, side);
+                }
                 cx.notify();
             }
             return;
@@ -1553,6 +1578,410 @@ fn push_cell_to_segments(
     });
 }
 
+#[derive(Debug, Clone)]
+struct SourceTermCell {
+    ch: char,
+    zerowidth: Option<Vec<char>>,
+    width: u8,
+    fg: Hsla,
+    bg: Hsla,
+    flags: CellFlags,
+    hyperlink_uri: Option<String>,
+    is_selected: bool,
+    term_line: i32,
+    term_col: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProjectedDisplayRow {
+    cells: Vec<(usize, SourceTermCell)>,
+    origins: Vec<(i32, usize)>,
+    wrapped_to_next: bool,
+}
+
+#[derive(Debug)]
+struct ProjectedViewport {
+    rows: Vec<ProjectedDisplayRow>,
+    cursor_pos: (usize, usize),
+    cursor_shape: CursorShape,
+    display_offset: usize,
+}
+
+fn is_horizontal_rule_char(ch: char) -> bool {
+    matches!(ch, '─' | '━' | '═' | '╌' | '┄' | '-')
+}
+
+/// Reflows one logical line extracted from the underlying VTE grid (`term_cols`) onto Desktop's
+/// current viewport width (`view_cols`) at constant native font size:
+/// - Full-width horizontal divider lines (`───...───`) adapt cleanly into a single `view_cols` row.
+/// - Text, code, and prompts wrap cleanly respecting 2-column CJK wide characters (zero split/overlap).
+/// - Maps cursor `(term_line, term_col)` onto its exact reflowed `(row_offset, display_col)`.
+fn reflow_logical_line_to_rows(
+    cells: &[SourceTermCell],
+    term_cols: usize,
+    view_cols: usize,
+    is_single_phys_line: bool,
+    cursor_in_line: Option<(i32, usize)>,
+    fallback_term_line: i32,
+    term_bg: Hsla,
+) -> (Vec<ProjectedDisplayRow>, Option<(usize, usize)>) {
+    let view_cols = view_cols.max(1);
+
+    let last_non_empty = cells.iter().rposition(|c| {
+        (c.ch != ' ' && c.ch != '\0')
+            || c.bg != term_bg
+            || c.is_selected
+            || c.flags.intersects(CellFlags::ALL_UNDERLINES | CellFlags::STRIKEOUT)
+    });
+
+    // Semantic full-width horizontal divider: project as a single `view_cols` rule row so narrow
+    // Desktop panels never wrap orphan dashes and fullscreen Desktop stretches cleanly edge-to-edge.
+    if is_single_phys_line && cursor_in_line.is_none() {
+        if let Some(last_idx) = last_non_empty {
+            let slice = &cells[..=last_idx];
+            let first = &slice[0];
+            let min_rule_len = term_cols.saturating_sub(2).max(20);
+            if slice.len() >= min_rule_len
+                && first.width == 1
+                && !first.is_selected
+                && first.bg == term_bg
+                && is_horizontal_rule_char(first.ch)
+                && slice.iter().all(|c| {
+                    c.ch == first.ch
+                        && c.width == 1
+                        && c.fg == first.fg
+                        && c.bg == first.bg
+                        && !c.is_selected
+                })
+            {
+                let mut rule_row = ProjectedDisplayRow {
+                    cells: Vec::with_capacity(view_cols),
+                    origins: Vec::with_capacity(view_cols),
+                    wrapped_to_next: false,
+                };
+                let max_tcol = term_cols.saturating_sub(1);
+                for dc in 0..view_cols {
+                    let mut c = first.clone();
+                    c.term_line = fallback_term_line;
+                    c.term_col = dc.min(max_tcol);
+                    rule_row.cells.push((dc, c));
+                    rule_row.origins.push((fallback_term_line, dc.min(max_tcol)));
+                }
+                return (vec![rule_row], None);
+            }
+        }
+    }
+
+    let cursor_keep_len = cursor_in_line
+        .and_then(|(cl, cc)| {
+            cells
+                .iter()
+                .rposition(|c| c.term_line == cl && c.term_col <= cc)
+                .map(|idx| idx + 1)
+        })
+        .unwrap_or(0);
+    let keep_len = last_non_empty
+        .map(|idx| idx + 1)
+        .unwrap_or(0)
+        .max(cursor_keep_len);
+
+    if keep_len == 0 {
+        if let Some((cl, cc)) = cursor_in_line {
+            let r_off = cc / view_cols;
+            let c_off = cc % view_cols;
+            let mut out = Vec::with_capacity(r_off + 1);
+            for r in 0..=r_off {
+                out.push(ProjectedDisplayRow {
+                    cells: Vec::new(),
+                    origins: vec![(cl, r * view_cols)],
+                    wrapped_to_next: r < r_off,
+                });
+            }
+            return (out, Some((r_off, c_off)));
+        }
+        return (
+            vec![ProjectedDisplayRow {
+                cells: Vec::new(),
+                origins: vec![(fallback_term_line, 0)],
+                wrapped_to_next: false,
+            }],
+            None,
+        );
+    }
+
+    let mut out_rows: Vec<ProjectedDisplayRow> = Vec::new();
+    let mut cur_row = ProjectedDisplayRow::default();
+    let mut cur_col = 0usize;
+    let mut cursor_hit: Option<(usize, usize)> = None;
+    let mut last_end_col_on_cursor_line: Option<usize> = None;
+
+    for cell in &cells[..keep_len] {
+        let w = (cell.width as usize).clamp(1, 2).min(view_cols);
+        if cur_col > 0 && cur_col + w > view_cols {
+            cur_row.wrapped_to_next = true;
+            out_rows.push(cur_row);
+            cur_row = ProjectedDisplayRow::default();
+            cur_col = 0;
+        }
+        if let Some((cl, cc)) = cursor_in_line {
+            if cell.term_line == cl && cell.term_col == cc {
+                cursor_hit = Some((out_rows.len(), cur_col));
+            }
+            if cell.term_line == cl {
+                last_end_col_on_cursor_line = Some(cell.term_col + w);
+            }
+        }
+        cur_row.cells.push((cur_col, cell.clone()));
+        while cur_row.origins.len() < cur_col + w {
+            cur_row.origins.push((cell.term_line, cell.term_col));
+        }
+        cur_col += w;
+    }
+
+    if let Some((cl, cc)) = cursor_in_line {
+        if cursor_hit.is_none() {
+            let base_tcol = last_end_col_on_cursor_line.unwrap_or(0);
+            let extra = cc.saturating_sub(base_tcol);
+            cur_col += extra;
+            while cur_col >= view_cols {
+                cur_row.wrapped_to_next = true;
+                out_rows.push(cur_row);
+                cur_row = ProjectedDisplayRow {
+                    cells: Vec::new(),
+                    origins: vec![(cl, cc)],
+                    wrapped_to_next: false,
+                };
+                cur_col -= view_cols;
+            }
+            cursor_hit = Some((out_rows.len(), cur_col));
+        }
+    }
+
+    if cur_row.origins.is_empty() {
+        cur_row.origins.push((fallback_term_line, 0));
+    }
+    out_rows.push(cur_row);
+    (out_rows, cursor_hit)
+}
+
+fn project_term_grid_to_viewport(
+    term: &alacritty_terminal::term::Term<crate::terminal::pty_session::TermEventProxy>,
+    palette: &ThemePalette,
+    view_cols: usize,
+    view_rows: usize,
+    requested_scroll: usize,
+) -> ProjectedViewport {
+    let (cursor_line, cursor_col, cursor_shape, selection) = {
+        let rc = term.renderable_content();
+        (
+            rc.cursor.point.line.0,
+            rc.cursor.point.column.0,
+            rc.cursor.shape,
+            rc.selection,
+        )
+    };
+    let is_alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+    let grid = term.grid();
+    let term_cols = grid.columns();
+    let term_rows = grid.screen_lines();
+    let history = grid.history_size() as i32;
+
+    let row_has_content = |ln: i32| -> bool {
+        let row = &grid[Line(ln)];
+        for c in 0..term_cols {
+            let cell = &row[Column(c)];
+            if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
+                || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            if (cell.c != ' ' && cell.c != '\0')
+                || cell.flags.contains(CellFlags::INVERSE)
+                || resolve_ansi_color(cell.bg, palette, false, false) != palette.term_bg
+                || selection.is_some_and(|sel| sel.contains(TermPoint::new(Line(ln), Column(c))))
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    let bottom_line = if is_alt_screen {
+        (term_rows as i32 - 1).max(0)
+    } else {
+        let mut found = 0i32;
+        for ln in (0..term_rows as i32).rev() {
+            if ln == cursor_line || row_has_content(ln) {
+                found = ln;
+                break;
+            }
+        }
+        found
+    };
+
+    let min_line = if is_alt_screen { 0 } else { -history };
+    let need_rows = requested_scroll.saturating_add(view_rows).saturating_add(8);
+
+    let mut chunks_rev: Vec<Vec<ProjectedDisplayRow>> = Vec::new();
+    let mut total_collected = 0usize;
+    let mut cursor_from_bottom: Option<(usize, usize)> = None;
+    let mut cur_line = bottom_line;
+
+    while cur_line >= min_line {
+        let end_line = cur_line;
+        let mut start_line = end_line;
+        if !is_alt_screen {
+            while start_line > min_line {
+                let prev_row = &grid[Line(start_line - 1)];
+                if term_cols > 0
+                    && prev_row[Column(term_cols - 1)]
+                        .flags
+                        .contains(CellFlags::WRAPLINE)
+                {
+                    start_line -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let phys_span = (end_line - start_line + 1).max(1) as usize;
+        let mut logical_cells: Vec<SourceTermCell> = Vec::with_capacity(phys_span * term_cols);
+        for ln in start_line..=end_line {
+            let row = &grid[Line(ln)];
+            for c in 0..term_cols {
+                let cell = &row[Column(c)];
+                let flags = cell.flags;
+                if flags.contains(CellFlags::WIDE_CHAR_SPACER)
+                    || flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let is_selected =
+                    selection.is_some_and(|sel| sel.contains(TermPoint::new(Line(ln), Column(c))));
+                let mut fg =
+                    resolve_ansi_color(cell.fg, palette, true, flags.contains(CellFlags::DIM));
+                let mut bg = resolve_ansi_color(cell.bg, palette, false, false);
+                if flags.contains(CellFlags::INVERSE) {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if is_selected {
+                    bg = palette.term_selection;
+                }
+                let ch = if flags.contains(CellFlags::HIDDEN) || cell.c == '\0' {
+                    ' '
+                } else {
+                    cell.c
+                };
+                let width = if flags.contains(CellFlags::WIDE_CHAR) {
+                    2
+                } else {
+                    1
+                };
+                let zerowidth = if flags.contains(CellFlags::HIDDEN) {
+                    None
+                } else {
+                    cell.zerowidth().map(|s| s.to_vec())
+                };
+                let hyperlink_uri = cell.hyperlink().map(|h| h.uri().to_string());
+                logical_cells.push(SourceTermCell {
+                    ch,
+                    zerowidth,
+                    width,
+                    fg,
+                    bg,
+                    flags,
+                    hyperlink_uri,
+                    is_selected,
+                    term_line: ln,
+                    term_col: c,
+                });
+            }
+        }
+
+        let cursor_in_line = if cursor_line >= start_line && cursor_line <= end_line {
+            Some((cursor_line, cursor_col))
+        } else {
+            None
+        };
+        let (chunk_rows, chunk_cursor) = reflow_logical_line_to_rows(
+            &logical_cells,
+            term_cols,
+            view_cols,
+            start_line == end_line,
+            cursor_in_line,
+            start_line,
+            palette.term_bg,
+        );
+        if let Some((r_in_chunk, c_in_chunk)) = chunk_cursor {
+            let dist_from_bottom = total_collected + (chunk_rows.len() - 1 - r_in_chunk);
+            cursor_from_bottom = Some((dist_from_bottom, c_in_chunk));
+        }
+        total_collected += chunk_rows.len();
+        chunks_rev.push(chunk_rows);
+
+        if start_line == min_line {
+            break;
+        }
+        cur_line = start_line - 1;
+        if total_collected >= need_rows && (cursor_from_bottom.is_some() || start_line <= cursor_line)
+        {
+            break;
+        }
+    }
+
+    let mut all_rows: Vec<ProjectedDisplayRow> = Vec::with_capacity(total_collected);
+    for chunk in chunks_rev.into_iter().rev() {
+        all_rows.extend(chunk);
+    }
+
+    let total_rows = all_rows.len();
+    let max_offset = total_rows.saturating_sub(view_rows);
+    let effective_offset = if is_alt_screen {
+        0
+    } else {
+        requested_scroll.min(max_offset)
+    };
+
+    let cursor_abs = cursor_from_bottom.map(|(dist, c)| (total_rows.saturating_sub(1 + dist), c));
+
+    let (win_start, win_end) = if total_rows <= view_rows {
+        (0, total_rows)
+    } else {
+        let mut end = total_rows - effective_offset;
+        let mut start = end - view_rows;
+        if effective_offset == 0 {
+            if let Some((ci, _)) = cursor_abs {
+                if ci < start {
+                    start = ci;
+                    end = (start + view_rows).min(total_rows);
+                }
+            }
+        }
+        (start, end)
+    };
+
+    let visible_rows: Vec<ProjectedDisplayRow> = all_rows
+        .into_iter()
+        .skip(win_start)
+        .take(win_end.saturating_sub(win_start))
+        .collect();
+
+    let cursor_pos = if let Some((ci, cc)) = cursor_abs {
+        let rel_r = ci.saturating_sub(win_start).min(view_rows.saturating_sub(1));
+        (cc.min(view_cols.saturating_sub(1)), rel_r)
+    } else {
+        (0, visible_rows.len().saturating_sub(1).min(view_rows.saturating_sub(1)))
+    };
+
+    ProjectedViewport {
+        rows: visible_rows,
+        cursor_pos,
+        cursor_shape,
+        display_offset: effective_offset,
+    }
+}
+
 struct TerminalPrepaint {
     bg_quads: Vec<PaintQuad>,
     segments: Vec<PaintedSegment>,
@@ -1561,6 +1990,7 @@ struct TerminalPrepaint {
     ime_line: Option<(Point<Pixels>, ShapedLine)>,
     scroll_indicator: Option<(Point<Pixels>, ShapedLine, PaintQuad)>,
     detected_links: Vec<TerminalDetectedLink>,
+    row_term_origins: Vec<Vec<(i32, usize)>>,
     cell_width: Pixels,
     line_height: Pixels,
     cols: usize,
@@ -1608,84 +2038,37 @@ impl Element for TerminalCanvasElement {
         let marked_text = view_ref.marked_text.clone();
         let focused = view_ref.focus_handle.is_focused(window);
         let font_family = view_ref.font_family.clone();
-        let base_font_size_f = view_ref.font_size.clamp(10.0, 24.0);
+        let font_size_f = view_ref.font_size.clamp(10.0, 24.0);
         let base_weight = resolve_term_font_weight(view_ref.font_weight);
-        let base_line_height_f =
-            compute_term_line_height(base_font_size_f, view_ref.line_height_ratio);
+        let line_height_f = compute_term_line_height(font_size_f, view_ref.line_height_ratio);
         let search_query = view_ref.search_query.trim().to_lowercase();
         let active_search_match = view_ref.active_search_match.clone();
         let hovered_link_id = view_ref.hovered_link_id;
 
+        let font_size = px(font_size_f);
+        let line_height = px(line_height_f);
+
         // Verify true fixed-pitch advance width via CoreText glyph metrics (guards against
         // uninstalled/private names like "SF Mono" falling back to proportional Helvetica).
-        let (mut effective_family, mut base_font, base_cell_width_f) =
-            resolve_verified_monospace_font(
-                window,
-                &font_family,
-                px(base_font_size_f),
-                base_weight,
-                palette.term_fg,
-            );
+        // Font size ALWAYS stays constant at the user's configured value; Desktop reflows lines
+        // live onto `(cols, rows_count)` without resizing or flickering an active Terminal peer.
+        let (effective_family, base_font, cell_width_f) = resolve_verified_monospace_font(
+            window,
+            &font_family,
+            font_size,
+            base_weight,
+            palette.term_fg,
+        );
+        let cell_width = px(cell_width_f);
 
         let inner_w =
-            (f32::from(bounds.size.width) - TERM_PADDING_X * 2.0).max(base_cell_width_f * 20.0);
+            (f32::from(bounds.size.width) - TERM_PADDING_X * 2.0).max(cell_width_f * 20.0);
         let inner_h =
-            (f32::from(bounds.size.height) - TERM_PADDING_Y * 2.0).max(base_line_height_f * 6.0);
-        let native_cols = ((inner_w / base_cell_width_f).floor() as usize).clamp(20, 360);
+            (f32::from(bounds.size.height) - TERM_PADDING_Y * 2.0).max(line_height_f * 6.0);
+        let cols = ((inner_w / cell_width_f).floor() as usize).clamp(20, 360);
+        let rows_count = ((inner_h / line_height_f).floor() as usize).clamp(6, 160);
 
-        // When an active Terminal client (`tmux`) is simultaneously viewing this shared PTY,
-        // keep the PTY column count locked to Terminal's full width and smoothly auto-scale
-        // Desktop's CoreText vector font so BOTH screens fill 100% width with identical columns
-        // and zero soft-wrap mismatch.
-        let mut font_size_f = base_font_size_f;
-        let mut cell_width_f = base_cell_width_f;
-        let mut line_height_f = base_line_height_f;
-        if let Some(peer_tc) = session.target_terminal_peer_cols() {
-            let tc = peer_tc.clamp(20, 360);
-            if tc != native_cols {
-                let desired_cw = inner_w / (tc as f32);
-                let ratio = (desired_cw / base_cell_width_f).clamp(0.45, 1.22);
-                let mut scaled_fs = (base_font_size_f * ratio).clamp(5.5, 26.0);
-                let (fam1, f1, mut measured_cw) = resolve_verified_monospace_font(
-                    window,
-                    &font_family,
-                    px(scaled_fs),
-                    base_weight,
-                    palette.term_fg,
-                );
-                effective_family = fam1;
-                base_font = f1;
-                if measured_cw * (tc as f32) > inner_w {
-                    let fix = (inner_w / (measured_cw * (tc as f32))) * 0.996;
-                    scaled_fs = (scaled_fs * fix).max(5.5);
-                    let (fam2, f2, cw2) = resolve_verified_monospace_font(
-                        window,
-                        &font_family,
-                        px(scaled_fs),
-                        base_weight,
-                        palette.term_fg,
-                    );
-                    effective_family = fam2;
-                    base_font = f2;
-                    measured_cw = cw2;
-                }
-                font_size_f = scaled_fs;
-                cell_width_f = if desired_cw >= measured_cw && desired_cw <= measured_cw * 1.06 {
-                    desired_cw
-                } else {
-                    measured_cw
-                };
-                line_height_f =
-                    compute_term_line_height(font_size_f, view_ref.line_height_ratio);
-            }
-        }
-
-        let font_size = px(font_size_f);
-        let cell_width = px(cell_width_f);
-        let line_height = px(line_height_f);
-        let avail_rows = ((inner_h / line_height_f).floor() as usize).clamp(6, 160);
-
-        let (cols, rows_count) = session.resize_with_focus(native_cols, avail_rows, focused);
+        let _ = session.resize_with_focus(cols, rows_count, focused);
 
         let mut bg_quads: Vec<PaintQuad> = Vec::with_capacity(rows_count * 2);
         let mut row_texts: Vec<String> = vec![String::with_capacity(cols); rows_count];
@@ -1695,6 +2078,7 @@ impl Element for TerminalCanvasElement {
         let mut row_raw_segments: Vec<Vec<RawTermSegment>> = vec![Vec::new(); rows_count];
         let mut row_active_ascii: Vec<Option<RawTermSegment>> = vec![None; rows_count];
         let mut row_bg_spans: Vec<Vec<(usize, usize, Hsla)>> = vec![Vec::new(); rows_count];
+        let mut row_term_origins: Vec<Vec<(i32, usize)>> = Vec::new();
 
         let cursor_pos;
         let cursor_shape;
@@ -1702,148 +2086,269 @@ impl Element for TerminalCanvasElement {
 
         {
             let term = session.term().lock();
-            let content = term.renderable_content();
-            display_offset = content.display_offset;
-            let selection = content.selection;
-            let cursor = content.cursor;
-            let cur_row_i = cursor.point.line.0 + display_offset as i32;
-            cursor_pos = (
-                cursor.point.column.0.min(cols.saturating_sub(1)),
-                cur_row_i.clamp(0, rows_count.saturating_sub(1) as i32) as usize,
-            );
-            cursor_shape = cursor.shape;
+            let term_cols = term.grid().columns();
+            let term_rows = term.grid().screen_lines();
 
-            for indexed in content.display_iter {
-                let row_i = indexed.point.line.0 + display_offset as i32;
-                if row_i < 0 || row_i >= rows_count as i32 {
-                    continue;
-                }
-                let r = row_i as usize;
-                let c = indexed.point.column.0;
-                if c >= cols {
-                    continue;
-                }
-                let cell = indexed.cell;
-                let flags = cell.flags;
+            if term_cols == cols && term_rows == rows_count {
+                let content = term.renderable_content();
+                display_offset = content.display_offset;
+                session.set_viewport_scroll_offset(display_offset);
+                let selection = content.selection;
+                let cursor = content.cursor;
+                let cur_row_i = cursor.point.line.0 + display_offset as i32;
+                cursor_pos = (
+                    cursor.point.column.0.min(cols.saturating_sub(1)),
+                    cur_row_i.clamp(0, rows_count.saturating_sub(1) as i32) as usize,
+                );
+                cursor_shape = cursor.shape;
 
-                let is_selected = selection.is_some_and(|sel| sel.contains(indexed.point));
+                for indexed in content.display_iter {
+                    let row_i = indexed.point.line.0 + display_offset as i32;
+                    if row_i < 0 || row_i >= rows_count as i32 {
+                        continue;
+                    }
+                    let r = row_i as usize;
+                    let c = indexed.point.column.0;
+                    if c >= cols {
+                        continue;
+                    }
+                    let cell = indexed.cell;
+                    let flags = cell.flags;
 
-                let mut fg = resolve_ansi_color(cell.fg, &palette, true, flags.contains(CellFlags::DIM));
-                let mut bg = resolve_ansi_color(cell.bg, &palette, false, false);
-                if flags.contains(CellFlags::INVERSE) {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                if is_selected {
-                    bg = palette.term_selection;
-                }
+                    let is_selected = selection.is_some_and(|sel| sel.contains(indexed.point));
 
-                // Coalesce contiguous identical non-default background cells into a single PaintQuad.
-                if bg != palette.term_bg {
-                    let spans = &mut row_bg_spans[r];
-                    if let Some(last) = spans.last_mut() {
-                        if last.1 == c && last.2 == bg {
-                            last.1 = c + 1;
+                    let mut fg =
+                        resolve_ansi_color(cell.fg, &palette, true, flags.contains(CellFlags::DIM));
+                    let mut bg = resolve_ansi_color(cell.bg, &palette, false, false);
+                    if flags.contains(CellFlags::INVERSE) {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+                    if is_selected {
+                        bg = palette.term_selection;
+                    }
+
+                    // Coalesce contiguous identical non-default background cells into a single PaintQuad.
+                    if bg != palette.term_bg {
+                        let spans = &mut row_bg_spans[r];
+                        if let Some(last) = spans.last_mut() {
+                            if last.1 == c && last.2 == bg {
+                                last.1 = c + 1;
+                            } else {
+                                spans.push((c, c + 1, bg));
+                            }
                         } else {
                             spans.push((c, c + 1, bg));
                         }
-                    } else {
-                        spans.push((c, c + 1, bg));
                     }
-                }
 
-                // Skip spacer trailing cell of CJK / emoji wide characters so glyph metrics stay aligned.
-                if flags.contains(CellFlags::WIDE_CHAR_SPACER)
-                    || flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
-                {
-                    continue;
-                }
+                    // Skip spacer trailing cell of CJK / emoji wide characters so glyph metrics stay aligned.
+                    if flags.contains(CellFlags::WIDE_CHAR_SPACER)
+                        || flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
+                    {
+                        continue;
+                    }
 
-                let ch = if flags.contains(CellFlags::HIDDEN) || cell.c == '\0' {
-                    ' '
-                } else {
-                    cell.c
-                };
-                let is_wide = flags.contains(CellFlags::WIDE_CHAR);
-                row_texts[r].push(ch);
-                let cell_span = if is_wide { 2 } else { 1 };
-                for _ in ch.to_lowercase() {
-                    row_char_cols[r].push((c, cell_span));
-                }
-                row_link_inputs[r].text.push(ch);
-                row_link_inputs[r].char_cols.push((c, cell_span));
-                if c + cell_span >= cols && flags.contains(CellFlags::WRAPLINE) {
-                    row_link_inputs[r].wrapped_to_next = true;
-                }
-                if let Some(hl) = cell.hyperlink() {
-                    let uri = hl.uri();
-                    let spans = &mut row_link_inputs[r].osc8_spans;
-                    if let Some(last) = spans.last_mut() {
-                        if last.1 == c && last.2 == uri {
-                            last.1 = c + cell_span;
+                    let ch = if flags.contains(CellFlags::HIDDEN) || cell.c == '\0' {
+                        ' '
+                    } else {
+                        cell.c
+                    };
+                    let is_wide = flags.contains(CellFlags::WIDE_CHAR);
+                    row_texts[r].push(ch);
+                    let cell_span = if is_wide { 2 } else { 1 };
+                    for _ in ch.to_lowercase() {
+                        row_char_cols[r].push((c, cell_span));
+                    }
+                    row_link_inputs[r].text.push(ch);
+                    row_link_inputs[r].char_cols.push((c, cell_span));
+                    if c + cell_span >= cols && flags.contains(CellFlags::WRAPLINE) {
+                        row_link_inputs[r].wrapped_to_next = true;
+                    }
+                    if let Some(hl) = cell.hyperlink() {
+                        let uri = hl.uri();
+                        let spans = &mut row_link_inputs[r].osc8_spans;
+                        if let Some(last) = spans.last_mut() {
+                            if last.1 == c && last.2 == uri {
+                                last.1 = c + cell_span;
+                            } else {
+                                spans.push((c, c + cell_span, uri.to_string()));
+                            }
                         } else {
                             spans.push((c, c + cell_span, uri.to_string()));
                         }
+                    }
+
+                    let weight = if flags.contains(CellFlags::BOLD) {
+                        FontWeight::BOLD
                     } else {
-                        spans.push((c, c + cell_span, uri.to_string()));
+                        base_weight
+                    };
+                    let style = if flags.contains(CellFlags::ITALIC) {
+                        FontStyle::Italic
+                    } else {
+                        FontStyle::Normal
+                    };
+                    let underline = if flags.intersects(CellFlags::ALL_UNDERLINES) {
+                        Some(UnderlineStyle {
+                            color: Some(fg),
+                            thickness: px(1.0),
+                            wavy: flags.contains(CellFlags::UNDERCURL),
+                        })
+                    } else {
+                        None
+                    };
+                    let strikethrough = if flags.contains(CellFlags::STRIKEOUT) {
+                        Some(StrikethroughStyle {
+                            color: Some(fg),
+                            thickness: px(1.0),
+                        })
+                    } else {
+                        None
+                    };
+
+                    let font = if weight == base_weight && style == FontStyle::Normal {
+                        base_font.clone()
+                    } else {
+                        terminal_font(&effective_family, weight, style)
+                    };
+
+                    let run_template = TextRun {
+                        len: 0,
+                        font,
+                        color: fg,
+                        background_color: None,
+                        underline,
+                        strikethrough,
+                    };
+                    let zw = if flags.contains(CellFlags::HIDDEN) {
+                        None
+                    } else {
+                        cell.zerowidth()
+                    };
+                    push_cell_to_segments(
+                        c,
+                        ch,
+                        zw,
+                        is_wide,
+                        run_template,
+                        &mut row_active_ascii[r],
+                        &mut row_raw_segments[r],
+                    );
+                }
+            } else {
+                // Decoupled Display Reflow Projection: VTE parsed at authoritative PTY geometry
+                // `(term_cols, term_rows)` -> project cleanly onto Desktop's `(cols, rows_count)`
+                // at constant configured font size with full CJK/link/selection/cursor fidelity!
+                let requested_scroll = session.viewport_scroll_offset();
+                let projected = project_term_grid_to_viewport(
+                    &term,
+                    &palette,
+                    cols,
+                    rows_count,
+                    requested_scroll,
+                );
+                display_offset = projected.display_offset;
+                session.set_viewport_scroll_offset(display_offset);
+                cursor_pos = projected.cursor_pos;
+                cursor_shape = projected.cursor_shape;
+                row_term_origins = vec![Vec::new(); rows_count];
+
+                for (r, prow) in projected.rows.into_iter().take(rows_count).enumerate() {
+                    row_term_origins[r] = prow.origins;
+                    row_link_inputs[r].wrapped_to_next = prow.wrapped_to_next;
+                    for (c, cell) in prow.cells {
+                        let cell_span = (cell.width as usize).clamp(1, 2);
+                        if c >= cols {
+                            continue;
+                        }
+                        if cell.bg != palette.term_bg {
+                            let spans = &mut row_bg_spans[r];
+                            let end_c = (c + cell_span).min(cols);
+                            if let Some(last) = spans.last_mut() {
+                                if last.1 == c && last.2 == cell.bg {
+                                    last.1 = end_c;
+                                } else {
+                                    spans.push((c, end_c, cell.bg));
+                                }
+                            } else {
+                                spans.push((c, end_c, cell.bg));
+                            }
+                        }
+
+                        let ch = cell.ch;
+                        let is_wide = cell.width == 2;
+                        row_texts[r].push(ch);
+                        for _ in ch.to_lowercase() {
+                            row_char_cols[r].push((c, cell_span));
+                        }
+                        row_link_inputs[r].text.push(ch);
+                        row_link_inputs[r].char_cols.push((c, cell_span));
+                        if let Some(ref uri) = cell.hyperlink_uri {
+                            let spans = &mut row_link_inputs[r].osc8_spans;
+                            if let Some(last) = spans.last_mut() {
+                                if last.1 == c && last.2 == *uri {
+                                    last.1 = c + cell_span;
+                                } else {
+                                    spans.push((c, c + cell_span, uri.clone()));
+                                }
+                            } else {
+                                spans.push((c, c + cell_span, uri.clone()));
+                            }
+                        }
+
+                        let flags = cell.flags;
+                        let weight = if flags.contains(CellFlags::BOLD) {
+                            FontWeight::BOLD
+                        } else {
+                            base_weight
+                        };
+                        let style = if flags.contains(CellFlags::ITALIC) {
+                            FontStyle::Italic
+                        } else {
+                            FontStyle::Normal
+                        };
+                        let underline = if flags.intersects(CellFlags::ALL_UNDERLINES) {
+                            Some(UnderlineStyle {
+                                color: Some(cell.fg),
+                                thickness: px(1.0),
+                                wavy: flags.contains(CellFlags::UNDERCURL),
+                            })
+                        } else {
+                            None
+                        };
+                        let strikethrough = if flags.contains(CellFlags::STRIKEOUT) {
+                            Some(StrikethroughStyle {
+                                color: Some(cell.fg),
+                                thickness: px(1.0),
+                            })
+                        } else {
+                            None
+                        };
+
+                        let font = if weight == base_weight && style == FontStyle::Normal {
+                            base_font.clone()
+                        } else {
+                            terminal_font(&effective_family, weight, style)
+                        };
+                        let run_template = TextRun {
+                            len: 0,
+                            font,
+                            color: cell.fg,
+                            background_color: None,
+                            underline,
+                            strikethrough,
+                        };
+                        push_cell_to_segments(
+                            c,
+                            ch,
+                            cell.zerowidth.as_deref(),
+                            is_wide,
+                            run_template,
+                            &mut row_active_ascii[r],
+                            &mut row_raw_segments[r],
+                        );
                     }
                 }
-
-                let weight = if flags.contains(CellFlags::BOLD) {
-                    FontWeight::BOLD
-                } else {
-                    base_weight
-                };
-                let style = if flags.contains(CellFlags::ITALIC) {
-                    FontStyle::Italic
-                } else {
-                    FontStyle::Normal
-                };
-                let underline = if flags.intersects(CellFlags::ALL_UNDERLINES) {
-                    Some(UnderlineStyle {
-                        color: Some(fg),
-                        thickness: px(1.0),
-                        wavy: flags.contains(CellFlags::UNDERCURL),
-                    })
-                } else {
-                    None
-                };
-                let strikethrough = if flags.contains(CellFlags::STRIKEOUT) {
-                    Some(StrikethroughStyle {
-                        color: Some(fg),
-                        thickness: px(1.0),
-                    })
-                } else {
-                    None
-                };
-
-                let font = if weight == base_weight && style == FontStyle::Normal {
-                    base_font.clone()
-                } else {
-                    terminal_font(&effective_family, weight, style)
-                };
-
-                let run_template = TextRun {
-                    len: 0,
-                    font,
-                    color: fg,
-                    background_color: None,
-                    underline,
-                    strikethrough,
-                };
-                let zw = if flags.contains(CellFlags::HIDDEN) {
-                    None
-                } else {
-                    cell.zerowidth()
-                };
-                push_cell_to_segments(
-                    c,
-                    ch,
-                    zw,
-                    is_wide,
-                    run_template,
-                    &mut row_active_ascii[r],
-                    &mut row_raw_segments[r],
-                );
             }
         }
 
@@ -2084,6 +2589,7 @@ impl Element for TerminalCanvasElement {
             ime_line,
             scroll_indicator,
             detected_links,
+            row_term_origins,
             cell_width,
             line_height,
             cols,
@@ -2155,6 +2661,7 @@ impl Element for TerminalCanvasElement {
 
         self.view.update(cx, |v, _| {
             v.detected_links = std::mem::take(&mut prepaint.detected_links);
+            v.row_term_origins = std::mem::take(&mut prepaint.row_term_origins);
             v.cell_width = prepaint.cell_width;
             v.line_height = prepaint.line_height;
             v.cols = prepaint.cols;
@@ -2416,5 +2923,63 @@ mod tests {
         assert_eq!(freed, 3);
         assert!(!managed_img.exists());
         assert!(external_img.exists());
+    }
+
+    #[test]
+    fn test_reflow_projection_constant_font_cjk_wrap_divider_stretch_and_cursor_mapping() {
+        let fg = gpui::white();
+        let bg = gpui::black();
+        let make_cell = |ch: char, width: u8, term_col: usize| SourceTermCell {
+            ch,
+            zerowidth: None,
+            width,
+            fg,
+            bg,
+            flags: if width == 2 {
+                CellFlags::WIDE_CHAR
+            } else {
+                CellFlags::empty()
+            },
+            hyperlink_uri: None,
+            is_selected: false,
+            term_line: 10,
+            term_col,
+        };
+
+        // 1. 112-col full-width horizontal divider shrinks cleanly to 1 single 76-col row AND
+        //    stretches cleanly to 1 single 148-col row on fullscreen Desktop!
+        let rule_112: Vec<SourceTermCell> = (0..112).map(|c| make_cell('─', 1, c)).collect();
+        let (narrow_rule, cur1) =
+            reflow_logical_line_to_rows(&rule_112, 112, 76, true, None, 10, bg);
+        assert!(cur1.is_none());
+        assert_eq!(narrow_rule.len(), 1, "divider must never wrap orphan dashes");
+        assert_eq!(narrow_rule[0].cells.len(), 76);
+
+        let (wide_rule, _) = reflow_logical_line_to_rows(&rule_112, 112, 148, true, None, 10, bg);
+        assert_eq!(wide_rule.len(), 1);
+        assert_eq!(wide_rule[0].cells.len(), 148);
+
+        // 2. CJK wide character boundary at col 75 (of 76-col Desktop): 75 ASCII 'a' + '现'(2) + '在'(2)
+        //    must wrap '现' intact onto row 1 col 0 without splitting/overlapping!
+        let mut cjk_line: Vec<SourceTermCell> = (0..75).map(|c| make_cell('a', 1, c)).collect();
+        cjk_line.push(make_cell('现', 2, 75));
+        cjk_line.push(make_cell('在', 2, 77));
+        let (wrapped_cjk, _) =
+            reflow_logical_line_to_rows(&cjk_line, 112, 76, true, None, 10, bg);
+        assert_eq!(wrapped_cjk.len(), 2);
+        assert!(wrapped_cjk[0].wrapped_to_next);
+        assert_eq!(wrapped_cjk[0].cells.len(), 75);
+        assert_eq!(wrapped_cjk[1].cells[0].0, 0);
+        assert_eq!(wrapped_cjk[1].cells[0].1.ch, '现');
+        assert_eq!(wrapped_cjk[1].cells[1].0, 2);
+        assert_eq!(wrapped_cjk[1].cells[1].1.ch, '在');
+
+        // 3. Long input prompt (82 ASCII chars + cursor at col 82) reflowed to 76 cols ->
+        //    cursor must map accurately to display row 1, col 6!
+        let prompt_82: Vec<SourceTermCell> = (0..82).map(|c| make_cell('x', 1, c)).collect();
+        let (prompt_rows, cur_pos) =
+            reflow_logical_line_to_rows(&prompt_82, 112, 76, true, Some((10, 82)), 10, bg);
+        assert_eq!(prompt_rows.len(), 2);
+        assert_eq!(cur_pos, Some((1, 6)));
     }
 }

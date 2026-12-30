@@ -380,6 +380,7 @@ pub struct SharedPtyViewportSnapshot {
     pub recorded_pty_cols: u16,
     pub recorded_pty_rows: u16,
     pub terminal_peer_cols: Option<u16>,
+    pub terminal_peer_rows: Option<u16>,
     pub peer_min_cols: Option<u16>,
     pub peer_min_rows: Option<u16>,
     pub peer_count: usize,
@@ -449,12 +450,11 @@ fn prune_dead_viewport_clients(file: &mut SharedPtyViewportFile) -> bool {
 }
 
 /// Computes the authoritative `(eff_cols, eff_rows)` for a shared PTY:
-/// - Active visible `terminal:*` clients dictate `eff_cols` (min across active terminals) because
-///   external terminal emulators have fixed character cell grids and would show blank right space
-///   or wrap-corrupt otherwise, while Desktop GPUI auto-scales its vector font to fit `eff_cols`.
-/// - When no active `terminal:*` client is viewing the PTY, active Desktop clients dictate `eff_cols`.
-/// - `eff_rows` uses the minimum across all active clients so inline dynamic blocks fit vertically
-///   on both screens while Normal-Screen scrollback fills Terminal top-to-bottom.
+/// - Active visible `terminal:*` clients dictate BOTH `eff_cols` and `eff_rows` (min across active
+///   terminals) so resizing Desktop windows sends zero SIGWINCH and never causes Terminal flicker
+///   or blank margins, while Desktop parses on the exact PTY grid and reflows display rows live at
+///   constant native font size.
+/// - When no active `terminal:*` client is viewing the PTY, active Desktop clients dictate both.
 fn compute_effective_viewport_size(clients: &[SharedPtyClientViewport]) -> Option<(u16, u16)> {
     let valid: Vec<&SharedPtyClientViewport> = clients
         .iter()
@@ -468,6 +468,7 @@ fn compute_effective_viewport_size(clients: &[SharedPtyClientViewport]) -> Optio
     let pool = if active.is_empty() { &valid } else { &active };
 
     let mut term_min_c: Option<u16> = None;
+    let mut term_min_r: Option<u16> = None;
     let mut all_min_c: Option<u16> = None;
     let mut all_min_r: Option<u16> = None;
     for c in pool {
@@ -475,10 +476,11 @@ fn compute_effective_viewport_size(clients: &[SharedPtyClientViewport]) -> Optio
         all_min_r = Some(all_min_r.map_or(c.rows, |prev| prev.min(c.rows)));
         if c.client_id.starts_with("terminal:") {
             term_min_c = Some(term_min_c.map_or(c.cols, |prev| prev.min(c.cols)));
+            term_min_r = Some(term_min_r.map_or(c.rows, |prev| prev.min(c.rows)));
         }
     }
     let eff_c = term_min_c.or(all_min_c)?;
-    let eff_r = all_min_r?;
+    let eff_r = term_min_r.or(all_min_r)?;
     Some((eff_c, eff_r))
 }
 
@@ -490,6 +492,7 @@ fn summarize_viewport_for_client(
     recorded_before: (u16, u16),
 ) -> SharedPtyViewportSnapshot {
     let mut term_peer_c: Option<u16> = None;
+    let mut term_peer_r: Option<u16> = None;
     let mut peer_min_c: Option<u16> = None;
     let mut peer_min_r: Option<u16> = None;
     let mut peer_count = 0usize;
@@ -507,6 +510,7 @@ fn summarize_viewport_for_client(
             peer_min_r = Some(peer_min_r.map_or(c.rows, |prev| prev.min(c.rows)));
             if c.client_id.starts_with("terminal:") {
                 term_peer_c = Some(term_peer_c.map_or(c.cols, |prev| prev.min(c.cols)));
+                term_peer_r = Some(term_peer_r.map_or(c.rows, |prev| prev.min(c.rows)));
             }
         }
     }
@@ -514,7 +518,9 @@ fn summarize_viewport_for_client(
         let ec = term_peer_c.unwrap_or_else(|| {
             peer_min_c.map_or(fallback_cols, |pc| fallback_cols.min(pc))
         });
-        let er = peer_min_r.map_or(fallback_rows, |pr| fallback_rows.min(pr));
+        let er = term_peer_r.unwrap_or_else(|| {
+            peer_min_r.map_or(fallback_rows, |pr| fallback_rows.min(pr))
+        });
         (ec, er)
     });
     SharedPtyViewportSnapshot {
@@ -523,6 +529,7 @@ fn summarize_viewport_for_client(
         recorded_pty_cols: recorded_before.0,
         recorded_pty_rows: recorded_before.1,
         terminal_peer_cols: term_peer_c,
+        terminal_peer_rows: term_peer_r,
         peer_min_cols: peer_min_c,
         peer_min_rows: peer_min_r,
         peer_count,
@@ -2101,18 +2108,18 @@ mod tests {
         assert_eq!(s1.terminal_peer_cols, None);
         assert_eq!(s1.peer_count, 0);
 
-        // 2. Active Terminal (129x59) joins -> Terminal dictates full 129 cols while rows clamp to 39!
+        // 2. Active Terminal (129x59) joins -> Terminal dictates full 129x59 (BOTH width AND height!)
         let s2 =
             sync_client_viewport(home, "pty_1", "terminal:2", my_pid, 129, 59, Some(true), false);
-        assert_eq!((s2.eff_cols, s2.eff_rows), (129, 39));
+        assert_eq!((s2.eff_cols, s2.eff_rows), (129, 59));
         assert_eq!(s2.peer_count, 1);
-        assert_eq!(read_recorded_pty_size(home, "pty_1"), Some((129, 39)));
+        assert_eq!(read_recorded_pty_size(home, "pty_1"), Some((129, 59)));
 
-        // Desktop inspects -> sees terminal_peer_cols == Some(129) so GPUI auto-fits 129 columns!
+        // Desktop inspects -> sees terminal_peer_cols == Some(129) & terminal_peer_rows == Some(59)!
         let sd = inspect_client_viewport(home, "pty_1", "desktop:1", 76, 39);
-        assert_eq!((sd.eff_cols, sd.eff_rows), (129, 39));
+        assert_eq!((sd.eff_cols, sd.eff_rows), (129, 59));
         assert_eq!(sd.terminal_peer_cols, Some(129));
-        assert_eq!(sd.peer_min_rows, Some(59));
+        assert_eq!(sd.terminal_peer_rows, Some(59));
 
         // 3. Desktop expands wider (150x48) while Terminal shrinks height (129x40) -> 129x40
         let _ = sync_client_viewport(home, "pty_1", "terminal:2", my_pid, 129, 40, None, false);
@@ -2120,13 +2127,14 @@ mod tests {
             sync_client_viewport(home, "pty_1", "desktop:1", my_pid, 150, 48, Some(true), false);
         assert_eq!((s3.eff_cols, s3.eff_rows), (129, 40));
         assert_eq!(s3.terminal_peer_cols, Some(129));
-        assert_eq!(s3.peer_min_rows, Some(40));
+        assert_eq!(s3.terminal_peer_rows, Some(40));
 
         // 4. Dead PID client is automatically pruned and never constrains live clients
         let _ = sync_client_viewport(home, "pty_1", "terminal:dead", 999_999, 40, 12, None, false);
         let s4 = inspect_client_viewport(home, "pty_1", "desktop:1", 150, 48);
         assert_eq!((s4.eff_cols, s4.eff_rows), (129, 40));
         assert_eq!(s4.terminal_peer_cols, Some(129));
+        assert_eq!(s4.terminal_peer_rows, Some(40));
         assert_eq!(s4.peer_count, 1);
 
         // 5. Terminal becomes inactive (switched to another pane / detached tmux) -> Desktop restores 150x48!
@@ -2134,6 +2142,7 @@ mod tests {
         let s5 = inspect_client_viewport(home, "pty_1", "desktop:1", 150, 48);
         assert_eq!((s5.eff_cols, s5.eff_rows), (150, 48));
         assert_eq!(s5.terminal_peer_cols, None);
+        assert_eq!(s5.terminal_peer_rows, None);
         assert_eq!(s5.peer_count, 0);
         assert_eq!(read_recorded_pty_size(home, "pty_1"), Some((150, 48)));
 

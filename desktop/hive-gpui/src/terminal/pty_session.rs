@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::agent_catalog::{
@@ -577,8 +577,8 @@ pub struct TerminalSession {
     last_focus_notify_ms: AtomicU64,
     local_canvas_size: Mutex<(usize, usize)>,
     local_focused: AtomicBool,
-    terminal_peer_cols: Mutex<Option<usize>>,
-    peer_min_rows: Mutex<Option<usize>>,
+    terminal_peer_size: Mutex<Option<(usize, usize)>>,
+    viewport_scroll_offset: AtomicUsize,
     suppress_pty_replies: Arc<AtomicBool>,
     hosted_ctrl: Mutex<Option<UnixStream>>,
     term: Arc<Mutex<Term<TermEventProxy>>>,
@@ -710,11 +710,12 @@ impl TerminalSession {
         self.child_pid
     }
 
-    /// Returns the active visible Terminal peer's authoritative column count when a Terminal
-    /// client (`tmux`) is simultaneously viewing this shared PTY, allowing Desktop's GPUI canvas
-    /// to smoothly auto-scale its vector font so both screens fill 100% width with identical columns.
-    pub fn target_terminal_peer_cols(&self) -> Option<usize> {
-        *self.terminal_peer_cols.lock()
+    pub fn viewport_scroll_offset(&self) -> usize {
+        self.viewport_scroll_offset.load(Ordering::Acquire)
+    }
+
+    pub fn set_viewport_scroll_offset(&self, offset: usize) {
+        self.viewport_scroll_offset.store(offset, Ordering::Release);
     }
 
     /// Evaluates the real-time interactive Agent CLI turn state (`Idle` / `Working` /
@@ -1067,8 +1068,10 @@ impl TerminalSession {
             cols,
             rows,
         );
-        let init_term_peer_cols = init_vp_snap.terminal_peer_cols.map(|c| c as usize);
-        let init_peer_min_rows = init_vp_snap.peer_min_rows.map(|r| r as usize);
+        let init_term_peer_size = init_vp_snap
+            .terminal_peer_cols
+            .zip(init_vp_snap.terminal_peer_rows)
+            .map(|(c, r)| (c as usize, r as usize));
 
         let sess = Arc::new(Self {
             title: title_arc,
@@ -1085,8 +1088,8 @@ impl TerminalSession {
             last_focus_notify_ms: AtomicU64::new(0),
             local_canvas_size: Mutex::new((cols, rows)),
             local_focused: AtomicBool::new(false),
-            terminal_peer_cols: Mutex::new(init_term_peer_cols),
-            peer_min_rows: Mutex::new(init_peer_min_rows),
+            terminal_peer_size: Mutex::new(init_term_peer_size),
+            viewport_scroll_offset: AtomicUsize::new(0),
             suppress_pty_replies,
             hosted_ctrl: Mutex::new(Some(ctrl_stream)),
             term: term.clone(),
@@ -1358,8 +1361,8 @@ impl TerminalSession {
             last_focus_notify_ms: AtomicU64::new(0),
             local_canvas_size: Mutex::new((cols, rows)),
             local_focused: AtomicBool::new(true),
-            terminal_peer_cols: Mutex::new(None),
-            peer_min_rows: Mutex::new(None),
+            terminal_peer_size: Mutex::new(None),
+            viewport_scroll_offset: AtomicUsize::new(0),
             suppress_pty_replies,
             hosted_ctrl: Mutex::new(None),
             term: term.clone(),
@@ -1486,6 +1489,7 @@ impl TerminalSession {
             self.turn_tracker.lock().record_user_input(bytes, now);
         }
         // Typing snaps back to bottom if user scrolled up in scrollback history.
+        self.viewport_scroll_offset.store(0, Ordering::Release);
         {
             let mut t = self.term.lock();
             if t.grid().display_offset() > 0 {
@@ -1712,9 +1716,8 @@ impl TerminalSession {
         }
     }
 
-    /// Claims input focus on the shared `hive-pty-host` while preserving the smallest common
-    /// `(eff_cols, eff_rows)` envelope across all live attached clients (Desktop + Terminal)
-    /// so switching focus never oscillates SIGWINCH width or corrupts the narrower viewer.
+    /// Claims input focus on the shared `hive-pty-host` without ever resizing or sending SIGWINCH
+    /// when an active Terminal client owns the shared PTY geometry, eliminating focus-click flicker.
     pub fn notify_client_focused(&self) {
         if !self.is_alive() {
             return;
@@ -1728,7 +1731,7 @@ impl TerminalSession {
         }
         self.last_focus_notify_ms.store(now, Ordering::Relaxed);
         let (canvas_cols, canvas_rows) = *self.local_canvas_size.lock();
-        let (eff_cols, eff_rows) = if let (Some(home), Some(pid)) =
+        let (eff_cols, eff_rows, term_peer_active) = if let (Some(home), Some(pid)) =
             (self.host_hive_home.as_deref(), self.pty_id.as_deref())
         {
             let snap = pty_host::sync_client_viewport(
@@ -1741,11 +1744,19 @@ impl TerminalSession {
                 Some(true),
                 false,
             );
-            *self.terminal_peer_cols.lock() = snap.terminal_peer_cols.map(|c| c as usize);
-            *self.peer_min_rows.lock() = snap.peer_min_rows.map(|r| r as usize);
-            (snap.eff_cols as usize, snap.eff_rows as usize)
+            let next_term = snap
+                .terminal_peer_cols
+                .zip(snap.terminal_peer_rows)
+                .map(|(c, r)| (c as usize, r as usize));
+            *self.terminal_peer_size.lock() = next_term;
+            (
+                snap.eff_cols as usize,
+                snap.eff_rows as usize,
+                next_term.is_some(),
+            )
         } else {
-            *self.last_size.lock()
+            let (c, r) = *self.last_size.lock();
+            (c, r, false)
         };
         let eff_changed = {
             let mut prev = self.last_size.lock();
@@ -1764,9 +1775,13 @@ impl TerminalSession {
             self.mark_dirty();
         }
         if let Some(ctrl) = self.hosted_ctrl.lock().as_mut() {
-            let _ = pty_host::send_focus_frame(ctrl, eff_cols as u16, eff_rows as u16);
-            if eff_changed || !self.initial_remote_sized.load(Ordering::Acquire) {
-                let _ = pty_host::send_resize_frame(ctrl, eff_cols as u16, eff_rows as u16);
+            if !term_peer_active {
+                let _ = pty_host::send_focus_frame(ctrl, eff_cols as u16, eff_rows as u16);
+                if eff_changed || !self.initial_remote_sized.load(Ordering::Acquire) {
+                    let _ = pty_host::send_resize_frame(ctrl, eff_cols as u16, eff_rows as u16);
+                    self.initial_remote_sized.store(true, Ordering::Release);
+                }
+            } else {
                 self.initial_remote_sized.store(true, Ordering::Release);
             }
         }
@@ -1777,9 +1792,15 @@ impl TerminalSession {
         let _ = self.resize_with_focus(cols, rows, true);
     }
 
-    /// Synchronizes Desktop's physical GPUI canvas size with `~/.hive/pty-viewports.json` and
-    /// clamps both the local `alacritty_terminal` VTE grid and the shared `hive-pty-host` PTY
-    /// to `(min_cols, min_rows)` across all live attached clients. Returns the applied `(eff_cols, eff_rows)`.
+    /// Keeps the internal VTE state machine synced with the shared PTY while completely isolating
+    /// Terminal from Desktop window resizes:
+    /// - When an active Terminal client owns the PTY (`terminal_peer_size == Some((tc, tr))`),
+    ///   Desktop records `(view_cols, view_rows)` in memory, keeps `self.term` at `(tc, tr)`,
+    ///   writes ZERO disk updates during drag, and sends ZERO `FRAME_RESIZE` (0 SIGWINCH, 0 Terminal
+    ///   flicker!). `TerminalCanvasElement` projects `(tc, tr)` onto `(view_cols, view_rows)` live
+    ///   at constant native font size.
+    /// - When no active Terminal client is viewing this PTY, Desktop resizes both `self.term` and
+    ///   `hive-pty-host` natively to `(view_cols, view_rows)`.
     pub fn resize_with_focus(
         &self,
         canvas_cols: usize,
@@ -1799,11 +1820,12 @@ impl TerminalSession {
         };
         let focus_changed = self.local_focused.swap(is_focused, Ordering::AcqRel) != is_focused;
         let needs_initial_remote = !self.initial_remote_sized.load(Ordering::Acquire);
+        let had_active_term_peer = self.terminal_peer_size.lock().is_some();
 
-        if (canvas_changed || focus_changed || needs_initial_remote)
-            && self.host_hive_home.is_some()
-            && self.pty_id.is_some()
-        {
+        // While an active Terminal peer owns PTY geometry, skip disk churn on pure Desktop drag!
+        let should_sync_disk =
+            (!had_active_term_peer && canvas_changed) || focus_changed || needs_initial_remote;
+        if should_sync_disk && self.host_hive_home.is_some() && self.pty_id.is_some() {
             if let (Some(home), Some(pid)) =
                 (self.host_hive_home.as_deref(), self.pty_id.as_deref())
             {
@@ -1817,19 +1839,19 @@ impl TerminalSession {
                     Some(is_focused),
                     false,
                 );
-                *self.terminal_peer_cols.lock() = snap.terminal_peer_cols.map(|c| c as usize);
-                *self.peer_min_rows.lock() = snap.peer_min_rows.map(|r| r as usize);
+                *self.terminal_peer_size.lock() = snap
+                    .terminal_peer_cols
+                    .zip(snap.terminal_peer_rows)
+                    .map(|(c, r)| (c as usize, r as usize));
                 self.suppress_pty_replies
                     .store(snap.peer_count > 0 && !is_focused, Ordering::Release);
             }
         }
 
-        let eff_cols = (*self.terminal_peer_cols.lock())
-            .unwrap_or(canvas_cols)
-            .clamp(20, 400);
-        let eff_rows = match *self.peer_min_rows.lock() {
-            Some(pr) => canvas_rows.min(pr).max(6),
-            None => canvas_rows,
+        let term_peer_opt = *self.terminal_peer_size.lock();
+        let (eff_cols, eff_rows) = match term_peer_opt {
+            Some((tc, tr)) => (tc.clamp(20, 400), tr.clamp(6, 200)),
+            None => (canvas_cols, canvas_rows),
         };
         let eff_changed = {
             let mut prev = self.last_size.lock();
@@ -1845,7 +1867,9 @@ impl TerminalSession {
         }
 
         if let Some(ctrl) = self.hosted_ctrl.lock().as_mut() {
-            let _ = pty_host::send_resize_frame(ctrl, eff_cols as u16, eff_rows as u16);
+            if term_peer_opt.is_none() {
+                let _ = pty_host::send_resize_frame(ctrl, eff_cols as u16, eff_rows as u16);
+            }
             self.initial_remote_sized.store(true, Ordering::Release);
         } else if eff_changed {
             if let Some(master) = self.pty_master.lock().as_ref() {
@@ -1868,8 +1892,12 @@ impl TerminalSession {
         (eff_cols, eff_rows)
     }
 
-    /// Refreshes peer client viewport constraints from `~/.hive/pty-viewports.json` (triggered on
-    /// mtime change every 250ms) and immediately converges the local VTE + shared PTY size.
+    /// Refreshes peer client viewport state from `~/.hive/pty-viewports.json` (triggered on
+    /// mtime change every 250ms):
+    /// - When Terminal is active (`Some((tc, tr))`), matches Desktop's local `self.term` VTE grid
+    ///   to `(tc, tr)` without sending reverse `FRAME_RESIZE` back to Terminal.
+    /// - When Terminal switches away or detaches (`None`), publishes Desktop's latest in-memory
+    ///   `local_canvas_size` and restores Desktop's native `(cols, rows)` on both VTE and host PTY.
     pub fn refresh_shared_viewport(&self) -> bool {
         if !self.is_alive() {
             return false;
@@ -1887,17 +1915,32 @@ impl TerminalSession {
             canvas_cols,
             canvas_rows,
         );
-        let next_term_cols = snap.terminal_peer_cols.map(|c| c as usize);
-        let prev_term_cols = *self.terminal_peer_cols.lock();
-        *self.terminal_peer_cols.lock() = next_term_cols;
-        *self.peer_min_rows.lock() = snap.peer_min_rows.map(|r| r as usize);
+        let next_term_peer = snap
+            .terminal_peer_cols
+            .zip(snap.terminal_peer_rows)
+            .map(|(c, r)| (c as usize, r as usize));
+        let prev_term_peer = *self.terminal_peer_size.lock();
+        *self.terminal_peer_size.lock() = next_term_peer;
         self.suppress_pty_replies
             .store(snap.peer_count > 0 && !is_focused, Ordering::Release);
 
-        let eff_cols = next_term_cols.unwrap_or(canvas_cols).clamp(20, 400);
-        let eff_rows = match *self.peer_min_rows.lock() {
-            Some(pr) => canvas_rows.min(pr).max(6),
-            None => canvas_rows,
+        // Terminal just became inactive/detached: flush Desktop's latest in-memory canvas size to disk.
+        if prev_term_peer.is_some() && next_term_peer.is_none() {
+            let _ = pty_host::sync_client_viewport(
+                home,
+                pid,
+                &self.viewport_client_id,
+                std::process::id(),
+                canvas_cols,
+                canvas_rows,
+                Some(is_focused),
+                false,
+            );
+        }
+
+        let (eff_cols, eff_rows) = match next_term_peer {
+            Some((tc, tr)) => (tc.clamp(20, 400), tr.clamp(6, 200)),
+            None => (canvas_cols, canvas_rows),
         };
         let eff_changed = {
             let mut prev = self.last_size.lock();
@@ -1908,13 +1951,15 @@ impl TerminalSession {
                 true
             }
         };
-        if !eff_changed && prev_term_cols == next_term_cols {
+        if !eff_changed && prev_term_peer == next_term_peer {
             return false;
         }
         if eff_changed {
-            if let Some(ctrl) = self.hosted_ctrl.lock().as_mut() {
-                let _ = pty_host::send_resize_frame(ctrl, eff_cols as u16, eff_rows as u16);
-                self.initial_remote_sized.store(true, Ordering::Release);
+            if next_term_peer.is_none() {
+                if let Some(ctrl) = self.hosted_ctrl.lock().as_mut() {
+                    let _ = pty_host::send_resize_frame(ctrl, eff_cols as u16, eff_rows as u16);
+                    self.initial_remote_sized.store(true, Ordering::Release);
+                }
             }
             self.term.lock().resize(GridDimensions {
                 columns: eff_cols,
@@ -2010,6 +2055,13 @@ impl TerminalSession {
                 return;
             }
         }
+        let prev_off = self.viewport_scroll_offset.load(Ordering::Acquire);
+        let next_off = if delta_lines > 0 {
+            prev_off.saturating_add(delta_lines as usize)
+        } else {
+            prev_off.saturating_sub(delta_lines.unsigned_abs() as usize)
+        };
+        self.viewport_scroll_offset.store(next_off, Ordering::Release);
         self.term.lock().scroll_display(Scroll::Delta(delta_lines));
         self.mark_dirty();
     }
@@ -2027,6 +2079,26 @@ impl TerminalSession {
         let mut t = self.term.lock();
         let offset = t.grid().display_offset() as i32;
         let point = TermPoint::new(Line(display_row as i32 - offset), Column(col));
+        if let Some(sel) = t.selection.as_mut() {
+            sel.update(point, side);
+        }
+        drop(t);
+        self.mark_dirty();
+    }
+
+    pub fn start_selection_at_term_point(&self, term_line: i32, term_col: usize, side: Side) {
+        let mut t = self.term.lock();
+        let max_col = t.grid().columns().saturating_sub(1);
+        let point = TermPoint::new(Line(term_line), Column(term_col.min(max_col)));
+        t.selection = Some(Selection::new(SelectionType::Simple, point, side));
+        drop(t);
+        self.mark_dirty();
+    }
+
+    pub fn update_selection_at_term_point(&self, term_line: i32, term_col: usize, side: Side) {
+        let mut t = self.term.lock();
+        let max_col = t.grid().columns().saturating_sub(1);
+        let point = TermPoint::new(Line(term_line), Column(term_col.min(max_col)));
         if let Some(sel) = t.selection.as_mut() {
             sel.update(point, side);
         }
@@ -2152,6 +2224,8 @@ impl TerminalSession {
         let history = term.grid().history_size() as i32;
         let screen = term.grid().screen_lines() as i32;
         let desired_offset = ((screen / 2) - target_line).clamp(0, history);
+        self.viewport_scroll_offset
+            .store(desired_offset.max(0) as usize, Ordering::Release);
         term.scroll_display(Scroll::Bottom);
         if desired_offset > 0 {
             term.scroll_display(Scroll::Delta(desired_offset));

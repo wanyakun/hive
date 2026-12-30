@@ -282,18 +282,18 @@ func TestSharedViewportMinGeometryAndUnregisterRestore(t *testing.T) {
 		t.Fatalf("expected 76x39 for single desktop client, got %dx%d", ec, er)
 	}
 
-	// Active Terminal (129x59) joins -> Terminal dictates full 129 cols (never shrunk to 76!), rows clamp to 39
+	// Active Terminal (129x59) joins -> Terminal dictates full 129x59 (never shrunk or flickered by Desktop!)
 	claimTrue := true
 	ec, er = SyncSharedViewportClient(home, "pty_vp_1", "terminal:2", pid, 129, 59, &claimTrue, false)
-	if ec != 129 || er != 39 {
-		t.Fatalf("expected terminal-authoritative 129x39 when terminal 129x59 joins desktop 76x39, got %dx%d", ec, er)
+	if ec != 129 || er != 59 {
+		t.Fatalf("expected terminal-authoritative 129x59 when terminal 129x59 joins desktop 76x39, got %dx%d", ec, er)
 	}
 
 	// Stale dead PID terminal (40x12) must be pruned automatically
 	_, _ = SyncSharedViewportClient(home, "pty_vp_1", "terminal:dead", 999999, 40, 12, nil, false)
 	ec, er = SyncSharedViewportClient(home, "pty_vp_1", "terminal:2", pid, 129, 59, nil, false)
-	if ec != 129 || er != 39 {
-		t.Fatalf("dead PID should be pruned and leave 129x39, got %dx%d", ec, er)
+	if ec != 129 || er != 59 {
+		t.Fatalf("dead PID should be pruned and leave 129x59, got %dx%d", ec, er)
 	}
 
 	// Terminal becomes inactive (switched pane / detached tmux) -> Desktop immediately gets back 76x39
