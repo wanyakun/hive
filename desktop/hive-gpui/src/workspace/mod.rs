@@ -1077,6 +1077,7 @@ pub struct WorkspaceApp {
     pub member_states_seeded: bool,
     pub window_is_active: bool,
     pub spinner_frame: usize,
+    pub last_seen_pty_phase: HashMap<u64, InteractiveTurnPhase>,
     pub last_seen_pty_turn_seq: HashMap<u64, u64>,
     pub last_seen_pty_attention_seq: HashMap<u64, u64>,
     pub last_turn_notified_member_ts: HashMap<(String, String), i64>,
@@ -1472,6 +1473,8 @@ impl WorkspaceApp {
 
         let initial_collapsed_projects: HashSet<String> =
             prefs.collapsed_projects.iter().cloned().collect();
+        let initial_collapsed_sessions: HashSet<String> =
+            prefs.collapsed_sessions.iter().cloned().collect();
         let mut app = Self {
             daemon,
             prefs,
@@ -1512,7 +1515,7 @@ impl WorkspaceApp {
             sessions: Vec::new(),
             collapsed_home_group: false,
             collapsed_projects: initial_collapsed_projects,
-            collapsed_sessions: HashSet::new(),
+            collapsed_sessions: initial_collapsed_sessions,
             collapsed_abnormal_groups: HashSet::new(),
             expanded_retired_groups: HashSet::new(),
             active_session_id: initial_session.unwrap_or_default(),
@@ -1556,6 +1559,7 @@ impl WorkspaceApp {
             member_states_seeded: false,
             window_is_active: true,
             spinner_frame: 0,
+            last_seen_pty_phase: HashMap::new(),
             last_seen_pty_turn_seq: HashMap::new(),
             last_seen_pty_attention_seq: HashMap::new(),
             last_turn_notified_member_ts: HashMap::new(),
@@ -1698,6 +1702,10 @@ impl WorkspaceApp {
         let mut collapsed_sorted: Vec<String> = self.collapsed_projects.iter().cloned().collect();
         collapsed_sorted.sort();
         self.prefs.collapsed_projects = collapsed_sorted;
+        let mut collapsed_sess_sorted: Vec<String> =
+            self.collapsed_sessions.iter().cloned().collect();
+        collapsed_sess_sorted.sort();
+        self.prefs.collapsed_sessions = collapsed_sess_sorted;
 
         // Persist open tab descriptors per session!
         for (sid, tab_set) in &self.session_tabs {
@@ -1894,6 +1902,22 @@ impl WorkspaceApp {
         if let Ok(list) = self.daemon.list_sessions() {
             self.sessions = list;
         }
+        // Ensure every session's member roster is cached so non-active expanded Hive Sessions
+        // immediately render their full L3 member tree without collapsing on session switch.
+        let missing_member_sids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.id != self.active_session_id && !self.cached_session_members.contains_key(&s.id)
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        for sid in missing_member_sids {
+            if let Ok(mut st) = self.daemon.session_status(&sid) {
+                sort_members_for_display(&mut st.members);
+                self.cached_session_members.insert(sid, st.members);
+            }
+        }
         // Pick active session if empty or deleted.
         let active_exists = self
             .sessions
@@ -1991,6 +2015,22 @@ impl WorkspaceApp {
         self.daemon_online = self.daemon.ping();
         if let Ok(list) = self.daemon.list_sessions() {
             self.sessions = list;
+        }
+        // Ensure every session's member roster is cached so non-active expanded Hive Sessions
+        // immediately render their full L3 member tree without collapsing on session switch.
+        let missing_member_sids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.id != self.active_session_id && !self.cached_session_members.contains_key(&s.id)
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        for sid in missing_member_sids {
+            if let Ok(mut st) = self.daemon.session_status(&sid) {
+                sort_members_for_display(&mut st.members);
+                self.cached_session_members.insert(sid, st.members);
+            }
         }
         if self.active_session_id.is_empty() {
             self.session_status = None;
@@ -2550,7 +2590,9 @@ impl WorkspaceApp {
         let mut notices: Vec<PendingTurnNotice> = Vec::new();
         let mut updates_turn_seq: Vec<(u64, u64)> = Vec::new();
         let mut updates_attn_seq: Vec<(u64, u64)> = Vec::new();
+        let mut updates_phase: Vec<(u64, InteractiveTurnPhase)> = Vec::new();
         let mut any_phase_active = false;
+        let mut phase_changed = false;
 
         for (tab_sid, set) in &self.session_tabs {
             for tab in &set.tabs {
@@ -2594,6 +2636,10 @@ impl WorkspaceApp {
                     continue;
                 }
                 let snap = sess.poll_agent_turn_snapshot();
+                if self.last_seen_pty_phase.get(&tab.id).copied() != Some(snap.phase) {
+                    phase_changed = true;
+                }
+                updates_phase.push((tab.id, snap.phase));
                 if matches!(
                     snap.phase,
                     InteractiveTurnPhase::Working | InteractiveTurnPhase::WaitingApproval
@@ -2641,6 +2687,9 @@ impl WorkspaceApp {
             }
         }
 
+        for (tid, phase) in updates_phase {
+            self.last_seen_pty_phase.insert(tid, phase);
+        }
         for (tid, seq) in updates_turn_seq {
             self.last_seen_pty_turn_seq.insert(tid, seq);
         }
@@ -2649,7 +2698,7 @@ impl WorkspaceApp {
         }
 
         if notices.is_empty() {
-            if any_phase_active {
+            if any_phase_active || phase_changed {
                 cx.notify();
             }
             return;
@@ -3404,7 +3453,10 @@ impl WorkspaceApp {
             self.plan_focused = false;
             self.clear_session_scoped_review_state(cx);
             if let Some(s) = self.sessions.iter().find(|x| x.id == session_id) {
-                self.selected_project_root = s.repo_root.clone();
+                let repo_root = s.repo_root.clone();
+                self.selected_project_root = repo_root.clone();
+                self.collapsed_projects
+                    .retain(|p| !paths_refer_same_dir(p, &repo_root));
             }
             self.restart_subscription();
             self.refresh_active_data(true, cx);
@@ -3501,7 +3553,10 @@ impl WorkspaceApp {
             self.active_session_id = session_id.clone();
             self.clear_session_scoped_review_state(cx);
             if let Some(s) = self.sessions.iter().find(|x| x.id == session_id) {
-                self.selected_project_root = s.repo_root.clone();
+                let repo_root = s.repo_root.clone();
+                self.selected_project_root = repo_root.clone();
+                self.collapsed_projects
+                    .retain(|p| !paths_refer_same_dir(p, &repo_root));
             }
             self.restart_subscription();
         }
@@ -4954,7 +5009,8 @@ impl WorkspaceApp {
                     let mut hive_members: Vec<(String, String, String)> = Vec::new();
 
                     for sid in &session_ids {
-                        if let Ok(st) = daemon.session_status(sid) {
+                        if let Ok(mut st) = daemon.session_status(sid) {
+                            sort_members_for_display(&mut st.members);
                             for m in &st.members {
                                 if !m.native_session_id.trim().is_empty() {
                                     hive_members.push((

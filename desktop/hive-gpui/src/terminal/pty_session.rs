@@ -128,6 +128,8 @@ struct TurnTrackerState {
     created_ms: u64,
     last_submit_ms: u64,
     has_pending_input_chars: bool,
+    in_bracketed_paste: bool,
+    saw_post_submit_response: bool,
     output_bytes_since_submit: usize,
     last_output_ms: u64,
     last_chunk_tick_ms: u64,
@@ -149,6 +151,8 @@ impl TurnTrackerState {
             created_ms: now_ms,
             last_submit_ms: 0,
             has_pending_input_chars: false,
+            in_bracketed_paste: false,
+            saw_post_submit_response: false,
             output_bytes_since_submit: 0,
             last_output_ms: 0,
             last_chunk_tick_ms: 0,
@@ -164,24 +168,59 @@ impl TurnTrackerState {
         }
     }
 
+    fn seed_from_replay(&mut self, replay_bytes: &[u8], now_ms: u64) {
+        if replay_bytes.is_empty() {
+            return;
+        }
+        // Mark replay timestamp so the first viewport inspection after reattaching to
+        // `hive-pty-host` does not see `quiet_ms == u64::MAX`, while keeping burst/submit
+        // counters zeroed so idle replayed screens stay `Idle` with zero false notifications.
+        self.last_output_ms = now_ms;
+        if let Some(osc_phase) = scan_osc7501_turn_phase(replay_bytes) {
+            self.osc_override = Some((osc_phase, now_ms));
+        }
+    }
+
     fn record_user_input(&mut self, bytes: &[u8], now_ms: u64) {
         if bytes.is_empty() {
             return;
         }
-        // Single Esc or Ctrl+C while working signals intentional user interruption.
-        if matches!(
-            self.phase,
-            InteractiveTurnPhase::Working | InteractiveTurnPhase::WaitingApproval
-        ) && (bytes == [0x1b] || bytes.contains(&0x03))
+        // Single Esc or Ctrl+C outside bracketed paste while working signals user interruption.
+        if !self.in_bracketed_paste
+            && matches!(
+                self.phase,
+                InteractiveTurnPhase::Working | InteractiveTurnPhase::WaitingApproval
+            )
+            && (bytes == [0x1b] || bytes.contains(&0x03))
         {
             self.interrupt_requested_ms = now_ms;
             self.has_pending_input_chars = false;
             return;
         }
 
+        const PASTE_START: &[u8] = b"\x1b[200~";
+        const PASTE_END: &[u8] = b"\x1b[201~";
+
         let mut saw_submit = false;
-        for &b in bytes {
-            if b == b'\r' || b == b'\n' {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i..].starts_with(PASTE_START) {
+                self.in_bracketed_paste = true;
+                i += PASTE_START.len();
+                continue;
+            }
+            if bytes[i..].starts_with(PASTE_END) {
+                self.in_bracketed_paste = false;
+                i += PASTE_END.len();
+                continue;
+            }
+            let b = bytes[i];
+            i += 1;
+            if self.in_bracketed_paste {
+                if b >= 0x20 && b != 0x7f {
+                    self.has_pending_input_chars = true;
+                }
+            } else if b == b'\r' || b == b'\n' {
                 saw_submit = true;
             } else if b >= 0x20 && b != 0x7f {
                 self.has_pending_input_chars = true;
@@ -193,6 +232,7 @@ impl TurnTrackerState {
         {
             self.last_submit_ms = now_ms;
             self.output_bytes_since_submit = 0;
+            self.saw_post_submit_response = false;
             self.streaming_burst_ticks = 0;
             self.interrupt_requested_ms = 0;
             self.has_pending_input_chars = false;
@@ -211,6 +251,11 @@ impl TurnTrackerState {
         if self.last_submit_ms > 0 && now_ms >= self.last_submit_ms {
             self.output_bytes_since_submit =
                 self.output_bytes_since_submit.saturating_add(chunk.len());
+            if now_ms >= self.last_submit_ms.saturating_add(400)
+                && self.output_bytes_since_submit >= 64
+            {
+                self.saw_post_submit_response = true;
+            }
         }
         if self.last_chunk_tick_ms == 0 || now_ms.saturating_sub(self.last_chunk_tick_ms) >= 80 {
             self.last_chunk_tick_ms = now_ms;
@@ -254,12 +299,15 @@ impl TurnTrackerState {
                         }
                         self.phase = InteractiveTurnPhase::Done;
                         self.last_submit_ms = 0;
+                        self.saw_post_submit_response = false;
                         self.streaming_burst_ticks = 0;
                         self.osc_override = None;
                         return self.snapshot();
                     }
                     InteractiveTurnPhase::Idle | InteractiveTurnPhase::Interrupted => {
                         self.phase = osc_phase;
+                        self.last_submit_ms = 0;
+                        self.saw_post_submit_response = false;
                         self.osc_override = None;
                         return self.snapshot();
                     }
@@ -276,23 +324,35 @@ impl TurnTrackerState {
         };
         let sig = inspect_viewport_turn_signals(viewport_lines, quiet_ms);
 
+        // Immediately treat a newly submitted prompt as Working while waiting for server-side
+        // TTFT (first real assistant response chunk >= 400ms after Enter), up to 15s grace.
+        let awaiting_first_response = self.last_submit_ms > 0
+            && now_ms >= self.created_ms.saturating_add(1_200)
+            && !self.saw_post_submit_response
+            && now_ms.saturating_sub(self.last_submit_ms) < 15_000
+            && self.interrupt_requested_ms == 0;
+
         let submitted_streaming = self.last_submit_ms > 0
             && now_ms >= self.created_ms.saturating_add(1_200)
             && self.output_bytes_since_submit >= 120
             && self.last_output_ms >= self.last_submit_ms.saturating_add(450)
             && quiet_ms < 1_400;
 
-        // Cross-client (e.g. terminal-side input) sustained streaming burst detection.
+        // Cross-client (e.g. terminal-side input) sustained streaming / 1Hz ticker detection.
         let remote_streaming = self.last_submit_ms == 0
             && now_ms >= self.created_ms.saturating_add(2_500)
             && self.streaming_burst_ticks >= 6
-            && quiet_ms < 1_400;
+            && quiet_ms < 2_500;
 
         match self.phase {
             InteractiveTurnPhase::Idle
             | InteractiveTurnPhase::Done
             | InteractiveTurnPhase::Interrupted => {
-                if sig.has_active_work_banner || submitted_streaming || remote_streaming {
+                if sig.has_active_work_banner
+                    || awaiting_first_response
+                    || submitted_streaming
+                    || remote_streaming
+                {
                     self.phase = InteractiveTurnPhase::Working;
                     self.working_started_ms = if self.last_submit_ms > 0 {
                         self.last_submit_ms
@@ -322,10 +382,17 @@ impl TurnTrackerState {
                     if was_interrupted {
                         self.phase = InteractiveTurnPhase::Interrupted;
                         self.last_submit_ms = 0;
+                        self.saw_post_submit_response = false;
                         self.streaming_burst_ticks = 0;
                         self.interrupt_requested_ms = 0;
-                    } else {
-                        let quiet_threshold = if sig.has_idle_prompt { 1_400 } else { 2_400 };
+                    } else if !awaiting_first_response {
+                        let quiet_threshold = if sig.has_framed_composer_prompt {
+                            2_200
+                        } else if sig.has_idle_prompt {
+                            1_400
+                        } else {
+                            2_600
+                        };
                         let min_turn_span = now_ms.saturating_sub(self.working_started_ms) >= 900;
                         if quiet_ms >= quiet_threshold && min_turn_span {
                             self.phase = InteractiveTurnPhase::Done;
@@ -333,6 +400,7 @@ impl TurnTrackerState {
                             self.last_summary = extract_turn_summary(viewport_lines)
                                 .unwrap_or_else(|| "已完成当前对话轮次，点击查看结果".to_string());
                             self.last_submit_ms = 0;
+                            self.saw_post_submit_response = false;
                             self.streaming_burst_ticks = 0;
                             self.interrupt_requested_ms = 0;
                         }
@@ -340,7 +408,11 @@ impl TurnTrackerState {
                 }
             }
             InteractiveTurnPhase::WaitingApproval => {
-                if sig.has_active_work_banner || submitted_streaming || remote_streaming {
+                if sig.has_active_work_banner
+                    || awaiting_first_response
+                    || submitted_streaming
+                    || remote_streaming
+                {
                     self.phase = InteractiveTurnPhase::Working;
                     self.working_started_ms = now_ms;
                     self.interrupt_requested_ms = 0;
@@ -348,6 +420,7 @@ impl TurnTrackerState {
                     if self.interrupt_requested_ms > 0 && quiet_ms >= 1_100 {
                         self.phase = InteractiveTurnPhase::Interrupted;
                         self.last_submit_ms = 0;
+                        self.saw_post_submit_response = false;
                         self.streaming_burst_ticks = 0;
                         self.interrupt_requested_ms = 0;
                     } else if sig.has_idle_prompt && quiet_ms >= 1_800 {
@@ -356,6 +429,7 @@ impl TurnTrackerState {
                         self.last_summary = extract_turn_summary(viewport_lines)
                             .unwrap_or_else(|| "已完成当前对话轮次，点击查看结果".to_string());
                         self.last_submit_ms = 0;
+                        self.saw_post_submit_response = false;
                         self.streaming_burst_ticks = 0;
                     }
                 }
@@ -380,6 +454,7 @@ struct ViewportTurnSignals {
     has_approval_banner: bool,
     has_interrupted_banner: bool,
     has_idle_prompt: bool,
+    has_framed_composer_prompt: bool,
 }
 
 fn scan_osc7501_turn_phase(chunk: &[u8]) -> Option<InteractiveTurnPhase> {
@@ -417,15 +492,184 @@ fn scan_osc7501_turn_phase(chunk: &[u8]) -> Option<InteractiveTurnPhase> {
     result
 }
 
+fn is_horizontal_divider_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut rule_chars = 0usize;
+    for c in trimmed.chars() {
+        if matches!(
+            c,
+            '─' | '━' | '═' | '╌' | '┄' | '╭' | '╮' | '╰' | '╯' | '│' | '┃' | '┌' | '┐' | '└'
+                | '┘' | '-' | '=' | '_'
+        ) {
+            rule_chars += 1;
+        } else if c != ' ' {
+            return false;
+        }
+    }
+    rule_chars >= 3
+}
+
+fn is_prompt_line(trimmed: &str) -> bool {
+    trimmed == ">"
+        || trimmed == "❯"
+        || trimmed == "›"
+        || trimmed.starts_with("> ")
+        || trimmed.starts_with("❯ ")
+        || trimmed.starts_with("› ")
+}
+
+fn is_passive_footer_line(lower: &str) -> bool {
+    (lower.contains("model ") && lower.contains('|'))
+        || (lower.contains("context ") && lower.contains('%'))
+        || lower.contains("? for shortcuts")
+        || lower.contains("shift+tab")
+}
+
+fn has_completion_marker(trimmed: &str, lower: &str) -> bool {
+    trimmed.starts_with(['✓', '✔', '✗', '✕'])
+        || lower.contains(" completed")
+        || lower.contains(" finished")
+        || lower.contains(" succeeded")
+        || lower.contains(" failed")
+        || lower.contains(" cancelled")
+        || lower.contains(" canceled")
+        || lower.ends_with(" done")
+}
+
+fn is_elapsed_duration_token(tok: &str) -> bool {
+    let clean = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+    if clean.len() < 2 || !clean.chars().all(|c| c.is_ascii_digit() || matches!(c, 'h' | 'm' | 's'))
+    {
+        return false;
+    }
+    let bytes = clean.as_bytes();
+    if !bytes[0].is_ascii_digit() || !matches!(bytes[bytes.len() - 1], b's' | b'm') {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut saw_unit = false;
+    while i < bytes.len() {
+        let digit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digit_start || i >= bytes.len() {
+            return false;
+        }
+        if !matches!(bytes[i], b'h' | b'm' | b's') {
+            return false;
+        }
+        saw_unit = true;
+        i += 1;
+    }
+    saw_unit
+}
+
+fn has_elapsed_timer_token(trimmed: &str) -> bool {
+    trimmed
+        .split(|c: char| c.is_whitespace() || c == '·' || c == '|')
+        .any(is_elapsed_duration_token)
+}
+
+fn is_active_subagent_or_task_line(trimmed: &str, lower: &str) -> bool {
+    if has_completion_marker(trimmed, lower) {
+        return false;
+    }
+    let has_entity = lower.contains("agent(")
+        || lower.contains("subagent")
+        || lower.contains("task(")
+        || lower.contains("background task");
+    if !has_entity {
+        return false;
+    }
+    if trimmed.contains(" · ") || has_elapsed_timer_token(trimmed) {
+        return true;
+    }
+    const ACTIVE_VERBS: &[&str] = &[
+        "reading ",
+        "running ",
+        "searching",
+        "thinking",
+        "editing ",
+        "writing ",
+        "analyzing",
+        "executing",
+        "calling ",
+        "waiting",
+        "generating",
+        "planning",
+        "working",
+    ];
+    ACTIVE_VERBS.iter().any(|v| lower.contains(v))
+}
+
+fn is_leading_tui_spinner_line(trimmed: &str) -> bool {
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !matches!(
+        first,
+        '✻' | '✽' | '✶' | '✢' | '◐' | '◓' | '◑' | '◒' | '◴' | '◷' | '◶' | '◵'
+    ) {
+        return false;
+    }
+    let rest = chars.as_str();
+    rest.starts_with(char::is_whitespace) && rest.trim().chars().count() >= 2
+}
+
+fn is_live_thinking_or_compacting_line(trimmed: &str, lower: &str) -> bool {
+    if let Some(rest) = trimmed
+        .strip_prefix('▾')
+        .or_else(|| trimmed.strip_prefix('▼'))
+    {
+        let r_low = rest.trim().to_ascii_lowercase();
+        if r_low.starts_with("thought") || r_low.starts_with("thinking") {
+            return true;
+        }
+    }
+    let clean_low = lower
+        .trim_start_matches(['•', '●', '◦', ' '])
+        .trim_start();
+    clean_low.starts_with("thinking...")
+        || clean_low.starts_with("thinking…")
+        || clean_low.starts_with("working...")
+        || clean_low.starts_with("working…")
+        || clean_low.starts_with("generating...")
+        || clean_low.starts_with("generating…")
+        || clean_low.starts_with("compacting conversation")
+        || clean_low.starts_with("compacting context")
+}
+
 fn inspect_viewport_turn_signals(lines: &[String], quiet_ms: u64) -> ViewportTurnSignals {
     let mut sig = ViewportTurnSignals::default();
     if lines.is_empty() {
         return sig;
     }
-    let tail_start = lines.len().saturating_sub(14);
+    let tail_start = lines.len().saturating_sub(16);
     let tail = &lines[tail_start..];
     let mut joined_lower = String::new();
-    let mut has_braille_spinner = false;
+
+    // Locate the bottom-most composer/REPL prompt line within the bottom 8 non-empty lines.
+    let mut last_prompt_idx: Option<usize> = None;
+    for (idx, line) in tail.iter().enumerate() {
+        let from_bottom = tail.len().saturating_sub(idx);
+        if from_bottom <= 8 && is_prompt_line(line.trim()) {
+            last_prompt_idx = Some(idx);
+        }
+    }
+    if let Some(pidx) = last_prompt_idx {
+        sig.has_idle_prompt = true;
+        let has_above_rule = (1..=2)
+            .filter_map(|d| pidx.checked_sub(d).and_then(|i| tail.get(i)))
+            .any(|l| is_horizontal_divider_line(l.trim()));
+        let has_below_rule = (1..=2)
+            .filter_map(|d| tail.get(pidx + d))
+            .any(|l| is_horizontal_divider_line(l.trim()));
+        sig.has_framed_composer_prompt = has_above_rule && has_below_rule;
+    }
 
     for (idx, line) in tail.iter().enumerate() {
         let trimmed = line.trim();
@@ -436,50 +680,77 @@ fn inspect_viewport_turn_signals(lines: &[String], quiet_ms: u64) -> ViewportTur
         joined_lower.push_str(&lower);
         joined_lower.push('\n');
 
-        // Explicit active-turn banners emitted by modern interactive Agent CLIs.
+        // 1. Explicit interrupt / cancel hints rendered while an interactive turn is active.
         if (lower.contains("esc to interrupt")
             || lower.contains("esc to cancel")
             || lower.contains("ctrl+c to interrupt")
             || lower.contains("ctrl+c to cancel")
-            || lower.contains("press esc to stop"))
-            && quiet_ms <= 12_000
+            || lower.contains("press esc to stop")
+            || lower.contains("esc to stop"))
+            && quiet_ms <= 300_000
         {
             sig.has_active_work_banner = true;
         }
-        if trimmed
-            .chars()
-            .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
-            && quiet_ms <= 1_800
-        {
-            has_braille_spinner = true;
+
+        // 2. Active subagent / background task status rows (e.g. Antigravity `● Agent(...) · Reading file · 3m31s`).
+        if quiet_ms <= 300_000 && is_active_subagent_or_task_line(trimmed, &lower) {
+            sig.has_active_work_banner = true;
         }
 
-        // Check bottom 8 non-empty lines for interrupted markers & idle input prompts.
+        // 3. Active execution tray lines rendered below the persistent TUI composer prompt box.
+        if let Some(pidx) = last_prompt_idx {
+            if idx > pidx
+                && quiet_ms <= 300_000
+                && !is_horizontal_divider_line(trimmed)
+                && !is_passive_footer_line(&lower)
+                && !has_completion_marker(trimmed, &lower)
+            {
+                const TRAY_SIGNALS: &[&str] = &[
+                    "agent(",
+                    "subagent",
+                    "task(",
+                    "thinking",
+                    "running command",
+                    "reading file",
+                    "editing file",
+                    "writing file",
+                    "searching",
+                    "executing",
+                    "waiting for",
+                    "compacting",
+                ];
+                if TRAY_SIGNALS.iter().any(|k| lower.contains(k)) {
+                    sig.has_active_work_banner = true;
+                }
+            }
+        }
+
+        // 4. Active Braille or Ink/Claude/Codex leading spinner glyphs.
+        if quiet_ms <= 30_000
+            && (trimmed
+                .chars()
+                .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+                || is_leading_tui_spinner_line(trimmed))
+        {
+            sig.has_active_work_banner = true;
+        }
+
+        // 5. Expanded live thinking / compacting headers (never matches collapsed `▸ Thought for ...`).
+        if quiet_ms <= 90_000 && is_live_thinking_or_compacting_line(trimmed, &lower) {
+            sig.has_active_work_banner = true;
+        }
+
+        // Check bottom 8 non-empty lines for user-interrupted markers.
         let from_bottom = tail.len().saturating_sub(idx);
-        if from_bottom <= 8 {
-            if lower.contains("interrupted")
+        if from_bottom <= 8
+            && (lower.contains("interrupted")
                 || lower.contains("request cancelled")
                 || lower.contains("request canceled")
                 || lower.contains("operation cancelled")
-                || lower.contains("aborted by user")
-            {
-                sig.has_interrupted_banner = true;
-            }
-            if from_bottom <= 6
-                && (trimmed == ">"
-                    || trimmed == "❯"
-                    || trimmed == "›"
-                    || trimmed.starts_with("> ")
-                    || trimmed.starts_with("❯ ")
-                    || trimmed.starts_with("› "))
-            {
-                sig.has_idle_prompt = true;
-            }
+                || lower.contains("aborted by user"))
+        {
+            sig.has_interrupted_banner = true;
         }
-    }
-
-    if has_braille_spinner {
-        sig.has_active_work_banner = true;
     }
 
     if !sig.has_active_work_banner && quiet_ms >= 900 {
@@ -517,22 +788,14 @@ fn is_chrome_or_status_line(trimmed: &str) -> bool {
     }) {
         return true;
     }
-    if trimmed == ">"
-        || trimmed == "❯"
-        || trimmed == "›"
-        || trimmed.starts_with("> ")
-        || trimmed.starts_with("❯ ")
-        || trimmed.starts_with("› ")
-    {
+    if is_prompt_line(trimmed) {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if (lower.contains("model ") && lower.contains('|'))
-        || (lower.contains("context ") && lower.contains('%'))
+    if is_passive_footer_line(&lower)
         || lower.contains("esc to interrupt")
         || lower.contains("esc to cancel")
-        || lower.contains("? for shortcuts")
-        || lower.contains("shift+tab")
+        || is_active_subagent_or_task_line(trimmed, &lower)
     {
         return true;
     }
@@ -1040,14 +1303,16 @@ impl TerminalSession {
         // Replay prior ANSI output buffer in <2ms at its exact recorded geometry before streaming
         // live frames (keeping `term` at `(replay_cols, replay_rows)` until GPUI's first real
         // measured layout pass commits or adopts the active owner's size).
+        let mut tracker_init = TurnTrackerState::new(now_millis());
         if !conn.replay_bytes.is_empty() {
             let mut t = term.lock();
             let mut proc: AnsiProcessor = AnsiProcessor::new();
             proc.advance(&mut *t, &conn.replay_bytes);
+            tracker_init.seed_from_replay(&conn.replay_bytes, now_millis());
         }
         suppress_pty_replies.store(false, Ordering::Release);
 
-        let turn_tracker = Arc::new(Mutex::new(TurnTrackerState::new(now_millis())));
+        let turn_tracker = Arc::new(Mutex::new(tracker_init));
         let logical_key = if conn.logical_key.trim().is_empty() {
             None
         } else {
@@ -1724,10 +1989,21 @@ impl TerminalSession {
         if !self.is_alive() {
             return;
         }
+        if self.is_agent {
+            let now = now_millis();
+            self.turn_tracker
+                .lock()
+                .record_user_input(clean.as_bytes(), now);
+        }
         self.write_bytes(clean.as_bytes());
         std::thread::sleep(Duration::from_millis(120));
         if self.is_alive() {
+            if self.is_agent {
+                let now = now_millis();
+                self.turn_tracker.lock().record_user_input(b"\r", now);
+            }
             self.write_bytes(b"\r");
+            self.mark_dirty();
         }
     }
 
@@ -3949,6 +4225,108 @@ mod tests {
         let s4 = tr.evaluate_at(17_000, &approval_screen);
         assert_eq!(s4.phase, InteractiveTurnPhase::WaitingApproval);
         assert_eq!(s4.attention_seq, 1);
+    }
+
+    #[test]
+    fn test_antigravity_subagent_tray_and_hosted_replay_stay_working() {
+        let active_subagent_screen = vec![
+            "▸ Thought for 17s, 1.1k tokens".to_string(),
+            "正在并行检索 Android 与 iOS 双端封面及个性调整时间轴的相关源码，稍后汇总根因并制定修复方案。".to_string(),
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "> ".to_string(),
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "  ● Agent(research: iOS Cover Researcher) · Gemini Carbon · Reading file · 3m31s"
+                .to_string(),
+            "  ● Agent(research: Android Cover Researcher) · Gemini Carbon · Running command · 3m31s"
+                .to_string(),
+            "Model Orchestrator (Neon) | /Volumes/MyPassport/jdp/loopi-cover | Git - | Context 25%"
+                .to_string(),
+        ];
+
+        // 1. Hosted PTY reattach with replayed active subagent tray enters Working on first poll
+        //    and stays Working even across 45s silent pauses!
+        let mut tr = TurnTrackerState::new(10_000);
+        tr.seed_from_replay(b"replayed viewport bytes", 10_000);
+        assert_eq!(
+            tr.evaluate_at(10_250, &active_subagent_screen).phase,
+            InteractiveTurnPhase::Working
+        );
+        assert_eq!(
+            tr.evaluate_at(55_000, &active_subagent_screen).phase,
+            InteractiveTurnPhase::Working
+        );
+
+        // 2. Once subagents finish and disappear from below the composer box, settles to Done!
+        let finished_screen = vec![
+            "• 已定位双端根因并完成修复与回归验证。".to_string(),
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "> ".to_string(),
+            "────────────────────────────────────────────────────────────────".to_string(),
+            "Model Orchestrator (Neon) | /Volumes/MyPassport/jdp/loopi-cover | Git - | Context 32%"
+                .to_string(),
+        ];
+        tr.record_output_chunk(b"final summary", 60_000);
+        // Framed persistent composer waits 2.2s quiet before Done (filters 1Hz jitter).
+        assert_eq!(
+            tr.evaluate_at(61_500, &finished_screen).phase,
+            InteractiveTurnPhase::Working
+        );
+        let done_snap = tr.evaluate_at(62_500, &finished_screen);
+        assert_eq!(done_snap.phase, InteractiveTurnPhase::Done);
+        assert_eq!(done_snap.completed_seq, 1);
+        assert_eq!(done_snap.last_summary, "已定位双端根因并完成修复与回归验证。");
+
+        // 3. Reattaching to an already-idle screen must stay Idle with zero false notifications.
+        let mut tr_idle = TurnTrackerState::new(20_000);
+        tr_idle.seed_from_replay(b"idle history", 20_000);
+        let idle_snap = tr_idle.evaluate_at(20_250, &finished_screen);
+        assert_eq!(idle_snap.phase, InteractiveTurnPhase::Idle);
+        assert_eq!(idle_snap.completed_seq, 0);
+    }
+
+    #[test]
+    fn test_bracketed_multiline_paste_and_ttft_grace() {
+        let mut tr = TurnTrackerState::new(1_000);
+        let composer_screen = vec![
+            "────────────────────────────────────────".to_string(),
+            "> ".to_string(),
+            "────────────────────────────────────────".to_string(),
+            "Model Orchestrator (Neon) | /tmp/repo | Context 10%".to_string(),
+        ];
+
+        // Multiline bracketed paste must NOT submit on internal `\n`.
+        tr.record_user_input(b"\x1b[200~line1\nline2\x1b[201~", 5_000);
+        assert_eq!(tr.last_submit_ms, 0);
+        assert!(tr.has_pending_input_chars);
+        assert_eq!(
+            tr.evaluate_at(5_300, &composer_screen).phase,
+            InteractiveTurnPhase::Idle
+        );
+
+        // Pressing Enter submits and enters Working immediately, staying Working across 6s silent TTFT.
+        tr.record_user_input(b"\r", 6_000);
+        tr.record_output_chunk(b"echo clear input", 6_100);
+        assert_eq!(
+            tr.evaluate_at(6_250, &composer_screen).phase,
+            InteractiveTurnPhase::Working
+        );
+        assert_eq!(
+            tr.evaluate_at(12_000, &composer_screen).phase,
+            InteractiveTurnPhase::Working
+        );
+
+        // Real assistant response arrives at 12.5s, then quiets down for 2.5s -> Done!
+        tr.record_output_chunk(&vec![b'a'; 128], 12_500);
+        let done_screen = vec![
+            "• 已分析完毕。".to_string(),
+            "────────────────────────────────────────".to_string(),
+            "> ".to_string(),
+            "────────────────────────────────────────".to_string(),
+            "Model Orchestrator (Neon) | /tmp/repo | Context 15%".to_string(),
+        ];
+        let done = tr.evaluate_at(15_000, &done_screen);
+        assert_eq!(done.phase, InteractiveTurnPhase::Done);
+        assert_eq!(done.completed_seq, 1);
     }
 
     #[test]

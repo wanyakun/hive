@@ -1487,6 +1487,97 @@ struct RawTermSegment {
     runs: Vec<TextRun>,
 }
 
+fn is_default_terminal_text_fg(color: Hsla, palette: &ThemePalette) -> bool {
+    color == palette.term_fg
+        || color == palette.ansi[7]
+        || color == palette.ansi[15]
+        || color == ThemePalette::dim_color(palette.term_fg)
+}
+
+/// Applies Ghostty-style link text highlighting to detected terminal links:
+/// - Unhovered links recolor plain default-foreground cells to `palette.info` while preserving
+///   explicit semantic ANSI syntax colors (e.g. green/yellow/red).
+/// - Hovered links highlight all covered runs in `palette.accent`.
+fn apply_detected_link_text_colors(
+    row_raw_segments: &mut [Vec<RawTermSegment>],
+    detected_links: &[TerminalDetectedLink],
+    hovered_link_id: Option<usize>,
+    palette: &ThemePalette,
+) {
+    for link in detected_links {
+        let is_hovered = hovered_link_id == Some(link.id);
+        let link_fg = if is_hovered {
+            palette.accent
+        } else {
+            palette.info
+        };
+        for lseg in &link.segments {
+            let Some(row_segs) = row_raw_segments.get_mut(lseg.display_row) else {
+                continue;
+            };
+            if lseg.col_end <= lseg.col_start {
+                continue;
+            }
+            for raw_seg in row_segs.iter_mut() {
+                let ov_start = raw_seg.start_col.max(lseg.col_start);
+                let ov_end = raw_seg.next_col.min(lseg.col_end);
+                if ov_end <= ov_start {
+                    continue;
+                }
+                match raw_seg.kind {
+                    SegmentKind::WideChar | SegmentKind::UnicodeNarrow => {
+                        for run in &mut raw_seg.runs {
+                            if is_hovered || is_default_terminal_text_fg(run.color, palette) {
+                                run.color = link_fg;
+                            }
+                        }
+                    }
+                    SegmentKind::AsciiNarrow => {
+                        let rel_start = (ov_start - raw_seg.start_col).min(raw_seg.text.len());
+                        let rel_end = (ov_end - raw_seg.start_col).min(raw_seg.text.len());
+                        if rel_end <= rel_start {
+                            continue;
+                        }
+                        let mut next_runs: Vec<TextRun> =
+                            Vec::with_capacity(raw_seg.runs.len() + 2);
+                        let mut cursor = 0usize;
+                        for run in raw_seg.runs.drain(..) {
+                            let r_start = cursor;
+                            let r_end = cursor + run.len;
+                            cursor = r_end;
+                            if r_end <= rel_start || r_start >= rel_end {
+                                next_runs.push(run);
+                                continue;
+                            }
+                            if r_start < rel_start {
+                                let mut left = run.clone();
+                                left.len = rel_start - r_start;
+                                next_runs.push(left);
+                            }
+                            let mid_start = r_start.max(rel_start);
+                            let mid_end = r_end.min(rel_end);
+                            if mid_end > mid_start {
+                                let mut mid = run.clone();
+                                mid.len = mid_end - mid_start;
+                                if is_hovered || is_default_terminal_text_fg(mid.color, palette) {
+                                    mid.color = link_fg;
+                                }
+                                next_runs.push(mid);
+                            }
+                            if r_end > rel_end {
+                                let mut right = run;
+                                right.len = r_end - rel_end;
+                                next_runs.push(right);
+                            }
+                        }
+                        raw_seg.runs = next_runs;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn is_box_drawing_char(ch: char) -> bool {
     ('\u{2500}'..='\u{259F}').contains(&ch)
 }
@@ -1990,6 +2081,7 @@ struct TerminalPrepaint {
     ime_quad: Option<PaintQuad>,
     ime_line: Option<(Point<Pixels>, ShapedLine)>,
     scroll_indicator: Option<(Point<Pixels>, ShapedLine, PaintQuad)>,
+    link_preview: Option<(Point<Pixels>, ShapedLine, PaintQuad, PaintQuad)>,
     detected_links: Vec<TerminalDetectedLink>,
     row_term_origins: Vec<Vec<(i32, usize)>>,
     cell_width: Pixels,
@@ -2410,9 +2502,15 @@ impl Element for TerminalCanvasElement {
             }
         }
 
-        // Detect clickable links (OSC 8 hyperlinks, URLs, file:// URIs, local paths across wrapped lines)
-        // and paint subtle persistent underlines + bright hover highlight pills.
+        // Detect clickable links (OSC 8 hyperlinks, URLs, file:// URIs, local paths across wrapped lines),
+        // apply Ghostty-style link foreground coloring, and paint clean underlines + hover pills.
         let detected_links = detect_links_in_viewport_rows(&row_link_inputs, &session.work_dir);
+        apply_detected_link_text_colors(
+            &mut row_raw_segments,
+            &detected_links,
+            hovered_link_id,
+            &palette,
+        );
         for link in &detected_links {
             let is_hovered = hovered_link_id == Some(link.id);
             for seg in &link.segments {
@@ -2426,7 +2524,7 @@ impl Element for TerminalCanvasElement {
                 if is_hovered {
                     bg_quads.push(fill(
                         Bounds::new(point(x, row_y), size(w, line_height)),
-                        palette.accent.opacity(0.14),
+                        palette.accent.opacity(0.16),
                     ));
                     bg_quads.push(fill(
                         Bounds::new(point(x, ul_y), size(w, px(1.5))),
@@ -2435,7 +2533,7 @@ impl Element for TerminalCanvasElement {
                 } else {
                     bg_quads.push(fill(
                         Bounds::new(point(x, ul_y), size(w, px(1.0))),
-                        palette.info.opacity(0.45),
+                        palette.info.opacity(0.55),
                     ));
                 }
             }
@@ -2557,6 +2655,55 @@ impl Element for TerminalCanvasElement {
             (None, None)
         };
 
+        // Ghostty-style floating link URI preview pill (auto-flips to top-left when hovering bottom rows).
+        let link_preview = hovered_link_id
+            .and_then(|hid| detected_links.iter().find(|l| l.id == hid))
+            .map(|link| {
+                let raw_uri = link.target.display_uri(&session.work_dir);
+                let truncated: String = if raw_uri.chars().count() > 96 {
+                    let prefix: String = raw_uri.chars().take(95).collect();
+                    format!("{prefix}…")
+                } else {
+                    raw_uri
+                };
+                let run = [TextRun {
+                    len: truncated.len(),
+                    font: base_font.clone(),
+                    color: palette.info,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }];
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(truncated),
+                    px(11.0),
+                    &run,
+                    None,
+                );
+                let max_w = (f32::from(bounds.size.width) - 24.0).max(120.0);
+                let box_w = px((f32::from(shaped.width) + 14.0).min(max_w));
+                let box_h = px(20.0);
+                let near_bottom = link
+                    .segments
+                    .iter()
+                    .any(|s| s.display_row.saturating_add(2) >= rows_count);
+                let x = bounds.left() + px(10.0);
+                let y = if near_bottom {
+                    bounds.top() + px(8.0)
+                } else {
+                    bounds.bottom() - box_h - px(8.0)
+                };
+                let border_quad = fill(
+                    Bounds::new(
+                        point(x - px(1.0), y - px(1.0)),
+                        size(box_w + px(2.0), box_h + px(2.0)),
+                    ),
+                    palette.border_strong,
+                );
+                let bg_quad = fill(Bounds::new(point(x, y), size(box_w, box_h)), palette.bg_elevated);
+                (point(x + px(7.0), y + px(2.0)), shaped, border_quad, bg_quad)
+            });
+
         // Subtle scrollback indicator chip when user has scrolled up into terminal history.
         let scroll_indicator = if display_offset > 0 {
             let label = format!(" ↑ +{display_offset} 行历史 ");
@@ -2590,6 +2737,7 @@ impl Element for TerminalCanvasElement {
             ime_quad,
             ime_line,
             scroll_indicator,
+            link_preview,
             detected_links,
             row_term_origins,
             cell_width,
@@ -2658,6 +2806,12 @@ impl Element for TerminalCanvasElement {
 
         if let Some((pt, line, quad)) = prepaint.scroll_indicator.take() {
             window.paint_quad(quad);
+            let _ = line.paint(pt, px(16.0), TextAlign::Left, None, window, cx);
+        }
+
+        if let Some((pt, line, border_quad, bg_quad)) = prepaint.link_preview.take() {
+            window.paint_quad(border_quad);
+            window.paint_quad(bg_quad);
             let _ = line.paint(pt, px(16.0), TextAlign::Left, None, window, cx);
         }
 
@@ -2983,5 +3137,104 @@ mod tests {
             reflow_logical_line_to_rows(&prompt_82, 112, 76, true, Some((10, 82)), 10, bg);
         assert_eq!(prompt_rows.len(), 2);
         assert_eq!(cur_pos, Some((1, 6)));
+    }
+
+    #[test]
+    fn test_apply_detected_link_text_colors_splits_runs_and_preserves_semantic_ansi() {
+        use crate::terminal::pty_session::TerminalLinkSegment;
+        use crate::theme::ThemeId;
+
+        let palette = ThemePalette::for_concrete(ThemeId::HiveDark);
+        let font = terminal_font("Menlo", FontWeight::NORMAL, FontStyle::Normal);
+        let make_run = |len: usize, color: Hsla| TextRun {
+            len,
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+
+        // Row 0: `Read(/tmp/a.rs)` (15 chars, cols 2..17) in default term_fg; link spans `/tmp/a.rs` (cols 7..16).
+        // Row 1: wrapped suffix `line2` (cols 0..5) + green ANSI path `/tmp/ok.rs` (cols 6..16).
+        let mut rows = vec![
+            vec![RawTermSegment {
+                start_col: 2,
+                next_col: 17,
+                kind: SegmentKind::AsciiNarrow,
+                text: "Read(/tmp/a.rs)".to_string(),
+                runs: vec![make_run(15, palette.term_fg)],
+            }],
+            vec![
+                RawTermSegment {
+                    start_col: 0,
+                    next_col: 5,
+                    kind: SegmentKind::AsciiNarrow,
+                    text: "line2".to_string(),
+                    runs: vec![make_run(5, palette.term_fg)],
+                },
+                RawTermSegment {
+                    start_col: 6,
+                    next_col: 16,
+                    kind: SegmentKind::AsciiNarrow,
+                    text: "/tmp/ok.rs".to_string(),
+                    runs: vec![make_run(10, palette.ansi[2])],
+                },
+            ],
+        ];
+
+        let links = vec![
+            TerminalDetectedLink {
+                id: 1,
+                target: TerminalLinkTarget::File {
+                    raw_path: "/tmp/a.rs".to_string(),
+                    line: None,
+                    col: None,
+                },
+                segments: vec![
+                    TerminalLinkSegment {
+                        display_row: 0,
+                        col_start: 7,
+                        col_end: 16,
+                    },
+                    TerminalLinkSegment {
+                        display_row: 1,
+                        col_start: 0,
+                        col_end: 5,
+                    },
+                ],
+            },
+            TerminalDetectedLink {
+                id: 2,
+                target: TerminalLinkTarget::File {
+                    raw_path: "/tmp/ok.rs".to_string(),
+                    line: None,
+                    col: None,
+                },
+                segments: vec![TerminalLinkSegment {
+                    display_row: 1,
+                    col_start: 6,
+                    col_end: 16,
+                }],
+            },
+        ];
+
+        // 1. Unhovered: link 1 splits into 3 runs (`Read(`, `/tmp/a.rs`, `)`) and recolors link to `palette.info`;
+        //    link 2 keeps explicit semantic green `palette.ansi[2]`.
+        let mut unhovered = rows.clone();
+        apply_detected_link_text_colors(&mut unhovered, &links, None, &palette);
+        let r0_runs = &unhovered[0][0].runs;
+        assert_eq!(r0_runs.len(), 3);
+        assert_eq!(r0_runs.iter().map(|r| r.len).sum::<usize>(), 15);
+        assert_eq!((r0_runs[0].len, r0_runs[0].color), (5, palette.term_fg));
+        assert_eq!((r0_runs[1].len, r0_runs[1].color), (9, palette.info));
+        assert_eq!((r0_runs[2].len, r0_runs[2].color), (1, palette.term_fg));
+        assert_eq!(unhovered[1][0].runs[0].color, palette.info);
+        assert_eq!(unhovered[1][1].runs[0].color, palette.ansi[2]);
+
+        // 2. Hovering link 2 highlights even semantic green runs to `palette.accent`.
+        apply_detected_link_text_colors(&mut rows, &links, Some(2), &palette);
+        assert_eq!(rows[1][1].runs[0].color, palette.accent);
+        assert_eq!(rows[0][0].runs[1].color, palette.info);
     }
 }

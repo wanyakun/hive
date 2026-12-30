@@ -690,18 +690,7 @@ impl WorkspaceApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |app, _, _, cx| {
-                                let same_proj = crate::agent_history::paths_refer_same_dir(
-                                    &app.selected_project_root,
-                                    &root_for_toggle,
-                                );
-                                if app.is_project_collapsed(&root_for_toggle) {
-                                    app.select_project_root(root_for_toggle.clone(), cx);
-                                } else if same_proj {
-                                    app.left_focus_is_project = true;
-                                    app.toggle_project_collapsed(&root_for_toggle, cx);
-                                } else {
-                                    app.select_project_root(root_for_toggle.clone(), cx);
-                                }
+                                app.select_project_root(root_for_toggle.clone(), cx);
                             }),
                         )
                         // 2-letter monochrome rounded badge
@@ -882,6 +871,36 @@ impl WorkspaceApp {
             let phase_short = short_phase(&sess.phase);
             let age_text = format_compact_age(sess.updated_at.max(sess.created_at), now_ts);
 
+            let has_working_pty = sess.working_count > 0
+                || self
+                    .session_tabs
+                    .get(&sess.id)
+                    .is_some_and(|set| {
+                        set.tabs.iter().any(|tab| {
+                            if self.hibernated_tabs.contains(&tab.id) {
+                                return false;
+                            }
+                            let tv_opt = match &tab.kind {
+                                TabKind::AgentCli {
+                                    terminal: Some(tv), ..
+                                } => Some(tv),
+                                TabKind::Shell {
+                                    terminal: tv,
+                                    agent_driver: Some(_),
+                                    ..
+                                } => Some(tv),
+                                _ => None,
+                            };
+                            tv_opt.is_some_and(|tv| {
+                                let ts = tv.read(cx).session();
+                                ts.is_alive()
+                                    && ts.poll_agent_turn_snapshot().phase
+                                        == InteractiveTurnPhase::Working
+                            })
+                        })
+                    });
+            let sess_spin_frame = self.spinner_frame;
+
             let sid_toggle = sess.id.clone();
             let sid_select = sess.id.clone();
             let sid_ctx_r = sess.id.clone();
@@ -907,20 +926,13 @@ impl WorkspaceApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |app, _, _, cx| {
+                            app.collapsed_sessions.remove(&sid_select);
                             if app.active_session_id == sid_select {
-                                if app.left_focus_is_project {
-                                    app.left_focus_is_project = false;
-                                    app.history_scope = crate::agent_history::HistoryScope::Session;
-                                    app.collapsed_sessions.remove(&sid_toggle);
-                                    cx.notify();
-                                } else {
-                                    if !app.collapsed_sessions.remove(&sid_toggle) {
-                                        app.collapsed_sessions.insert(sid_toggle.clone());
-                                    }
-                                    cx.notify();
-                                }
+                                app.left_focus_is_project = false;
+                                app.history_scope = crate::agent_history::HistoryScope::Session;
+                                app.save_prefs();
+                                cx.notify();
                             } else {
-                                app.collapsed_sessions.remove(&sid_select);
                                 app.select_session(sid_select.clone(), cx);
                             }
                         }),
@@ -969,15 +981,49 @@ impl WorkspaceApp {
                                     .gap_1()
                                     .min_w_0()
                                     .flex_1()
-                                    .child(ui_icon(
-                                        if sess_collapsed {
-                                            UiIcon::ChevronRight
-                                        } else {
-                                            UiIcon::ChevronDown
-                                        },
-                                        11.0,
-                                        p.text_muted,
-                                    ))
+                                    .child(
+                                        div()
+                                            .id(("sess-chevron", elem_key))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(16.0))
+                                            .h(px(18.0))
+                                            .rounded(px(4.0))
+                                            .flex_shrink_0()
+                                            .cursor(CursorStyle::PointingHand)
+                                            .tooltip(ui_tooltip(
+                                                if sess_collapsed {
+                                                    "展开会话"
+                                                } else {
+                                                    "折叠会话"
+                                                },
+                                                "",
+                                                p,
+                                            ))
+                                            .hover(move |s| s.bg(p.bg_elevated))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |app, _, _, cx| {
+                                                    if !app.collapsed_sessions.remove(&sid_toggle) {
+                                                        app.collapsed_sessions
+                                                            .insert(sid_toggle.clone());
+                                                    }
+                                                    app.save_prefs();
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(ui_icon(
+                                                if sess_collapsed {
+                                                    UiIcon::ChevronRight
+                                                } else {
+                                                    UiIcon::ChevronDown
+                                                },
+                                                11.0,
+                                                p.text_muted,
+                                            )),
+                                    )
                                     .child(ui_icon(
                                         UiIcon::Layers,
                                         11.5,
@@ -1010,6 +1056,21 @@ impl WorkspaceApp {
                                     .items_center()
                                     .gap_1()
                                     .flex_shrink_0()
+                                    .when(sess_collapsed && has_working_pty, |this| {
+                                        this.child(
+                                            div()
+                                                .id(("sess-working-spin", elem_key))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .tooltip(ui_tooltip("会话运行中", "", p))
+                                                .child(ui_icon(
+                                                    spinner_frame_icon(sess_spin_frame),
+                                                    11.0,
+                                                    p.warning,
+                                                )),
+                                        )
+                                    })
                                     .when(!age_text.is_empty(), |this| {
                                         this.child(
                                             div()
@@ -1164,16 +1225,37 @@ impl WorkspaceApp {
                             title,
                             work_dir,
                             agent_driver: Some(drv),
-                            ..
-                        } => Some(MountedAgentRow {
-                            tab_id: None,
-                            saved_idx: idx,
-                            title: title.clone(),
-                            driver: drv.clone(),
-                            work_dir: work_dir.clone(),
-                            is_alive: false,
-                            started_at: sess.updated_at.max(sess.created_at),
-                        }),
+                            native_session_id,
+                            pty_id,
+                        } => {
+                            let slot_seed = native_session_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(title.as_str());
+                            let logical_key =
+                                crate::terminal::pty_host::standalone_logical_key(
+                                    &sess.id,
+                                    drv,
+                                    slot_seed,
+                                );
+                            let is_live_in_host = pty_id
+                                .as_deref()
+                                .filter(|pid| !pid.trim().is_empty())
+                                .is_some_and(|pid| {
+                                    self.shared_live_ptys.values().any(|e| e.pty_id == pid)
+                                })
+                                || self.shared_live_ptys.contains_key(&logical_key);
+                            Some(MountedAgentRow {
+                                tab_id: None,
+                                saved_idx: idx,
+                                title: title.clone(),
+                                driver: drv.clone(),
+                                work_dir: work_dir.clone(),
+                                is_alive: is_live_in_host,
+                                started_at: sess.updated_at.max(sess.created_at),
+                            })
+                        }
                         _ => None,
                     })
                     .collect()
@@ -1197,10 +1279,20 @@ impl WorkspaceApp {
             };
 
             // L3: 3-tier member grouping + mounted standalone Agent CLI tabs + PLAN
-            if is_active_sess && !sess_collapsed {
-                if let Some(st) = &status_opt {
+            // Render for ALL expanded sessions (never auto-collapsing other Hive Sessions on click).
+            if !sess_collapsed {
+                let members_slice: Option<&[Member]> = if is_active_sess {
+                    status_opt
+                        .as_ref()
+                        .map(|st| st.members.as_slice())
+                        .or_else(|| self.cached_session_members.get(&sess.id).map(Vec::as_slice))
+                } else {
+                    self.cached_session_members.get(&sess.id).map(Vec::as_slice)
+                };
+
+                if let Some(members) = members_slice {
                     let (normal_members, abnormal_members, retired_members) =
-                        partition_members_by_tier(&st.members);
+                        partition_members_by_tier(members);
 
                     let filter_member = |m: &Member| -> bool {
                         if query.is_empty() {
@@ -1223,7 +1315,8 @@ impl WorkspaceApp {
                             elem_key * 1000 + m_idx,
                             &sess,
                             member,
-                            !plan_focused
+                            is_active_sess
+                                && !plan_focused
                                 && active_standalone_tab_id.is_none()
                                 && member.name == active_member,
                             now_ts,
@@ -1241,8 +1334,9 @@ impl WorkspaceApp {
                         {
                             continue;
                         }
-                        let is_sel_ma =
-                            ma.tab_id.is_some() && ma.tab_id == active_standalone_tab_id;
+                        let is_sel_ma = is_active_sess
+                            && ma.tab_id.is_some()
+                            && ma.tab_id == active_standalone_tab_id;
                         block = block.child(self.render_mounted_agent_card(
                             elem_key * 1000 + 200 + ma_idx,
                             &sess.id,
@@ -1316,7 +1410,8 @@ impl WorkspaceApp {
                                     elem_key * 1000 + 300 + m_idx,
                                     &sess,
                                     member,
-                                    !plan_focused
+                                    is_active_sess
+                                        && !plan_focused
                                         && active_standalone_tab_id.is_none()
                                         && member.name == active_member,
                                     now_ts,
@@ -1381,7 +1476,8 @@ impl WorkspaceApp {
                                     elem_key * 1000 + 600 + m_idx,
                                     &sess,
                                     member,
-                                    !plan_focused
+                                    is_active_sess
+                                        && !plan_focused
                                         && active_standalone_tab_id.is_none()
                                         && member.name == active_member,
                                     now_ts,
@@ -1396,7 +1492,15 @@ impl WorkspaceApp {
                         || (normal_members.len() + abnormal_members.len()) > 1;
                     if show_plan {
                         let sid_plan = sess.id.clone();
-                        let plan = st.session.parsed_plan();
+                        let plan = if is_active_sess {
+                            status_opt
+                                .as_ref()
+                                .map(|st| st.session.parsed_plan())
+                                .unwrap_or_else(|| sess.parsed_plan())
+                        } else {
+                            sess.parsed_plan()
+                        };
+                        let is_sess_plan_focused = is_active_sess && plan_focused;
                         let plan_sub = if plan.goal_title.is_empty() {
                             "全局目标与进度".to_string()
                         } else {
@@ -1411,7 +1515,7 @@ impl WorkspaceApp {
                                 .py_1()
                                 .rounded(px(5.0))
                                 .cursor(CursorStyle::PointingHand)
-                                .bg(if plan_focused {
+                                .bg(if is_sess_plan_focused {
                                     p.bg_active
                                 } else {
                                     gpui::transparent_black()
@@ -1423,7 +1527,7 @@ impl WorkspaceApp {
                                         app.select_plan_node(sid_plan.clone(), cx);
                                     }),
                                 )
-                                .when(plan_focused, |this| {
+                                .when(is_sess_plan_focused, |this| {
                                     this.child(
                                         div()
                                             .absolute()
@@ -1453,31 +1557,34 @@ impl WorkspaceApp {
                                 ),
                         );
                     }
-                }
-            } else if !is_active_sess && !sess_collapsed && !mounted_agents.is_empty() {
-                for (ma_idx, ma) in mounted_agents.iter().enumerate() {
-                    if !query.is_empty()
-                        && !ma.title.to_lowercase().contains(query)
-                        && !ma.driver.to_lowercase().contains(query)
-                        && !sess.name.to_lowercase().contains(query)
-                        && !root_path.to_lowercase().contains(query)
-                    {
-                        continue;
+                } else if !mounted_agents.is_empty() {
+                    for (ma_idx, ma) in mounted_agents.iter().enumerate() {
+                        if !query.is_empty()
+                            && !ma.title.to_lowercase().contains(query)
+                            && !ma.driver.to_lowercase().contains(query)
+                            && !sess.name.to_lowercase().contains(query)
+                            && !root_path.to_lowercase().contains(query)
+                        {
+                            continue;
+                        }
+                        let is_sel_ma = is_active_sess
+                            && ma.tab_id.is_some()
+                            && ma.tab_id == active_standalone_tab_id;
+                        block = block.child(self.render_mounted_agent_card(
+                            elem_key * 1000 + 200 + ma_idx,
+                            &sess.id,
+                            ma.tab_id,
+                            ma.saved_idx,
+                            &ma.title,
+                            &ma.driver,
+                            &ma.work_dir,
+                            ma.is_alive,
+                            ma.started_at,
+                            now_ts,
+                            is_sel_ma,
+                            cx,
+                        ));
                     }
-                    block = block.child(self.render_mounted_agent_card(
-                        elem_key * 1000 + 200 + ma_idx,
-                        &sess.id,
-                        ma.tab_id,
-                        ma.saved_idx,
-                        &ma.title,
-                        &ma.driver,
-                        &ma.work_dir,
-                        ma.is_alive,
-                        ma.started_at,
-                        now_ts,
-                        false,
-                        cx,
-                    ));
                 }
             }
         }
@@ -3156,7 +3263,7 @@ pub fn project_badge_letters(folder_name: &str) -> String {
 /// Neutral monochrome badge palette (subtle elevated fill + crisp neutral foreground, zero rainbow colors).
 pub fn project_badge_colors(_path: &str, is_dark: bool) -> (Hsla, Hsla) {
     if is_dark {
-        (hex(0x27272a), hex(0xd4d4d8))
+        (hex(0x303642), hex(0xd8dee9))
     } else {
         (hex(0xe4e4e7), hex(0x3f3f46))
     }

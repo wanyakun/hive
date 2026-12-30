@@ -85,9 +85,9 @@ impl ThemeId {
 pub struct ThemePalette {
     pub id: ThemeId,
     pub is_dark: bool,
-    /// Main canvas / editor background (Hive Light #ffffff, Hive Dark #0a0a0a)
+    /// Main canvas / editor background (Hive Light #ffffff, Hive Dark #282c34 Ghostty default)
     pub bg_canvas: Hsla,
-    /// Left/right sidebar & titlebar background (Hive Light #f5f5f5, Hive Dark #171717)
+    /// Left/right sidebar & titlebar background (Hive Light #f5f5f5, Hive Dark #21252b)
     pub bg_sidebar: Hsla,
     /// Elevated cards, popovers, inputs
     pub bg_elevated: Hsla,
@@ -95,7 +95,7 @@ pub struct ThemePalette {
     pub bg_hover: Hsla,
     /// Active selection row / tab
     pub bg_active: Hsla,
-    /// 1px hairline border (Hive Light #e5e5e5, Hive Dark #ffffff12)
+    /// 1px hairline border (Hive Light #e5e5e5, Hive Dark #353b45)
     pub border: Hsla,
     /// Stronger border for focused inputs / active panels
     pub border_strong: Hsla,
@@ -211,36 +211,36 @@ impl ThemePalette {
             ThemeId::HiveDark => Self {
                 id: ThemeId::HiveDark,
                 is_dark: true,
-                bg_canvas: hex(0x0a0a0a),
-                bg_sidebar: hex(0x171717),
-                bg_elevated: hex(0x1f1f23),
-                bg_hover: hex(0x2a2a2a),
-                bg_active: hex(0x353535),
-                border: hex_a(0xffffff12),
-                border_strong: hex_a(0xffffff26),
-                text_primary: hex(0xf0f0f0),
+                bg_canvas: hex(0x282c34),
+                bg_sidebar: hex(0x21252b),
+                bg_elevated: hex(0x2f343f),
+                bg_hover: hex(0x323842),
+                bg_active: hex(0x3a404c),
+                border: hex(0x353b45),
+                border_strong: hex(0x4b5363),
+                text_primary: hex(0xf0f3f6),
                 text_secondary: hex(0xc5c8c6),
-                text_muted: hex(0xacacac),
-                accent: hex(0x3794ff),
-                accent_bg: hex_a(0x3794ff24),
-                success: hex(0x86efac),
-                success_bg: hex_a(0x86efac22),
-                warning: hex(0xeab308),
-                warning_bg: hex_a(0xeab30824),
-                danger: hex(0xff6568),
-                danger_bg: hex_a(0xff656822),
-                info: hex(0x60a5fa),
-                info_bg: hex_a(0x60a5fa22),
+                text_muted: hex(0x8b929e),
+                accent: hex(0x61afef),
+                accent_bg: hex_a(0x61afef26),
+                success: hex(0x98c379),
+                success_bg: hex_a(0x98c37924),
+                warning: hex(0xf0c674),
+                warning_bg: hex_a(0xf0c67424),
+                danger: hex(0xe06c75),
+                danger_bg: hex_a(0xe06c7524),
+                info: hex(0x7aa6da),
+                info_bg: hex_a(0x7aa6da24),
                 purple: hex(0xc397d8),
-                diff_add_bg: hex_a(0x81b88b29),
-                diff_add_fg: hex(0x81b88b),
-                diff_del_bg: hex_a(0xc74e392e),
-                diff_del_fg: hex(0xff8a80),
-                diff_hunk_bg: hex_a(0x3794ff20),
-                term_bg: hex(0x0a0a0a),
-                term_fg: hex(0xf0f0f0),
+                diff_add_bg: hex_a(0x98c37924),
+                diff_add_fg: hex(0x98c379),
+                diff_del_bg: hex_a(0xe06c7526),
+                diff_del_fg: hex(0xe06c75),
+                diff_hunk_bg: hex_a(0x61afef20),
+                term_bg: hex(0x282c34),
+                term_fg: hex(0xffffff),
                 term_cursor: hex(0xffffff),
-                term_selection: hex_a(0x5a789888),
+                term_selection: hex_a(0x52627a8c),
                 ansi: [
                     hex(0x1d1f21),
                     hex(0xcc6666),
@@ -715,6 +715,8 @@ pub struct DesktopPrefs {
     #[serde(default)]
     pub collapsed_projects: Vec<String>,
     #[serde(default)]
+    pub collapsed_sessions: Vec<String>,
+    #[serde(default)]
     pub project_sub_dirs: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub hidden_projects: Vec<String>,
@@ -837,6 +839,7 @@ impl Default for DesktopPrefs {
             project_groups: Vec::new(),
             project_aliases: BTreeMap::new(),
             collapsed_projects: Vec::new(),
+            collapsed_sessions: Vec::new(),
             project_sub_dirs: BTreeMap::new(),
             hidden_projects: Vec::new(),
             show_statusbar: default_show_statusbar(),
@@ -949,9 +952,10 @@ mod tests {
         let dark = ThemeId::System.resolve(WindowAppearance::Dark);
         assert_eq!(dark.id, ThemeId::HiveDark);
         assert!(dark.is_dark);
-        assert_eq!(dark.bg_canvas, hex(0x0a0a0a));
-        assert_eq!(dark.bg_sidebar, hex(0x171717));
-        assert_eq!(dark.term_bg, hex(0x0a0a0a));
+        assert_eq!(dark.bg_canvas, hex(0x282c34));
+        assert_eq!(dark.bg_sidebar, hex(0x21252b));
+        assert_eq!(dark.term_bg, hex(0x282c34));
+        assert_eq!(dark.term_fg, hex(0xffffff));
 
         let roundtrip_dark: ThemeId = serde_json::from_str("\"hive-dark\"").unwrap();
         let roundtrip_light: ThemeId = serde_json::from_str("\"hive-light\"").unwrap();

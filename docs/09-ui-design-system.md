@@ -52,31 +52,31 @@ Every form control and interactive row scales proportionally via `theme.rs` sizi
 All surfaces read strictly from `ThemePalette` (`System`, `Hive Light`, `Hive Dark`, `Tokyo Night`, `Catppuccin Mocha`, `Catppuccin Latte`, `Nord`, `Gruvbox Dark`, `Gruvbox Light`) so theme switching updates UI chrome, syntax highlighting (`syntect`), and 16-color ANSI terminals atomically.
 
 ### Surface Elevation Ladder
-| Token | Role | Hive Dark | Hive Light |
+| Token | Role | Hive Dark (Ghostty Default) | Hive Light |
 | :--- | :--- | :--- | :--- |
-| `bg_canvas` | Main center canvas, terminals, code editors, text inputs | `#0a0a0a` | `#ffffff` |
-| `bg_sidebar` | Left sidebar, right inspector, column headers, read-only fields, status bar | `#171717` | `#f5f5f5` |
-| `bg_elevated` | Modals, context menus, dropdown popovers, floating cards | `#1f1f23` | `#ffffff` |
-| `bg_hover` | Pointer hover background on interactive rows & buttons | `#2a2a2a` | `#f0f0f0` |
-| `bg_active` | Active tab, selected list item, toggled toolbar button | `#353535` | `#eaeaea` |
+| `bg_canvas` | Main center canvas, terminals, code editors, text inputs | `#282c34` | `#ffffff` |
+| `bg_sidebar` | Left sidebar, right inspector, column headers, read-only fields, status bar | `#21252b` | `#f5f5f5` |
+| `bg_elevated` | Modals, context menus, dropdown popovers, floating cards | `#2f343f` | `#ffffff` |
+| `bg_hover` | Pointer hover background on interactive rows & buttons | `#323842` | `#f0f0f0` |
+| `bg_active` | Active tab, selected list item, toggled toolbar button | `#3a404c` | `#eaeaea` |
 
 ### Text & Border Contrast
-| Token | Role | Hive Dark | Hive Light |
+| Token | Role | Hive Dark (Ghostty Default) | Hive Light |
 | :--- | :--- | :--- | :--- |
-| `text_primary` | Primary labels, active items, input text | `#f0f0f0` | `#0a0a0a` |
+| `text_primary` | Primary labels, active items, input text | `#f0f3f6` (`term_fg: #ffffff`) | `#0a0a0a` |
 | `text_secondary` | Secondary labels, inactive tabs, descriptions | `#c5c8c6` | `#525252` |
-| `text_muted` | Placeholders, timestamps, metadata, subtle icons | `#acacac` | `#696969` |
-| `border` | 1px structural dividers & resting subtle borders | `#ffffff12` | `#e5e5e5` |
-| `border_strong` | Input resting borders, popover frames, active splitters | `#ffffff26` | `#d4d4d8` |
+| `text_muted` | Placeholders, timestamps, metadata, subtle icons | `#8b929e` | `#696969` |
+| `border` | 1px structural dividers & resting subtle borders | `#353b45` | `#e5e5e5` |
+| `border_strong` | Input resting borders, popover frames, active splitters | `#4b5363` | `#d4d4d8` |
 
 ### Accent & Semantic States
 | Token | Paired Fill | Semantic Usage |
 | :--- | :--- | :--- |
-| `accent` (`#3794ff` / `#007acc`) | `accent_bg` | Focused inputs, active selection badges, primary CTA buttons, selected chips |
-| `success` (`#86efac` / `#147638`) | `success_bg` | Online daemon, verified checks, installed CLI agents, passing states |
-| `warning` (`#eab308` / `#ca8a04`) | `warning_bg` | Background headless execution, quota thresholds, dirty workspace warnings |
-| `danger` (`#ff6568` / `#e40014`) | `danger_bg` | Destructive confirmations, errors, failed turns, offline alerts |
-| `info` (`#60a5fa` / `#3b82f6`) | `info_bg` | Activity notifications, unread markers, informational callouts |
+| `accent` (`#61afef` / `#007acc`) | `accent_bg` | Focused inputs, active selection badges, primary CTA buttons, hovered links |
+| `success` (`#98c379` / `#147638`) | `success_bg` | Online daemon, verified checks, installed CLI agents, passing states |
+| `warning` (`#f0c674` / `#ca8a04`) | `warning_bg` | Running indicator, background execution, quota thresholds, dirty workspace warnings |
+| `danger` (`#e06c75` / `#e40014`) | `danger_bg` | Destructive confirmations, errors, failed turns, offline alerts |
+| `info` (`#7aa6da` / `#3b82f6`) | `info_bg` | Terminal link highlights & underlines, activity notifications, informational callouts |
 
 ---
 
