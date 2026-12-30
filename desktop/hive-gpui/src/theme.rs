@@ -90,15 +90,30 @@ impl ThemeId {
 pub struct ThemePalette {
     pub id: ThemeId,
     pub is_dark: bool,
-    /// Main canvas / editor background (Hive Light #ffffff, Hive Dark #282c34 Ghostty default)
+    /// Outer shell frame: left column (rail + sidebar + header), 36px top headers, 24px status bar
+    /// (Hive Light #f5f5f5, Hive Dark #2a2a2a matching Orca `--worktree-sidebar` / `--shell-frame`)
+    pub bg_shell: Hsla,
+    /// Inputs and inline cards resting directly on `bg_shell`
+    /// (Hive Light #ffffff, Hive Dark #343434 matching Orca `bg-worktree-sidebar-foreground/5`)
+    pub bg_shell_input: Hsla,
+    /// Pointer hover highlight on `bg_shell` rows & controls
+    /// (Hive Light #eaeaea, Hive Dark #353535 matching Orca `--worktree-sidebar-accent`)
+    pub bg_shell_hover: Hsla,
+    /// Active selection row / tab pill on `bg_shell`
+    /// (Hive Light #e0e0e0, Hive Dark #424242)
+    pub bg_shell_active: Hsla,
+    /// Main non-terminal center canvas & recessed form inputs
+    /// (Hive Light #ffffff, Hive Dark #121212 neutral Orca dark canvas without blue tint)
     pub bg_canvas: Hsla,
-    /// Left/right sidebar & titlebar background (Hive Light #f5f5f5, Hive Dark #171717 Orca default)
+    /// Code editor surface (Hive Light #ffffff, Hive Dark #1e1e1e matching Orca `--editor-surface`)
+    pub bg_editor: Hsla,
+    /// Right inspector panel & secondary surfaces (Hive Light #f5f5f5, Hive Dark #171717 Orca `--sidebar`)
     pub bg_sidebar: Hsla,
-    /// Elevated cards, popovers, inputs
+    /// Elevated cards, popovers, modals
     pub bg_elevated: Hsla,
-    /// Subtle hover highlight
+    /// Subtle hover highlight on `bg_sidebar` / `bg_elevated` / `bg_canvas`
     pub bg_hover: Hsla,
-    /// Active selection row / tab
+    /// Active selection row / button on `bg_sidebar` / `bg_elevated` / `bg_canvas`
     pub bg_active: Hsla,
     /// 1px hairline border (Hive Light #e5e5e5, Hive Dark #ffffff14)
     pub border: Hsla,
@@ -163,7 +178,12 @@ impl ThemePalette {
             ThemeId::HiveLight | ThemeId::System => Self {
                 id: ThemeId::HiveLight,
                 is_dark: false,
+                bg_shell: hex(0xf5f5f5),
+                bg_shell_input: hex(0xffffff),
+                bg_shell_hover: hex(0xeaeaea),
+                bg_shell_active: hex(0xe0e0e0),
                 bg_canvas: hex(0xffffff),
+                bg_editor: hex(0xffffff),
                 bg_sidebar: hex(0xf5f5f5),
                 bg_elevated: hex(0xffffff),
                 bg_hover: hex(0xf0f0f0),
@@ -216,7 +236,12 @@ impl ThemePalette {
             ThemeId::HiveDark => Self {
                 id: ThemeId::HiveDark,
                 is_dark: true,
-                bg_canvas: hex(0x282c34),
+                bg_shell: hex(0x2a2a2a),
+                bg_shell_input: hex(0x343434),
+                bg_shell_hover: hex(0x353535),
+                bg_shell_active: hex(0x424242),
+                bg_canvas: hex(0x121212),
+                bg_editor: hex(0x1e1e1e),
                 bg_sidebar: hex(0x171717),
                 bg_elevated: hex(0x1f1f23),
                 bg_hover: hex(0x262626),
@@ -269,7 +294,12 @@ impl ThemePalette {
             ThemeId::TokyoNight => Self {
                 id: ThemeId::TokyoNight,
                 is_dark: true,
+                bg_shell: hex(0x16161e),
+                bg_shell_input: hex(0x24283b),
+                bg_shell_hover: hex(0x292e42),
+                bg_shell_active: hex(0x33467c),
                 bg_canvas: hex(0x1a1b26),
+                bg_editor: hex(0x1a1b26),
                 bg_sidebar: hex(0x16161e),
                 bg_elevated: hex(0x24283b),
                 bg_hover: hex(0x292e42),
@@ -322,7 +352,12 @@ impl ThemePalette {
             ThemeId::CatppuccinMocha => Self {
                 id: ThemeId::CatppuccinMocha,
                 is_dark: true,
+                bg_shell: hex(0x181825),
+                bg_shell_input: hex(0x313244),
+                bg_shell_hover: hex(0x313244),
+                bg_shell_active: hex(0x45475a),
                 bg_canvas: hex(0x1e1e2e),
+                bg_editor: hex(0x1e1e2e),
                 bg_sidebar: hex(0x181825),
                 bg_elevated: hex(0x313244),
                 bg_hover: hex(0x313244),
@@ -375,7 +410,12 @@ impl ThemePalette {
             ThemeId::CatppuccinLatte => Self {
                 id: ThemeId::CatppuccinLatte,
                 is_dark: false,
+                bg_shell: hex(0xe6e9ef),
+                bg_shell_input: hex(0xeff1f5),
+                bg_shell_hover: hex(0xdce0e8),
+                bg_shell_active: hex(0xccd0da),
                 bg_canvas: hex(0xeff1f5),
+                bg_editor: hex(0xeff1f5),
                 bg_sidebar: hex(0xe6e9ef),
                 bg_elevated: hex(0xffffff),
                 bg_hover: hex(0xdce0e8),
@@ -428,7 +468,12 @@ impl ThemePalette {
             ThemeId::Nord => Self {
                 id: ThemeId::Nord,
                 is_dark: true,
+                bg_shell: hex(0x272c36),
+                bg_shell_input: hex(0x3b4252),
+                bg_shell_hover: hex(0x434c5e),
+                bg_shell_active: hex(0x4c566a),
                 bg_canvas: hex(0x2e3440),
+                bg_editor: hex(0x2e3440),
                 bg_sidebar: hex(0x272c36),
                 bg_elevated: hex(0x3b4252),
                 bg_hover: hex(0x434c5e),
@@ -481,7 +526,12 @@ impl ThemePalette {
             ThemeId::GruvboxDark => Self {
                 id: ThemeId::GruvboxDark,
                 is_dark: true,
+                bg_shell: hex(0x1d2021),
+                bg_shell_input: hex(0x3c3836),
+                bg_shell_hover: hex(0x3c3836),
+                bg_shell_active: hex(0x504945),
                 bg_canvas: hex(0x282828),
+                bg_editor: hex(0x282828),
                 bg_sidebar: hex(0x1d2021),
                 bg_elevated: hex(0x3c3836),
                 bg_hover: hex(0x3c3836),
@@ -534,7 +584,12 @@ impl ThemePalette {
             ThemeId::GruvboxLight => Self {
                 id: ThemeId::GruvboxLight,
                 is_dark: false,
+                bg_shell: hex(0xf2e5bc),
+                bg_shell_input: hex(0xfbf1c7),
+                bg_shell_hover: hex(0xebdbb2),
+                bg_shell_active: hex(0xd5c4a1),
                 bg_canvas: hex(0xfbf1c7),
+                bg_editor: hex(0xfbf1c7),
                 bg_sidebar: hex(0xf2e5bc),
                 bg_elevated: hex(0xf9f5d7),
                 bg_hover: hex(0xebdbb2),
@@ -965,7 +1020,9 @@ mod tests {
         let light = ThemeId::System.resolve(WindowAppearance::Light);
         assert_eq!(light.id, ThemeId::HiveLight);
         assert!(!light.is_dark);
+        assert_eq!(light.bg_shell, hex(0xf5f5f5));
         assert_eq!(light.bg_canvas, hex(0xffffff));
+        assert_eq!(light.bg_editor, hex(0xffffff));
         assert_eq!(light.bg_sidebar, hex(0xf5f5f5));
         assert_eq!(light.border, hex(0xe5e5e5));
         assert_eq!(light.term_bg, hex(0xffffff));
@@ -973,7 +1030,12 @@ mod tests {
         let dark = ThemeId::System.resolve(WindowAppearance::Dark);
         assert_eq!(dark.id, ThemeId::HiveDark);
         assert!(dark.is_dark);
-        assert_eq!(dark.bg_canvas, hex(0x282c34));
+        assert_eq!(dark.bg_shell, hex(0x2a2a2a));
+        assert_eq!(dark.bg_shell_input, hex(0x343434));
+        assert_eq!(dark.bg_shell_hover, hex(0x353535));
+        assert_eq!(dark.bg_shell_active, hex(0x424242));
+        assert_eq!(dark.bg_canvas, hex(0x121212));
+        assert_eq!(dark.bg_editor, hex(0x1e1e1e));
         assert_eq!(dark.bg_sidebar, hex(0x171717));
         assert_eq!(dark.term_bg, hex(0x282c34));
         assert_eq!(dark.term_fg, hex(0xffffff));

@@ -525,6 +525,15 @@ fn is_passive_footer_line(lower: &str) -> bool {
         || (lower.contains("context ") && lower.contains('%'))
         || lower.contains("? for shortcuts")
         || lower.contains("shift+tab")
+        || lower.contains("thinking on")
+        || lower.contains("thinking off")
+        || lower.contains("tab to toggle")
+        || lower.contains("tab to cycle")
+        || lower.contains("bypass permissions")
+        || lower.contains("accept edits")
+        || lower.contains("plan mode")
+        || lower.contains("/effort")
+        || lower.contains("/model")
 }
 
 fn has_completion_marker(trimmed: &str, lower: &str) -> bool {
@@ -605,7 +614,28 @@ fn is_active_subagent_or_task_line(trimmed: &str, lower: &str) -> bool {
     ACTIVE_VERBS.iter().any(|v| lower.contains(v))
 }
 
-fn is_leading_tui_spinner_line(trimmed: &str) -> bool {
+fn is_completed_spinner_summary_line(trimmed: &str, lower: &str) -> bool {
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    if !matches!(first, '✻' | '✽' | '✶' | '✢') {
+        return false;
+    }
+    if lower.contains("esc to ")
+        || lower.contains("ctrl+c")
+        || trimmed.contains("...")
+        || trimmed.contains('…')
+    {
+        return false;
+    }
+    (lower.contains(" for ") && has_elapsed_timer_token(trimmed))
+        || has_completion_marker(trimmed, lower)
+}
+
+fn is_leading_tui_spinner_line(trimmed: &str, lower: &str) -> bool {
+    if is_completed_spinner_summary_line(trimmed, lower) {
+        return false;
+    }
     let mut chars = trimmed.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -700,16 +730,15 @@ fn inspect_viewport_turn_signals(lines: &[String], quiet_ms: u64) -> ViewportTur
         // 3. Active execution tray lines rendered below the persistent TUI composer prompt box.
         if let Some(pidx) = last_prompt_idx {
             if idx > pidx
-                && quiet_ms <= 300_000
                 && !is_horizontal_divider_line(trimmed)
                 && !is_passive_footer_line(&lower)
                 && !has_completion_marker(trimmed, &lower)
             {
-                const TRAY_SIGNALS: &[&str] = &[
-                    "agent(",
-                    "subagent",
-                    "task(",
-                    "thinking",
+                const LONG_TRAY_SIGNALS: &[&str] = &["agent(", "subagent", "task("];
+                const SHORT_TRAY_SIGNALS: &[&str] = &[
+                    "thinking...",
+                    "thinking…",
+                    "is thinking",
                     "running command",
                     "reading file",
                     "editing file",
@@ -719,18 +748,25 @@ fn inspect_viewport_turn_signals(lines: &[String], quiet_ms: u64) -> ViewportTur
                     "waiting for",
                     "compacting",
                 ];
-                if TRAY_SIGNALS.iter().any(|k| lower.contains(k)) {
+                if (quiet_ms <= 300_000
+                    && LONG_TRAY_SIGNALS.iter().any(|k| lower.contains(k)))
+                    || (quiet_ms <= 15_000
+                        && SHORT_TRAY_SIGNALS.iter().any(|k| lower.contains(k)))
+                {
                     sig.has_active_work_banner = true;
                 }
             }
         }
 
         // 4. Active Braille or Ink/Claude/Codex leading spinner glyphs.
-        if quiet_ms <= 30_000
+        // Real animated spinners repaint at ~8-15Hz; once output has been completely silent
+        // for > 2.0s without an explicit interrupt banner or subagent tray, any leftover glyph
+        // is static transcript output and must NOT block Done detection.
+        if quiet_ms <= 2_000
             && (trimmed
                 .chars()
                 .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
-                || is_leading_tui_spinner_line(trimmed))
+                || is_leading_tui_spinner_line(trimmed, &lower))
         {
             sig.has_active_work_banner = true;
         }
@@ -4327,6 +4363,69 @@ mod tests {
         let done = tr.evaluate_at(15_000, &done_screen);
         assert_eq!(done.phase, InteractiveTurnPhase::Done);
         assert_eq!(done.completed_seq, 1);
+    }
+
+    #[test]
+    fn test_claude_code_completed_spinner_and_passive_thinking_footer_settle_to_done() {
+        let mut tr = TurnTrackerState::new(1_000);
+        tr.record_user_input(b"explain this module\r", 5_000);
+        tr.record_output_chunk(&vec![b'x'; 200], 5_600);
+
+        // Active animated Claude Code spinner with interrupt banner stays Working.
+        let working_screen = vec![
+            "✻ Thinking… (esc to interrupt · 8s)".to_string(),
+            "────────────────────────────────────────".to_string(),
+            "❯ ".to_string(),
+            "────────────────────────────────────────".to_string(),
+            "⏵⏵ accept edits on · thinking on (tab to toggle)".to_string(),
+        ];
+        assert_eq!(
+            tr.evaluate_at(6_000, &working_screen).phase,
+            InteractiveTurnPhase::Working
+        );
+
+        // Turn completes: Claude Code leaves static `✻ Worked for 42s` summary + passive
+        // `thinking on (tab to toggle)` footer below prompt. Must settle cleanly to Done after 2.5s!
+        let done_screen = vec![
+            "• 已完成模块说明并补充单测。".to_string(),
+            "✻ Worked for 42s".to_string(),
+            "────────────────────────────────────────".to_string(),
+            "❯ ".to_string(),
+            "────────────────────────────────────────".to_string(),
+            "⏵⏵ accept edits on · thinking on (tab to toggle)".to_string(),
+        ];
+        tr.record_output_chunk(b"done output", 10_000);
+        let done = tr.evaluate_at(12_500, &done_screen);
+        assert_eq!(done.phase, InteractiveTurnPhase::Done);
+        assert_eq!(done.completed_seq, 1);
+        assert!(!done.last_summary.is_empty());
+    }
+
+    #[test]
+    fn test_active_braille_spinner_stays_working_then_settles_when_quiet() {
+        let mut tr = TurnTrackerState::new(1_000);
+        tr.record_user_input(b"build project\r", 5_000);
+        tr.record_output_chunk(&vec![b'a'; 200], 5_800);
+
+        let spinning = vec![
+            "⠋ Compiling crate…".to_string(),
+            "❯ ".to_string(),
+        ];
+        // While spinner keeps updating (quiet <= 2000ms), remains Working.
+        assert_eq!(
+            tr.evaluate_at(6_500, &spinning).phase,
+            InteractiveTurnPhase::Working
+        );
+
+        // Output stops and prompt is idle; even if a leftover Braille glyph remains on screen,
+        // once quiet >= 2.2s (> 2.0s bare-spinner window) it must settle to Done.
+        let settled = vec![
+            "⠋ Finished build.".to_string(),
+            "❯ ".to_string(),
+        ];
+        let snap = tr.evaluate_at(8_500, &settled);
+        assert_eq!(snap.phase, InteractiveTurnPhase::Done);
+        assert_eq!(snap.completed_seq, 1);
     }
 
     #[test]

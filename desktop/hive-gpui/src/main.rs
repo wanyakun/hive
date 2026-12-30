@@ -528,6 +528,14 @@ unsafe extern "C" {
 }
 
 #[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    static kCGColorSpaceSRGB: *const std::ffi::c_void;
+    fn CGColorSpaceCreateWithName(name: *const std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn CGColorSpaceRelease(space: *mut std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
 #[link(name = "CoreText", kind = "framework")]
 unsafe extern "C" {
     fn CTFontManagerRegisterFontsForURL(
@@ -535,6 +543,157 @@ unsafe extern "C" {
         scope: u32,
         error: *mut *const std::ffi::c_void,
     ) -> bool;
+}
+
+/// Registers in-memory process default `AppleFontSmoothing = 0` in `NSRegistrationDomain`
+/// BEFORE GPUI initializes `AppleTextSystem`'s `OnceLock` preference cache.
+///
+/// This disables macOS CoreGraphics synthetic Level-4 glyph stem dilation on dark backgrounds
+/// so `JetBrains Mono Regular (400)` renders with the exact crisp stroke weight of Ghostty
+/// (`font-thicken = false`), without modifying any on-disk user defaults (and still allowing
+/// explicit `defaults write com.wanyakun.hive.desktop AppleFontSmoothing ...` overrides).
+#[cfg(target_os = "macos")]
+fn disable_macos_synthetic_font_dilation() {
+    use std::ffi::{c_char, c_void};
+
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_cstr: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_isize: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg2_pp: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+        ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+        let msg_void1: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+
+        let defaults_cls = objc_getClass(c"NSUserDefaults".as_ptr());
+        let number_cls = objc_getClass(c"NSNumber".as_ptr());
+        let string_cls = objc_getClass(c"NSString".as_ptr());
+        let dict_cls = objc_getClass(c"NSDictionary".as_ptr());
+        if !defaults_cls.is_null()
+            && !number_cls.is_null()
+            && !string_cls.is_null()
+            && !dict_cls.is_null()
+        {
+            let std_defaults = msg0(
+                defaults_cls,
+                sel_registerName(c"standardUserDefaults".as_ptr()),
+            );
+            let key = msg_cstr(
+                string_cls,
+                sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                c"AppleFontSmoothing".as_ptr(),
+            );
+            let zero = msg_isize(
+                number_cls,
+                sel_registerName(c"numberWithInteger:".as_ptr()),
+                0,
+            );
+            if !std_defaults.is_null() && !key.is_null() && !zero.is_null() {
+                let reg_dict = msg2_pp(
+                    dict_cls,
+                    sel_registerName(c"dictionaryWithObject:forKey:".as_ptr()),
+                    zero,
+                    key,
+                );
+                if !reg_dict.is_null() {
+                    msg_void1(
+                        std_defaults,
+                        sel_registerName(c"registerDefaults:".as_ptr()),
+                        reg_dict,
+                    );
+                }
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+/// Explicitly binds the GPUI window's `CAMetalLayer` and `NSWindow` to standard `sRGB`
+/// (`kCGColorSpaceSRGB` / `NSColorSpace.sRGBColorSpace`) so hex colors (`#2a2a2a`, `#282c34`,
+/// `#171717`, `#121212`) undergo Quartz ColorSync matching identically to Electron (Orca)
+/// and Ghostty (`macos-colorspace = srgb`) on Display P3 screens.
+#[cfg(target_os = "macos")]
+fn configure_window_srgb_colorspace(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::{c_char, c_void};
+
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    let ns_view = appkit.ns_view.as_ptr();
+    if ns_view.is_null() {
+        return;
+    }
+
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_bool1: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> bool =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_void1: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+
+        let layer = msg0(ns_view, sel_registerName(c"layer".as_ptr()));
+        let sel_set_colorspace = sel_registerName(c"setColorspace:".as_ptr());
+        if !layer.is_null()
+            && msg_bool1(
+                layer,
+                sel_registerName(c"respondsToSelector:".as_ptr()),
+                sel_set_colorspace,
+            )
+        {
+            let srgb_cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if !srgb_cs.is_null() {
+                msg_void1(layer, sel_set_colorspace, srgb_cs);
+                CGColorSpaceRelease(srgb_cs);
+            }
+        }
+
+        let ns_window = msg0(ns_view, sel_registerName(c"window".as_ptr()));
+        let color_space_cls = objc_getClass(c"NSColorSpace".as_ptr());
+        if !ns_window.is_null() && !color_space_cls.is_null() {
+            let srgb_ns = msg0(
+                color_space_cls,
+                sel_registerName(c"sRGBColorSpace".as_ptr()),
+            );
+            if !srgb_ns.is_null() {
+                msg_void1(
+                    ns_window,
+                    sel_registerName(c"setColorSpace:".as_ptr()),
+                    srgb_ns,
+                );
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -645,6 +804,9 @@ fn main() {
     install_panic_hook(&hive_home);
     let daemon = DaemonClient::new(hive_home.clone());
 
+    #[cfg(target_os = "macos")]
+    disable_macos_synthetic_font_dilation();
+
     application().run(move |cx: &mut App| {
         register_embedded_fonts(cx, &hive_home);
         register_keybindings_and_menus(cx, daemon.clone());
@@ -666,6 +828,8 @@ fn main() {
         let initial_member = cli.member_name.clone();
 
         cx.open_window(options, move |window, cx| {
+            #[cfg(target_os = "macos")]
+            configure_window_srgb_colorspace(window);
             cx.new(|cx| WorkspaceApp::new(daemon_clone, initial_session, initial_member, window, cx))
         })
         .detach_and_log_err(cx);

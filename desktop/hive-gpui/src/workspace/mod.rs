@@ -1914,22 +1914,7 @@ impl WorkspaceApp {
         if let Ok(list) = self.daemon.list_sessions() {
             self.sessions = list;
         }
-        // Ensure every session's member roster is cached so non-active expanded Hive Sessions
-        // immediately render their full L3 member tree without collapsing on session switch.
-        let missing_member_sids: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|s| {
-                s.id != self.active_session_id && !self.cached_session_members.contains_key(&s.id)
-            })
-            .map(|s| s.id.clone())
-            .collect();
-        for sid in missing_member_sids {
-            if let Ok(mut st) = self.daemon.session_status(&sid) {
-                sort_members_for_display(&mut st.members);
-                self.cached_session_members.insert(sid, st.members);
-            }
-        }
+        self.sync_background_session_member_completions();
         // Pick active session if empty or deleted.
         let active_exists = self
             .sessions
@@ -2028,22 +2013,7 @@ impl WorkspaceApp {
         if let Ok(list) = self.daemon.list_sessions() {
             self.sessions = list;
         }
-        // Ensure every session's member roster is cached so non-active expanded Hive Sessions
-        // immediately render their full L3 member tree without collapsing on session switch.
-        let missing_member_sids: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|s| {
-                s.id != self.active_session_id && !self.cached_session_members.contains_key(&s.id)
-            })
-            .map(|s| s.id.clone())
-            .collect();
-        for sid in missing_member_sids {
-            if let Ok(mut st) = self.daemon.session_status(&sid) {
-                sort_members_for_display(&mut st.members);
-                self.cached_session_members.insert(sid, st.members);
-            }
-        }
+        self.sync_background_session_member_completions();
         if self.active_session_id.is_empty() {
             self.session_status = None;
             self.board_posts.clear();
@@ -2101,6 +2071,161 @@ impl WorkspaceApp {
 
         self.reconcile_activity_and_notifications(cx);
         self.refresh_git_context_now(cx);
+    }
+
+    /// Keeps non-active Hive Sessions' member rosters up to date and detects background member
+    /// completions (`working/running -> waiting/idle/done`) or abnormal transitions so macOS
+    /// notifications fire even when the user is viewing a different session or tab.
+    fn sync_background_session_member_completions(&mut self) {
+        let target_sids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                if s.id == self.active_session_id {
+                    return false;
+                }
+                if !self.cached_session_members.contains_key(&s.id) || s.working_count > 0 {
+                    return true;
+                }
+                self.last_member_states.iter().any(|((sid, _), st)| {
+                    sid == &s.id && matches!(st.as_str(), "working" | "running")
+                })
+            })
+            .map(|s| s.id.clone())
+            .collect();
+
+        if target_sids.is_empty() {
+            return;
+        }
+
+        let now_ts = chrono::Utc::now().timestamp();
+        let mut added_any = false;
+
+        for sid in target_sids {
+            let Ok(mut st) = self.daemon.session_status(&sid) else {
+                continue;
+            };
+            sort_members_for_display(&mut st.members);
+            let sname = if st.session.name.trim().is_empty() {
+                sid.clone()
+            } else {
+                st.session.name.clone()
+            };
+            let project_name = Path::new(&st.session.repo_root)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| st.session.repo_root.clone());
+
+            for m in &st.members {
+                let key = (sid.clone(), m.name.clone());
+                let new_state = m.state.trim().to_ascii_lowercase();
+                let Some(prev_state) = self.last_member_states.insert(key.clone(), new_state.clone())
+                else {
+                    // Initial seed for this background member: record state without false alerts.
+                    continue;
+                };
+
+                let was_working = matches!(prev_state.as_str(), "working" | "running");
+                let is_completed = matches!(new_state.as_str(), "waiting" | "idle" | "done");
+                if was_working && is_completed {
+                    if let Some(&prev_ts) = self.last_turn_notified_member_ts.get(&key) {
+                        if now_ts.saturating_sub(prev_ts) <= 3 {
+                            continue;
+                        }
+                    }
+                    self.last_turn_notified_member_ts.insert(key.clone(), now_ts);
+                    self.unread_members.insert(key);
+                    let summary = "后台会话已完成当前轮次，点击打开查看结果".to_string();
+                    let item_id = format!("done:{sid}:{}:{now_ts}", m.name);
+                    if !self.dismissed_activity_ids.contains(&item_id) {
+                        let unread = !self.read_activity_ids.contains(&item_id);
+                        self.activity_items.insert(
+                            0,
+                            ActivityItem {
+                                id: item_id,
+                                category: ActivityCategory::SessionCompleted,
+                                session_id: sid.clone(),
+                                session_name: sname.clone(),
+                                project_name: project_name.clone(),
+                                member_name: m.name.clone(),
+                                driver: m.driver.clone(),
+                                status_badge: "会话完成".to_string(),
+                                title: format!("@{} 完成了一轮会话", m.name),
+                                summary: summary.clone(),
+                                timestamp: now_ts,
+                                unread,
+                            },
+                        );
+                        if self.activity_items.len() > 120 {
+                            self.activity_items.truncate(120);
+                        }
+                        added_any = true;
+                    }
+                    if self.prefs.enable_os_notifications {
+                        send_macos_notification(
+                            "Hive · 智能体会话完成",
+                            &format!("@{} · {}", m.name, project_name),
+                            &summary,
+                            self.prefs.enable_notification_sound,
+                        );
+                    }
+                } else if m.is_abnormal()
+                    && !matches!(
+                        prev_state.as_str(),
+                        "failed" | "error" | "blocked" | "needs_human"
+                    )
+                {
+                    self.last_turn_notified_member_ts.insert(key.clone(), now_ts);
+                    self.unread_members.insert(key);
+                    let reason = if m.state_reason.trim().is_empty() {
+                        m.state.clone()
+                    } else {
+                        m.state_reason.clone()
+                    };
+                    let item_id = format!("abn:{sid}:{}:{}:{now_ts}", m.name, m.state);
+                    if !self.dismissed_activity_ids.contains(&item_id) {
+                        let unread = !self.read_activity_ids.contains(&item_id);
+                        self.activity_items.insert(
+                            0,
+                            ActivityItem {
+                                id: item_id,
+                                category: ActivityCategory::NeedsAttention,
+                                session_id: sid.clone(),
+                                session_name: sname.clone(),
+                                project_name: project_name.clone(),
+                                member_name: m.name.clone(),
+                                driver: m.driver.clone(),
+                                status_badge: "待处理".to_string(),
+                                title: format!("@{} 进入异常态 ({})", m.name, m.state),
+                                summary: reason.clone(),
+                                timestamp: now_ts,
+                                unread,
+                            },
+                        );
+                        if self.activity_items.len() > 120 {
+                            self.activity_items.truncate(120);
+                        }
+                        added_any = true;
+                    }
+                    if self.prefs.enable_os_notifications {
+                        send_macos_notification(
+                            "Hive · 待处理提醒",
+                            &format!("@{} · {}", m.name, project_name),
+                            &reason,
+                            self.prefs.enable_notification_sound,
+                        );
+                    }
+                }
+            }
+
+            self.cached_session_members.insert(sid, st.members);
+        }
+
+        if added_any {
+            self.activity_items
+                .sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        }
     }
 
     /// Reconciles member state transitions, local interactive PTY completions, and new board posts
@@ -12241,7 +12366,7 @@ impl Render for WorkspaceApp {
                         .min_w(px(APP_RAIL_WIDTH))
                         .h_full()
                         .min_h_0()
-                        .bg(p.bg_sidebar)
+                        .bg(p.bg_shell)
                         .overflow_hidden()
                         .child(
                             div()
@@ -12249,7 +12374,7 @@ impl Render for WorkspaceApp {
                                 .w(px(APP_RAIL_WIDTH))
                                 .h(px(TITLEBAR_HEIGHT))
                                 .min_h(px(TITLEBAR_HEIGHT))
-                                .bg(p.bg_sidebar)
+                                .bg(p.bg_shell)
                                 .border_b_1()
                                 .border_color(p.border)
                                 .window_control_area(gpui::WindowControlArea::Drag)
@@ -12279,7 +12404,7 @@ impl Render for WorkspaceApp {
                         .min_w(px(APP_RAIL_WIDTH + crate::theme::MIN_LEFT_SIDEBAR_WIDTH))
                         .h_full()
                         .min_h_0()
-                        .bg(p.bg_sidebar)
+                        .bg(p.bg_shell)
                         .border_r_1()
                         .border_color(if self.dragging_splitter == Some(DragSplitter::Left) {
                             p.accent
@@ -12661,10 +12786,21 @@ pub fn sanitize_notif_cstr(s: &str) -> std::ffi::CString {
 
 #[cfg(target_os = "macos")]
 mod macos_native_notif {
-    use super::sanitize_notif_cstr;
+    use block2::{DynBlock, RcBlock};
+    use objc2::rc::Retained;
+    use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
+    use objc2::{AnyThread, define_class, msg_send};
+    use objc2_foundation::{NSBundle, NSError, NSString};
+    use objc2_user_notifications::{
+        UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent,
+        UNNotification, UNNotificationPresentationOptions, UNNotificationRequest,
+        UNNotificationResponse, UNNotificationSettings, UNNotificationSound,
+        UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    };
     use std::ffi::{c_char, c_void};
-    use std::sync::Once;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::ptr::NonNull;
+    use std::sync::{Mutex, Once};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
     unsafe extern "C" {
         static _dispatch_main_q: c_void;
@@ -12674,24 +12810,13 @@ mod macos_native_notif {
             work: unsafe extern "C" fn(*mut c_void),
         );
         fn objc_getClass(name: *const c_char) -> *mut c_void;
-        fn objc_allocateClassPair(
-            superclass: *mut c_void,
-            name: *const c_char,
-            extra_bytes: usize,
-        ) -> *mut c_void;
-        fn objc_registerClassPair(cls: *mut c_void);
-        fn class_addMethod(
-            cls: *mut c_void,
-            name: *mut c_void,
-            imp: *const c_void,
-            types: *const c_char,
-        ) -> bool;
         fn sel_registerName(name: *const c_char) -> *mut c_void;
         fn objc_msgSend();
         fn objc_autoreleasePoolPush() -> *mut c_void;
         fn objc_autoreleasePoolPop(pool: *mut c_void);
     }
 
+    #[derive(Clone)]
     struct NotifPayload {
         title: String,
         subtitle: String,
@@ -12700,26 +12825,14 @@ mod macos_native_notif {
     }
 
     static DELEGATE_ONCE: Once = Once::new();
-    static DELEGATE_PTR: std::sync::atomic::AtomicPtr<c_void> =
-        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+    static DELEGATE_PTR: AtomicPtr<HiveUserNotificationDelegate> =
+        AtomicPtr::new(std::ptr::null_mut());
+    static AUTH_REQUESTED: AtomicBool = AtomicBool::new(false);
     static NOTIF_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    unsafe extern "C" fn should_present_notification(
-        _this: *mut c_void,
-        _sel: *mut c_void,
-        _center: *mut c_void,
-        _notification: *mut c_void,
-    ) -> u8 {
-        1 // Always display banner even while Hive.app is the active foreground application.
-    }
-
-    unsafe extern "C" fn did_activate_notification(
-        _this: *mut c_void,
-        _sel: *mut c_void,
-        _center: *mut c_void,
-        _notification: *mut c_void,
-    ) {
+    unsafe extern "C" fn activate_app_on_main(_ctx: *mut c_void) {
         unsafe {
+            let pool = objc_autoreleasePoolPush();
             let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
                 std::mem::transmute(objc_msgSend as *const ());
             let msg_bool: unsafe extern "C" fn(*mut c_void, *mut c_void, u8) =
@@ -12735,75 +12848,145 @@ mod macos_native_notif {
                     );
                 }
             }
+            objc_autoreleasePoolPop(pool);
         }
     }
 
-    unsafe fn attach_delegate_on_main(center: *mut c_void) {
-        DELEGATE_ONCE.call_once(|| unsafe {
-            let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                std::mem::transmute(objc_msgSend as *const ());
-            let mut cls = objc_getClass(c"HiveNotificationCenterDelegate".as_ptr());
-            if cls.is_null() {
-                let ns_obj = objc_getClass(c"NSObject".as_ptr());
-                if !ns_obj.is_null() {
-                    cls = objc_allocateClassPair(
-                        ns_obj,
-                        c"HiveNotificationCenterDelegate".as_ptr(),
-                        0,
-                    );
-                    if !cls.is_null() {
-                        let _ = class_addMethod(
-                            cls,
-                            sel_registerName(
-                                c"userNotificationCenter:shouldPresentNotification:".as_ptr(),
-                            ),
-                            should_present_notification as *const c_void,
-                            c"c@:@@".as_ptr(),
-                        );
-                        let _ = class_addMethod(
-                            cls,
-                            sel_registerName(
-                                c"userNotificationCenter:didActivateNotification:".as_ptr(),
-                            ),
-                            did_activate_notification as *const c_void,
-                            c"v@:@@".as_ptr(),
-                        );
-                        objc_registerClassPair(cls);
-                    }
-                }
-            }
-            if !cls.is_null() {
-                let allocd = msg0(cls, sel_registerName(c"alloc".as_ptr()));
-                let inst = msg0(allocd, sel_registerName(c"init".as_ptr()));
-                DELEGATE_PTR.store(inst, Ordering::Release);
-            }
-        });
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[ivars = ()]
+        struct HiveUserNotificationDelegate;
 
-        let delegate = DELEGATE_PTR.load(Ordering::Acquire);
-        if !delegate.is_null() && !center.is_null() {
-            unsafe {
-                let msg_void1: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
-                    std::mem::transmute(objc_msgSend as *const ());
-                msg_void1(center, sel_registerName(c"setDelegate:".as_ptr()), delegate);
+        unsafe impl NSObjectProtocol for HiveUserNotificationDelegate {}
+
+        unsafe impl UNUserNotificationCenterDelegate for HiveUserNotificationDelegate {
+            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+            fn will_present(
+                &self,
+                _center: &UNUserNotificationCenter,
+                _notification: &UNNotification,
+                completion_handler: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+            ) {
+                // Always display native banner + Notification Center list + sound even while
+                // Hive.app is the active foreground window.
+                let opts = UNNotificationPresentationOptions::Banner
+                    | UNNotificationPresentationOptions::List
+                    | UNNotificationPresentationOptions::Sound;
+                completion_handler.call((opts,));
+            }
+
+            #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+            fn did_receive_response(
+                &self,
+                _center: &UNUserNotificationCenter,
+                _response: &UNNotificationResponse,
+                completion_handler: &DynBlock<dyn Fn()>,
+            ) {
+                unsafe {
+                    dispatch_async_f(
+                        &raw const _dispatch_main_q as *const c_void,
+                        std::ptr::null_mut(),
+                        activate_app_on_main,
+                    );
+                }
+                completion_handler.call(());
             }
         }
+    );
+
+    impl HiveUserNotificationDelegate {
+        fn new() -> Retained<Self> {
+            let this = Self::alloc().set_ivars(());
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    /// Guard: `UNUserNotificationCenter::currentNotificationCenter()` throws an
+    /// `NSInternalInconsistencyException` (`bundleProxyForCurrentProcess is nil`) if called
+    /// from an unpackaged raw CLI binary (e.g. `cargo test` / `cargo run`).
+    pub(crate) fn is_running_in_macos_app_bundle() -> bool {
+        let bundle = NSBundle::mainBundle();
+        let path = bundle.bundlePath().to_string();
+        let has_id = bundle
+            .bundleIdentifier()
+            .is_some_and(|id| !id.to_string().trim().is_empty());
+        path.ends_with(".app") && has_id
+    }
+
+    fn request_authorization(center: &UNUserNotificationCenter) {
+        let opts = UNAuthorizationOptions::Alert
+            | UNAuthorizationOptions::Sound
+            | UNAuthorizationOptions::Badge;
+        let handler = RcBlock::new(|_granted: Bool, _err: *mut NSError| {});
+        center.requestAuthorizationWithOptions_completionHandler(opts, &handler);
+    }
+
+    fn ensure_delegate_and_auth_on_main() -> Option<Retained<UNUserNotificationCenter>> {
+        if !is_running_in_macos_app_bundle() {
+            return None;
+        }
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        DELEGATE_ONCE.call_once(|| {
+            let delegate = HiveUserNotificationDelegate::new();
+            // Intentionally keep a process-lifetime retain since `UNUserNotificationCenter.delegate` is weak.
+            let raw = Retained::into_raw(delegate);
+            DELEGATE_PTR.store(raw, Ordering::Release);
+        });
+        let ptr = DELEGATE_PTR.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            let delegate_ref: &HiveUserNotificationDelegate = unsafe { &*ptr };
+            let proto: &ProtocolObject<dyn UNUserNotificationCenterDelegate> =
+                ProtocolObject::from_ref(delegate_ref);
+            center.setDelegate(Some(proto));
+        }
+        if !AUTH_REQUESTED.swap(true, Ordering::AcqRel) {
+            request_authorization(&center);
+        }
+        Some(center)
+    }
+
+    fn deliver_via_osascript_fallback(payload: NotifPayload) {
+        std::thread::spawn(move || {
+            let script = r#"on run argv
+set t to item 1 of argv
+set s to item 2 of argv
+set b to item 3 of argv
+if s is not "" then
+    display notification b with title t subtitle s
+else
+    display notification b with title t
+end if
+end run"#;
+            let _ = std::process::Command::new("/usr/bin/osascript")
+                .arg("-e")
+                .arg(script)
+                .arg("--")
+                .arg(&payload.title)
+                .arg(&payload.subtitle)
+                .arg(&payload.body)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+
+            if payload.play_sound {
+                let sound_path = "/System/Library/Sounds/Glass.aiff";
+                if std::path::Path::new(sound_path).is_file() {
+                    let _ = std::process::Command::new("/usr/bin/afplay")
+                        .arg(sound_path)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+        });
     }
 
     unsafe extern "C" fn init_delegate_work(_ctx: *mut c_void) {
         unsafe {
             let pool = objc_autoreleasePoolPush();
-            let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                std::mem::transmute(objc_msgSend as *const ());
-            let center_cls = objc_getClass(c"NSUserNotificationCenter".as_ptr());
-            if !center_cls.is_null() {
-                let center = msg0(
-                    center_cls,
-                    sel_registerName(c"defaultUserNotificationCenter".as_ptr()),
-                );
-                if !center.is_null() {
-                    attach_delegate_on_main(center);
-                }
-            }
+            let _ = ensure_delegate_and_auth_on_main();
             objc_autoreleasePoolPop(pool);
         }
     }
@@ -12812,118 +12995,74 @@ mod macos_native_notif {
         if ctx.is_null() {
             return;
         }
-        let payload = unsafe { Box::from_raw(ctx as *mut NotifPayload) };
-        let delivered = unsafe {
+        let payload = unsafe { *Box::from_raw(ctx as *mut NotifPayload) };
+        unsafe {
             let pool = objc_autoreleasePoolPush();
-            let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                std::mem::transmute(objc_msgSend as *const ());
-            let msg_void0: unsafe extern "C" fn(*mut c_void, *mut c_void) =
-                std::mem::transmute(objc_msgSend as *const ());
-            let msg_void1: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
-                std::mem::transmute(objc_msgSend as *const ());
-            let msg_cstr: unsafe extern "C" fn(
-                *mut c_void,
-                *mut c_void,
-                *const c_char,
-            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+            let Some(center) = ensure_delegate_and_auth_on_main() else {
+                objc_autoreleasePoolPop(pool);
+                deliver_via_osascript_fallback(payload);
+                return;
+            };
 
-            let ns_str_cls = objc_getClass(c"NSString".as_ptr());
-            let center_cls = objc_getClass(c"NSUserNotificationCenter".as_ptr());
-            let notif_cls = objc_getClass(c"NSUserNotification".as_ptr());
-            let mut ok = false;
-
-            if !ns_str_cls.is_null() && !center_cls.is_null() && !notif_cls.is_null() {
-                let center = msg0(
-                    center_cls,
-                    sel_registerName(c"defaultUserNotificationCenter".as_ptr()),
-                );
-                if !center.is_null() {
-                    attach_delegate_on_main(center);
-                    let allocd = msg0(notif_cls, sel_registerName(c"alloc".as_ptr()));
-                    let notif = msg0(allocd, sel_registerName(c"init".as_ptr()));
-                    if !notif.is_null() {
-                        let sel_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
-                        let mk_str = |s: &str| {
-                            let c = sanitize_notif_cstr(s);
-                            msg_cstr(ns_str_cls, sel_utf8, c.as_ptr())
-                        };
-                        let title_ns = mk_str(&payload.title);
-                        msg_void1(notif, sel_registerName(c"setTitle:".as_ptr()), title_ns);
-                        if !payload.subtitle.is_empty() {
-                            let sub_ns = mk_str(&payload.subtitle);
-                            msg_void1(notif, sel_registerName(c"setSubtitle:".as_ptr()), sub_ns);
-                        }
-                        let body_ns = mk_str(&payload.body);
-                        msg_void1(
-                            notif,
-                            sel_registerName(c"setInformativeText:".as_ptr()),
-                            body_ns,
-                        );
-                        let seq = NOTIF_SEQ.fetch_add(1, Ordering::Relaxed);
-                        let ident = format!(
-                            "hive-notif-{}-{}",
-                            chrono::Utc::now().timestamp_millis(),
-                            seq
-                        );
-                        let ident_ns = mk_str(&ident);
-                        msg_void1(
-                            notif,
-                            sel_registerName(c"setIdentifier:".as_ptr()),
-                            ident_ns,
-                        );
-                        if payload.play_sound {
-                            let snd_ns = mk_str("Glass");
-                            msg_void1(notif, sel_registerName(c"setSoundName:".as_ptr()), snd_ns);
-                        }
-                        msg_void1(
-                            center,
-                            sel_registerName(c"deliverNotification:".as_ptr()),
-                            notif,
-                        );
-                        msg_void0(notif, sel_registerName(c"release".as_ptr()));
-                        ok = true;
+            let shared_payload = Mutex::new(Some(payload));
+            let center_for_cb = center.clone();
+            let settings_handler = RcBlock::new(move |settings_ptr: NonNull<UNNotificationSettings>| {
+                let Some(payload) = shared_payload.lock().ok().and_then(|mut g| g.take()) else {
+                    return;
+                };
+                let status = settings_ptr.as_ref().authorizationStatus();
+                if status == UNAuthorizationStatus::Authorized
+                    || status == UNAuthorizationStatus::Provisional
+                {
+                    let content = UNMutableNotificationContent::new();
+                    content.setTitle(&NSString::from_str(&payload.title));
+                    if !payload.subtitle.is_empty() {
+                        content.setSubtitle(&NSString::from_str(&payload.subtitle));
                     }
+                    content.setBody(&NSString::from_str(&payload.body));
+                    if payload.play_sound {
+                        content.setSound(Some(&UNNotificationSound::defaultSound()));
+                    }
+                    let seq = NOTIF_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let ident = format!(
+                        "hive-notif-{}-{}",
+                        chrono::Utc::now().timestamp_millis(),
+                        seq
+                    );
+                    let req = UNNotificationRequest::requestWithIdentifier_content_trigger(
+                        &NSString::from_str(&ident),
+                        &content,
+                        None,
+                    );
+                    let fallback_payload = Mutex::new(Some(payload));
+                    let add_handler = RcBlock::new(move |err: *mut NSError| {
+                        if !err.is_null() {
+                            if let Some(p) = fallback_payload.lock().ok().and_then(|mut g| g.take())
+                            {
+                                deliver_via_osascript_fallback(p);
+                            }
+                        }
+                    });
+                    center_for_cb.addNotificationRequest_withCompletionHandler(
+                        &req,
+                        Some(&add_handler),
+                    );
+                } else {
+                    if status == UNAuthorizationStatus::NotDetermined {
+                        request_authorization(&center_for_cb);
+                    }
+                    deliver_via_osascript_fallback(payload);
                 }
-            }
-            objc_autoreleasePoolPop(pool);
-            ok
-        };
-
-        // Fallback to osascript ONLY when running an unpackaged raw CLI binary without `.app` bundle.
-        if !delivered {
-            let title = payload.title;
-            let subtitle = payload.subtitle;
-            let body = payload.body;
-            let sound_arg = if payload.play_sound { "1" } else { "0" }.to_string();
-            std::thread::spawn(move || {
-                let script = r#"on run argv
-set t to item 1 of argv
-set s to item 2 of argv
-set b to item 3 of argv
-set snd to item 4 of argv
-if snd is "1" then
-    display notification b with title t subtitle s sound name "Glass"
-else
-    display notification b with title t subtitle s
-end if
-end run"#;
-                let _ = std::process::Command::new("/usr/bin/osascript")
-                    .arg("-e")
-                    .arg(script)
-                    .arg("--")
-                    .arg(&title)
-                    .arg(&subtitle)
-                    .arg(&body)
-                    .arg(&sound_arg)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
             });
+            center.getNotificationSettingsWithCompletionHandler(&settings_handler);
+            objc_autoreleasePoolPop(pool);
         }
     }
 
     pub fn ensure_delegate() {
+        if !is_running_in_macos_app_bundle() {
+            return;
+        }
         unsafe {
             dispatch_async_f(
                 &raw const _dispatch_main_q as *const c_void,
@@ -12934,12 +13073,17 @@ end run"#;
     }
 
     pub fn deliver(title: String, subtitle: String, body: String, play_sound: bool) {
-        let boxed = Box::new(NotifPayload {
+        let payload = NotifPayload {
             title,
             subtitle,
             body,
             play_sound,
-        });
+        };
+        if !is_running_in_macos_app_bundle() {
+            deliver_via_osascript_fallback(payload);
+            return;
+        }
+        let boxed = Box::new(payload);
         unsafe {
             dispatch_async_f(
                 &raw const _dispatch_main_q as *const c_void,
@@ -12955,9 +13099,10 @@ pub fn ensure_macos_notification_delegate() {
     macos_native_notif::ensure_delegate();
 }
 
-/// Dispatches a native macOS desktop notification directly from `Hive.app` via
-/// `NSUserNotificationCenter` so macOS displays Hive's own `AppIcon.icns` app logo (rather than
-/// Script Editor's icon from `osascript`), stays visible in the foreground, and activates Hive on click.
+/// Dispatches a native macOS desktop notification via `UNUserNotificationCenter` (displaying
+/// `Hive.app`'s own `AppIcon.icns`, showing banners even in the foreground, and activating Hive
+/// on click), with automatic fallback to `osascript` + `afplay` when running outside an `.app`
+/// bundle, before authorization is granted, or if `usernoted` rejects delivery.
 pub fn send_macos_notification(title: &str, subtitle: &str, body: &str, play_sound: bool) {
     #[cfg(target_os = "macos")]
     {

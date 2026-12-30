@@ -33,7 +33,7 @@ impl WorkspaceApp {
             .min_w(px(APP_RAIL_WIDTH))
             .h_full()
             .py_1p5()
-            .bg(p.bg_sidebar)
+            .bg(p.bg_shell)
             .border_r_1()
             .border_color(p.border)
             // Top section: Workspace & Activity Inbox
@@ -158,11 +158,11 @@ fn rail_icon_button(
                 .h(px(28.0))
                 .rounded(px(6.0))
                 .bg(if active {
-                    p.bg_active
+                    p.bg_shell_active
                 } else {
                     gpui::transparent_black()
                 })
-                .hover(move |s| s.bg(p.bg_hover))
+                .hover(move |s| s.bg(p.bg_shell_hover))
                 .child(ui_icon(icon, 16.0, icon_color))
                 .when(badge_count > 0, |this| {
                     this.child(

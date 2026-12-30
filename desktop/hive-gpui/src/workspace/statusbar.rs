@@ -178,7 +178,7 @@ impl WorkspaceApp {
             .h(px(STATUSBAR_HEIGHT))
             .min_h(px(STATUSBAR_HEIGHT))
             .px_2p5()
-            .bg(p.bg_sidebar)
+            .bg(p.bg_shell)
             .border_t_1()
             .border_color(p.border)
             .text_size(crate::theme::ui_px(11.0))
@@ -200,7 +200,7 @@ impl WorkspaceApp {
                             .rounded(px(3.0))
                             .cursor(CursorStyle::PointingHand)
                             .tooltip(ui_tooltip("点击刷新 hived 守护进程与协作状态", "", p))
-                            .hover(move |s| s.bg(p.bg_hover).text_color(p.text_primary))
+                            .hover(move |s| s.bg(p.bg_shell_hover).text_color(p.text_primary))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|app, _, _, cx| {
@@ -257,7 +257,7 @@ impl WorkspaceApp {
                                 .cursor(CursorStyle::PointingHand)
                                 .tooltip(ui_tooltip("当前代码写锁归属，点击查看看板与交锁", "", p))
                                 .text_color(p.text_secondary)
-                                .hover(move |s| s.bg(p.bg_hover).text_color(p.text_primary))
+                                .hover(move |s| s.bg(p.bg_shell_hover).text_color(p.text_primary))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|app, _, _, cx| {
@@ -288,7 +288,7 @@ impl WorkspaceApp {
                                 p,
                             ))
                             .bg(if res_open {
-                                p.bg_active
+                                p.bg_shell_active
                             } else {
                                 gpui::transparent_black()
                             })
@@ -303,7 +303,7 @@ impl WorkspaceApp {
                             } else {
                                 p.text_secondary
                             })
-                            .hover(move |s| s.bg(p.bg_hover).text_color(p.text_primary))
+                            .hover(move |s| s.bg(p.bg_shell_hover).text_color(p.text_primary))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|app, _, _, cx| {
@@ -334,7 +334,7 @@ impl WorkspaceApp {
                                 p,
                             ))
                             .bg(if ports_open {
-                                p.bg_active
+                                p.bg_shell_active
                             } else {
                                 gpui::transparent_black()
                             })
@@ -349,7 +349,7 @@ impl WorkspaceApp {
                             } else {
                                 p.text_muted
                             })
-                            .hover(move |s| s.bg(p.bg_hover).text_color(p.text_primary))
+                            .hover(move |s| s.bg(p.bg_shell_hover).text_color(p.text_primary))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|app, _, _, cx| {
@@ -407,11 +407,11 @@ impl WorkspaceApp {
                                     .cursor(CursorStyle::PointingHand)
                                     .tooltip(ui_tooltip(quota_tip, "", p))
                                     .bg(if quota_open {
-                                        p.bg_active
+                                        p.bg_shell_active
                                     } else {
                                         gpui::transparent_black()
                                     })
-                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .hover(move |s| s.bg(p.bg_shell_hover))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|app, _, _, cx| {
@@ -477,7 +477,7 @@ impl WorkspaceApp {
                                     .rounded(px(4.0))
                                     .cursor(CursorStyle::PointingHand)
                                     .tooltip(ui_tooltip("立即刷新大模型额度", "", p))
-                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .hover(move |s| s.bg(p.bg_shell_hover))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|app, _, _, cx| {

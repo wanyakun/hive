@@ -24,7 +24,7 @@ ui_px(legacy_px) = ((legacy_px * scale) * 2.0).round() * 0.5
 | **Badge / Shortcut / Meta** | `ui_px(9.5–10.5)` | `11.0–12.0 px` | `10.0–11.0 px` | `12.5–14.0 px` | `MEDIUM` (500) | `text_muted` / semantic |
 
 ### Monospace & Terminal Typography
-- **Default Terminal Font**: `JetBrains Mono` (bundled SIL OFL 1.1 variable TTF matching Ghostty's default typeface; `14.0 px`, weight `400 Regular`, line-height `1.25x`), customizable in **Settings → Appearance** (`10–24 px`, weight `400/500/600`, line-height `1.10–1.60x`).
+- **Default Terminal Font**: `JetBrains Mono` (bundled SIL OFL 1.1 variable TTF matching Ghostty's default typeface; `14.0 px`, weight `400 Regular`, line-height `1.25x`), customizable in **Settings → Appearance** (`10–24 px`, weight `400/500/600`, line-height `1.10–1.60x`). On macOS, Hive registers in-memory `AppleFontSmoothing = 0` before GPUI starts to match Ghostty's `font-thicken = false` crisp grayscale rasterization without synthetic stem dilation, and binds the window & `CAMetalLayer` to standard `sRGB` (`kCGColorSpaceSRGB`) for exact ColorSync fidelity with Orca and Ghostty.
 - **True Monospace Metric Guard**: The GPU terminal canvas validates `|advance("MMMMMMMM") - advance("iiiiiiii")| <= 0.5px` at prepaint time. Missing or private font names that CoreText would map to proportional typefaces automatically fall back to verified fixed-pitch families (`JetBrains Mono` → `Menlo` → `Monaco` → `Courier New`).
 - **Code Editor & Path Chips**: Code editor defaults to `JetBrains Mono` Regular (`400`) with `Menlo` / `PingFang SC` fallbacks; compact path chips use `Menlo` / `JetBrains Mono` at `ui_px(11.0–12.0)`.
 
@@ -43,7 +43,7 @@ Every form control and interactive row scales proportionally via `theme.rs` sizi
 | **Toolbar / Segmented Pill Button** | `h(24–26 px)` | `24–26 px` | `px_2`, `rounded(4–5px)` | Active: `bg(bg_active)` or `accent_bg` + `border(accent)` |
 | **Compact Icon Button** | `20×20` / `24×24 px` | `20–24 px` | `rounded(4px)` | Transparent → `bg_hover` on hover, mandatory hover `ui_tooltip` |
 | **Top Tab & Column Header** | `TITLEBAR_HEIGHT` | `36.0 px` | `px_2p5` | Full-height `y = 0` column borders with zero black gaps |
-| **Bottom Status Bar** | `STATUSBAR_HEIGHT` | `24.0 px` | `px_2p5` | `bg_sidebar`, top `1px` `border` |
+| **Bottom Status Bar** | `STATUSBAR_HEIGHT` | `24.0 px` | `px_2p5` | `bg_shell`, top `1px` `border` |
 
 ---
 
@@ -52,13 +52,19 @@ Every form control and interactive row scales proportionally via `theme.rs` sizi
 All surfaces read strictly from `ThemePalette` (`System`, `Hive Light`, `Hive Dark`, `Tokyo Night`, `Catppuccin Mocha`, `Catppuccin Latte`, `Nord`, `Gruvbox Dark`, `Gruvbox Light`) so theme switching updates UI chrome, syntax highlighting (`syntect`), and 16-color ANSI terminals atomically.
 
 ### Surface Elevation Ladder
-| Token | Role | Hive Dark (Ghostty Center + Orca Sidebars) | Hive Light |
+| Token | Role | Hive Dark (Orca Shell + Ghostty Terminal) | Hive Light |
 | :--- | :--- | :--- | :--- |
-| `bg_canvas` | Main center canvas, terminals, code editors, text inputs | `#282c34` | `#ffffff` |
-| `bg_sidebar` | Left sidebar, right inspector, column headers, read-only fields, status bar | `#171717` | `#f5f5f5` |
-| `bg_elevated` | Modals, context menus, dropdown popovers, floating cards | `#1f1f23` | `#ffffff` |
-| `bg_hover` | Pointer hover background on interactive rows & buttons | `#262626` | `#f0f0f0` |
-| `bg_active` | Active tab, selected list item, toggled toolbar button | `#353535` | `#eaeaea` |
+| `bg_shell` | Left column (rail + sidebar + header), 36px top headers, 24px status bar | `#2a2a2a` (Orca `--worktree-sidebar` / `--shell-frame`) | `#f5f5f5` |
+| `bg_shell_input` | Search inputs & inline cards on `bg_shell` | `#343434` (Orca `5%` foreground on `#2a2a2a`) | `#ffffff` |
+| `bg_shell_hover` | Hover highlight on `bg_shell` rows & header buttons | `#353535` (Orca `--worktree-sidebar-accent`) | `#eaeaea` |
+| `bg_shell_active` | Active tab pill & selected row on `bg_shell` | `#424242` | `#e0e0e0` |
+| `bg_canvas` | Non-terminal center canvas (Markdown / Diff / Empty), recessed modal/sidebar inputs | `#121212` (neutral Orca dark) | `#ffffff` |
+| `bg_editor` | Code editor surface | `#1e1e1e` (Orca `--editor-surface`) | `#ffffff` |
+| `term_bg` | Interactive & Agent CLI terminal canvas | `#282c34` (Orca `Ghostty Default Style Dark` / Ghostty) | `#ffffff` |
+| `bg_sidebar` | Right inspector body, read-only fields, editor gutter | `#171717` (Orca `--sidebar`) | `#f5f5f5` |
+| `bg_elevated` | Modals, context menus, dropdown popovers, floating cards | `#1f1f23` (Orca `--panel-surface`) | `#ffffff` |
+| `bg_hover` | Pointer hover background on right inspector & popovers | `#262626` (Orca `--sidebar-accent`) | `#f0f0f0` |
+| `bg_active` | Active selection on right inspector & popovers | `#353535` | `#eaeaea` |
 
 ### Text & Border Contrast
 | Token | Role | Hive Dark (Ghostty Center + Orca Sidebars) | Hive Light |

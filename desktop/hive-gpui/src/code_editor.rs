@@ -2212,7 +2212,7 @@ impl Element for CodeEditorCanvas {
         let text_left = gutter_right + px(TEXT_PAD_LEFT - scroll_x);
 
         // Editor canvas background & gutter separator
-        window.paint_quad(fill(bounds, p.bg_canvas));
+        window.paint_quad(fill(bounds, p.bg_editor));
         window.paint_quad(fill(
             Bounds::new(bounds.origin, size(px(GUTTER_WIDTH), bounds.size.height)),
             p.bg_sidebar,

@@ -40,7 +40,7 @@ impl WorkspaceApp {
             .min_h(px(TITLEBAR_HEIGHT))
             .pl(px(76.0)) // macOS native traffic-light safe zone
             .pr(px(8.0))
-            .bg(p.bg_sidebar)
+            .bg(p.bg_shell)
             .border_b_1()
             .border_color(p.border)
             .window_control_area(WindowControlArea::Drag)
@@ -306,7 +306,7 @@ impl WorkspaceApp {
                     .flex_shrink_0()
                     .tooltip(ui_tooltip(title.clone(), "右键管理 · 中键关闭", p))
                     .bg(if active {
-                        p.bg_active
+                        p.bg_shell_active
                     } else {
                         gpui::transparent_black()
                     })
@@ -316,7 +316,13 @@ impl WorkspaceApp {
                     } else {
                         gpui::transparent_black()
                     })
-                    .hover(move |s| s.bg(if active { p.bg_active } else { p.bg_hover }))
+                    .hover(move |s| {
+                        s.bg(if active {
+                            p.bg_shell_active
+                        } else {
+                            p.bg_shell_hover
+                        })
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |app, _, window, cx| {
@@ -407,7 +413,7 @@ impl WorkspaceApp {
                                 .h(px(16.0))
                                 .rounded(px(4.0))
                                 .tooltip(ui_tooltip("关闭标签页", "⌘W", p))
-                                .hover(move |s| s.bg(p.bg_hover))
+                                .hover(move |s| s.bg(p.bg_shell_hover))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |app, _, _, cx| {
@@ -443,11 +449,11 @@ impl WorkspaceApp {
                     .cursor(CursorStyle::PointingHand)
                     .tooltip(ui_tooltip("新建智能体会话 / 标签页 / 快速搜索", "⌥⌘T", p))
                     .bg(if menu_open_here {
-                        p.bg_active
+                        p.bg_shell_active
                     } else {
                         gpui::transparent_black()
                     })
-                    .hover(move |s| s.bg(p.bg_hover))
+                    .hover(move |s| s.bg(p.bg_shell_hover))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |app, _, window, cx| {
@@ -545,7 +551,7 @@ impl WorkspaceApp {
                 px(8.0)
             })
             .pr(px(8.0))
-            .bg(p.bg_sidebar)
+            .bg(p.bg_shell)
             .border_b_1()
             .border_color(p.border)
             .when(show_left_restore, |this| {
@@ -683,7 +689,7 @@ impl WorkspaceApp {
             .h(px(TITLEBAR_HEIGHT))
             .min_h(px(TITLEBAR_HEIGHT))
             .px(px(8.0))
-            .bg(p.bg_sidebar)
+            .bg(p.bg_shell)
             .border_b_1()
             .border_color(p.border)
             .child(
@@ -2745,11 +2751,11 @@ fn titlebar_icon_btn(
         .cursor(CursorStyle::PointingHand)
         .tooltip(ui_tooltip(tooltip_title, tooltip_shortcut, p))
         .bg(if active {
-            p.bg_active
+            p.bg_shell_active
         } else {
             gpui::transparent_black()
         })
-        .hover(move |s| s.bg(p.bg_hover))
+        .hover(move |s| s.bg(p.bg_shell_hover))
         .on_mouse_down(MouseButton::Left, on_click)
         .child(ui_icon(icon, 15.0, icon_color))
         .when(dot_badge, |this| {
