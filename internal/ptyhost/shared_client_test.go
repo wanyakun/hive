@@ -2,6 +2,7 @@ package ptyhost
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"net"
 	"os"
@@ -272,40 +273,148 @@ func TestSharedClientV2AndV1RegistryFallback(t *testing.T) {
 	}
 }
 
-func TestSharedViewportMinGeometryAndUnregisterRestore(t *testing.T) {
+func TestSharedViewportActiveOwnerAuthorityAndUnregisterRestore(t *testing.T) {
 	home := t.TempDir()
 	pid := uint32(os.Getpid())
 
-	// Desktop scaled down (76x39) registers first
-	ec, er := SyncSharedViewportClient(home, "pty_vp_1", "desktop:1", pid, 76, 39, nil, false)
-	if ec != 76 || er != 39 {
-		t.Fatalf("expected 76x39 for single desktop client, got %dx%d", ec, er)
-	}
-
-	// Active Terminal (129x59) joins -> Terminal dictates full 129x59 (never shrunk or flickered by Desktop!)
 	claimTrue := true
-	ec, er = SyncSharedViewportClient(home, "pty_vp_1", "terminal:2", pid, 129, 59, &claimTrue, false)
-	if ec != 129 || er != 59 {
-		t.Fatalf("expected terminal-authoritative 129x59 when terminal 129x59 joins desktop 76x39, got %dx%d", ec, er)
+	winTrue := true
+	winFalse := false
+
+	// 1. Desktop (140x42) foreground claims ownership -> full 140x42
+	s1 := SyncSharedViewportClientEx(home, "pty_vp_1", "desktop:1", pid, 140, 42, &claimTrue, &winTrue, false)
+	if s1.EffCols != 140 || s1.EffRows != 42 || !s1.IsOwner || s1.OwnerClientID != "desktop:1" {
+		t.Fatalf("expected desktop owner 140x42, got %+v", s1)
 	}
 
-	// Stale dead PID terminal (40x12) must be pruned automatically
-	_, _ = SyncSharedViewportClient(home, "pty_vp_1", "terminal:dead", 999999, 40, 12, nil, false)
-	ec, er = SyncSharedViewportClient(home, "pty_vp_1", "terminal:2", pid, 129, 59, nil, false)
-	if ec != 129 || er != 59 {
-		t.Fatalf("dead PID should be pruned and leave 129x59, got %dx%d", ec, er)
+	// 2. Background Terminal (103x28) attaches passively -> Desktop stays Owner at 140x42!
+	s2 := SyncSharedViewportClientEx(home, "pty_vp_1", "terminal:2", pid, 103, 28, nil, &winFalse, false)
+	if s2.EffCols != 140 || s2.EffRows != 42 || s2.IsOwner || s2.OwnerClientID != "desktop:1" || !s2.AnyDesktopWindowActive {
+		t.Fatalf("passive terminal must not steal ownership from active desktop, got %+v", s2)
 	}
 
-	// Terminal becomes inactive (switched pane / detached tmux) -> Desktop immediately gets back 76x39
-	ec, er = SyncSharedViewportClient(home, "pty_vp_1", "terminal:2", pid, 129, 59, nil, true)
-	if ec != 76 || er != 39 {
-		t.Fatalf("expected desktop native 76x39 when terminal is inactive, got %dx%d", ec, er)
+	// 3. Desktop resizes wider (156x46) -> Desktop keeps 156x46 and stamps OwnerResizeMs
+	s3 := SyncSharedViewportClientEx(home, "pty_vp_1", "desktop:1", pid, 156, 46, &claimTrue, &winTrue, false)
+	if s3.EffCols != 156 || s3.EffRows != 46 || !s3.IsOwner || s3.OwnerResizeMs <= 0 {
+		t.Fatalf("expected desktop resized 156x46 with OwnerResizeMs, got %+v", s3)
 	}
 
-	// Terminal becomes active again and Desktop detaches -> Terminal gets full 129x59!
+	// 4. User switches to Terminal -> Terminal explicitly claims ownership -> full 103x28!
+	s4 := SyncSharedViewportClientEx(home, "pty_vp_1", "terminal:2", pid, 103, 28, &claimTrue, &winTrue, false)
+	if s4.EffCols != 103 || s4.EffRows != 28 || !s4.IsOwner || s4.OwnerClientID != "terminal:2" {
+		t.Fatalf("expected terminal owner 103x28 after focus claim, got %+v", s4)
+	}
+
+	// 5. Stale dead PID client must be pruned automatically
+	_ = SyncSharedViewportClientEx(home, "pty_vp_1", "terminal:dead", 999999, 40, 12, &claimTrue, &winTrue, false)
+	s5 := InspectSharedViewportClient(home, "pty_vp_1", "desktop:1", 156, 46)
+	if s5.EffCols != 103 || s5.EffRows != 28 || s5.OwnerClientID != "terminal:2" {
+		t.Fatalf("dead PID should be pruned and preserve live owner 103x28, got %+v", s5)
+	}
+
+	// 6. Terminal becomes inactive -> Desktop immediately inherits 156x46!
+	_ = SyncSharedViewportClientEx(home, "pty_vp_1", "terminal:2", pid, 103, 28, nil, &winFalse, true)
+	s6 := InspectSharedViewportClient(home, "pty_vp_1", "desktop:1", 156, 46)
+	if s6.EffCols != 156 || s6.EffRows != 46 || !s6.IsOwner {
+		t.Fatalf("expected desktop 156x46 after terminal becomes inactive, got %+v", s6)
+	}
+
+	// 7. Desktop detaches & Terminal becomes active again -> Terminal gets full 103x28!
 	UnregisterSharedViewportClient(home, "pty_vp_1", "desktop:1")
-	ec, er = SyncSharedViewportClient(home, "pty_vp_1", "terminal:2", pid, 129, 59, nil, false)
-	if ec != 129 || er != 59 {
-		t.Fatalf("expected full 129x59 after desktop detaches, got %dx%d", ec, er)
+	s7 := SyncSharedViewportClientEx(home, "pty_vp_1", "terminal:2", pid, 103, 28, nil, &winTrue, false)
+	if s7.EffCols != 103 || s7.EffRows != 28 || !s7.IsOwner {
+		t.Fatalf("expected terminal 103x28 after desktop detaches, got %+v", s7)
+	}
+}
+
+func TestPassiveTerminalZeroFlickerResizeMuteAndSpinnerReflow(t *testing.T) {
+	home := t.TempDir()
+	pid := uint32(os.Getpid())
+	claimTrue := true
+	winTrue := true
+	winFalse := false
+
+	// Desktop owns 140x40; Terminal is passive at 80x24.
+	deskSnap := SyncSharedViewportClientEx(home, "pty_mute_1", "desktop:1", pid, 140, 40, &claimTrue, &winTrue, false)
+	termSnap := SyncSharedViewportClientEx(home, "pty_mute_1", "terminal:2", pid, 80, 24, nil, &winFalse, false)
+	if termSnap.IsOwner {
+		t.Fatalf("expected terminal to be passive")
+	}
+
+	var out bytes.Buffer
+	gate := newTerminalOutputGate(home, "pty_mute_1", "terminal:2", &out, termSnap, 80, 24)
+
+	// 1. During Desktop's 450ms resize-mute window, SIGWINCH redraw bytes must emit ZERO bytes to Terminal stdout!
+	nowResize := deskSnap.OwnerResizeMs + 50
+	gate.HandleStdout([]byte("\x1b[2J\x1b[H桌面缩放重绘内容\r\n"+strings.Repeat("─", 140)+"\r\n"), nowResize)
+	gate.FlushPassiveIfDirty(80, 24, nowResize+80)
+	if out.Len() != 0 {
+		t.Fatalf("expected 0 stdout bytes during Desktop resize mute window (zero flicker), got %d bytes: %q", out.Len(), out.String())
+	}
+
+	// 2. Outside the 450ms mute window, real new output (including 140-col divider & cursor-up spinner overwrite
+	//    `\x1b[1A\r\x1b[K` + CJK wide chars) renders cleanly wrapped to 80 cols with ZERO duplicate spinner lines!
+	nowLive := deskSnap.OwnerResizeMs + 600
+	stream := "\x1b[2J\x1b[H" +
+		strings.Repeat("─", 140) + "\r\n" +
+		"中文长段落测试：第一阶段初始化与并发校验全部通过\r\n" +
+		"⠋ 正在处理任务步骤 1..."
+	gate.HandleStdout([]byte(stream), nowLive)
+	// Overwrite spinner in-place using relative cursor-up / CR + EL (just like agy/Ink)
+	gate.HandleStdout([]byte("\r\x1b[K⠙ 正在处理任务步骤 2..."), nowLive+30)
+	gate.FlushPassiveIfDirty(80, 24, nowLive+90)
+
+	rendered := out.String()
+	if !strings.Contains(rendered, "\x1b[?2026h") || !strings.Contains(rendered, "\x1b[?2026l") {
+		t.Fatalf("expected synchronized output wrapper in passive diff render, got %q", rendered)
+	}
+	if strings.Contains(rendered, "步骤 1") {
+		t.Fatalf("overwritten spinner line '步骤 1' must not duplicate in passive VTE output: %q", rendered)
+	}
+	if !strings.Contains(rendered, "步骤 2") || !strings.Contains(rendered, "中文长段落测试") {
+		t.Fatalf("expected live updated spinner and CJK content in passive render, got %q", rendered)
+	}
+	// Divider must shrink to single 80-col rule (not 140 dashes wrapped onto 2 lines).
+	if strings.Contains(rendered, strings.Repeat("─", 81)) {
+		t.Fatalf("expected 140-col horizontal divider adapted to 80 cols, got %q", rendered)
+	}
+
+	// 3. Flushing again with no new output emits ZERO bytes (idempotent row diff).
+	out.Reset()
+	gate.FlushPassiveIfDirty(80, 24, nowLive+200)
+	if out.Len() != 0 {
+		t.Fatalf("expected 0 bytes when no rows changed, got %d", out.Len())
+	}
+}
+
+func TestClassifyTerminalStdinChunkFiltersFocusOutAndQueryReplies(t *testing.T) {
+	// 1. Focus-Out (`\x1b[O`) when user clicks Hive.app MUST NOT count as human input!
+	fwd, human, focusIn, focusOut, onlyReply := classifyTerminalStdinChunk([]byte("\x1b[O"), false)
+	if human || focusIn || !focusOut || onlyReply || len(fwd) != 0 {
+		t.Fatalf("focus-out misclassified: fwd=%q human=%v in=%v out=%v reply=%v", fwd, human, focusIn, focusOut, onlyReply)
+	}
+
+	// 2. Focus-In (`\x1b[I`) triggers focusIn and strips unless hosted app enabled ?1004h.
+	fwd, human, focusIn, focusOut, _ = classifyTerminalStdinChunk([]byte("\x1b[I"), false)
+	if human || !focusIn || focusOut || len(fwd) != 0 {
+		t.Fatalf("focus-in misclassified (app !wants): fwd=%q human=%v in=%v out=%v", fwd, human, focusIn, focusOut)
+	}
+	fwd, _, focusIn, _, _ = classifyTerminalStdinChunk([]byte("\x1b[I"), true)
+	if !focusIn || string(fwd) != "\x1b[I" {
+		t.Fatalf("focus-in should forward when app enabled ?1004h, got %q", fwd)
+	}
+
+	// 3. Automatic DSR CPR & DA1 & OSC 11 color replies MUST NOT claim focus as human input.
+	for _, sample := range []string{"\x1b[24;1R", "\x1b[?62;4c", "\x1b[>1;10;0c", "\x1b[?2004;1$y", "\x1b]11;rgb:1111/2222/3333\x1b\\"} {
+		_, human, focusIn, focusOut, onlyReply = classifyTerminalStdinChunk([]byte(sample), false)
+		if human || focusIn || focusOut || !onlyReply {
+			t.Fatalf("auto reply %q misclassified: human=%v in=%v out=%v onlyReply=%v", sample, human, focusIn, focusOut, onlyReply)
+		}
+	}
+
+	// 4. Real human typing counts as humanInput and forwards verbatim.
+	fwd, human, focusIn, focusOut, onlyReply = classifyTerminalStdinChunk([]byte("hello\r"), false)
+	if !human || focusIn || focusOut || onlyReply || string(fwd) != "hello\r" {
+		t.Fatalf("human input misclassified: fwd=%q human=%v", fwd, human)
 	}
 }

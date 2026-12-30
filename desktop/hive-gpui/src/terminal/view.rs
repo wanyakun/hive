@@ -459,13 +459,14 @@ impl TerminalView {
         let initial_gen = session.dirty_generation();
         let sess_for_poll = session.clone();
 
-        // Lightweight dirty-generation poller (~60Hz, zero redraw when idle).
+        // Lightweight dirty-generation poller (~60Hz, zero redraw when idle) + 110ms settled resize commit.
         let poll_task = cx.spawn(async move |this, cx| {
             let mut last_gen = initial_gen;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
                     .await;
+                let _ = sess_for_poll.flush_settled_resize_if_due();
                 let cur = sess_for_poll.dirty_generation();
                 if cur != last_gen {
                     last_gen = cur;
@@ -2037,6 +2038,7 @@ impl Element for TerminalCanvasElement {
         let palette = view_ref.palette;
         let marked_text = view_ref.marked_text.clone();
         let focused = view_ref.focus_handle.is_focused(window);
+        let window_active = window.is_window_active();
         let font_family = view_ref.font_family.clone();
         let font_size_f = view_ref.font_size.clamp(10.0, 24.0);
         let base_weight = resolve_term_font_weight(view_ref.font_weight);
@@ -2068,7 +2070,7 @@ impl Element for TerminalCanvasElement {
         let cols = ((inner_w / cell_width_f).floor() as usize).clamp(20, 360);
         let rows_count = ((inner_h / line_height_f).floor() as usize).clamp(6, 160);
 
-        let _ = session.resize_with_focus(cols, rows_count, focused);
+        let _ = session.resize_with_window_state(cols, rows_count, focused, window_active);
 
         let mut bg_quads: Vec<PaintQuad> = Vec::with_capacity(rows_count * 2);
         let mut row_texts: Vec<String> = vec![String::with_capacity(cols); rows_count];

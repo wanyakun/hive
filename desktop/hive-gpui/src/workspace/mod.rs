@@ -2792,6 +2792,38 @@ impl WorkspaceApp {
         changed
     }
 
+    pub fn notify_visible_terminals_window_active(
+        &self,
+        window_active: bool,
+        cx: &Context<Self>,
+    ) {
+        let sid = self.active_session_id.as_str();
+        if sid.is_empty() {
+            return;
+        }
+        let Some(set) = self.session_tabs.get(sid) else {
+            return;
+        };
+        for idx_opt in [set.resolved_primary_index(), set.resolved_split_right_index()] {
+            if let Some(idx) = idx_opt {
+                if let Some(tab) = set.tabs.get(idx) {
+                    let tv_opt = match &tab.kind {
+                        TabKind::AgentCli {
+                            terminal: Some(tv), ..
+                        }
+                        | TabKind::Shell { terminal: tv, .. } => Some(tv),
+                        _ => None,
+                    };
+                    if let Some(tv) = tv_opt {
+                        tv.read(cx)
+                            .session()
+                            .notify_window_active_changed(window_active);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn mark_visible_active_tabs_read(&mut self) {
         let sid = self.active_session_id.clone();
         if sid.is_empty() {
@@ -11851,9 +11883,13 @@ impl Render for WorkspaceApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now_window_active = window.is_window_active();
         let became_active = now_window_active && !self.window_is_active;
+        let lost_active = !now_window_active && self.window_is_active;
         self.window_is_active = now_window_active;
         if became_active && !self.settings_open {
             self.mark_visible_active_tabs_read();
+            self.notify_visible_terminals_window_active(true, cx);
+        } else if lost_active {
+            self.notify_visible_terminals_window_active(false, cx);
         }
         if let Some((sid, mname)) = self.pending_auto_launch.take() {
             self.open_or_launch_member_terminal(sid, mname, window, cx);

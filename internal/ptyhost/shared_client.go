@@ -223,20 +223,34 @@ func RemoveSharedRegistryByPtyID(hiveHome, ptyID string) {
 
 // SharedPtyClientViewport mirrors Rust `pty_host::SharedPtyClientViewport` in `~/.hive/pty-viewports.json`.
 type SharedPtyClientViewport struct {
-	ClientID    string `json:"client_id"`
-	PID         uint32 `json:"pid"`
-	Cols        uint16 `json:"cols"`
-	Rows        uint16 `json:"rows"`
-	Focused     bool   `json:"focused"`
-	Inactive    bool   `json:"inactive,omitempty"`
-	UpdatedAtMs int64  `json:"updated_at_ms"`
+	ClientID     string `json:"client_id"`
+	PID          uint32 `json:"pid"`
+	Cols         uint16 `json:"cols"`
+	Rows         uint16 `json:"rows"`
+	Focused      bool   `json:"focused"`
+	WindowActive bool   `json:"window_active,omitempty"`
+	Inactive     bool   `json:"inactive,omitempty"`
+	UpdatedAtMs  int64  `json:"updated_at_ms"`
 }
 
-// SharedPtyViewportRecord tracks all live attached clients and the effective PTY dimensions.
+// SharedPtyViewportRecord tracks all live attached clients and the authoritative Active-Owner PTY dimensions.
 type SharedPtyViewportRecord struct {
-	PtyCols uint16                    `json:"pty_cols"`
-	PtyRows uint16                    `json:"pty_rows"`
-	Clients []SharedPtyClientViewport `json:"clients"`
+	PtyCols       uint16                    `json:"pty_cols"`
+	PtyRows       uint16                    `json:"pty_rows"`
+	OwnerClientID string                    `json:"owner_client_id,omitempty"`
+	OwnerResizeMs int64                     `json:"owner_resize_ms,omitempty"`
+	Clients       []SharedPtyClientViewport `json:"clients"`
+}
+
+// SharedViewportSnapshot summarizes the current Active-Owner viewport coordination state for a client.
+type SharedViewportSnapshot struct {
+	EffCols                int
+	EffRows                int
+	OwnerClientID          string
+	OwnerResizeMs          int64
+	IsOwner                bool
+	AnyDesktopWindowActive bool
+	PeerCount              int
 }
 
 type sharedViewportFile struct {
@@ -288,16 +302,16 @@ func writeViewportsAtomicLocked(hiveHome string, vf sharedViewportFile) {
 	_ = os.Rename(tmp, SharedViewportsPath(hiveHome))
 }
 
-// computeEffectiveViewportClients matches Rust `compute_effective_viewport_size`:
-// - Active visible `terminal:*` clients dictate BOTH `effCols` and `effRows` so resizing Desktop
-//   windows sends zero SIGWINCH and never causes Terminal flicker or blank margins, while Desktop
-//   reflows display rows at constant native font size.
-// - When no active `terminal:*` client is attached/visible, active Desktop clients dictate both.
-func computeEffectiveViewportClients(clients []SharedPtyClientViewport) (uint16, uint16, bool) {
-	valid := make([]SharedPtyClientViewport, 0, len(clients))
-	active := make([]SharedPtyClientViewport, 0, len(clients))
-	for _, c := range clients {
-		if c.Cols < 20 || c.Rows < 6 {
+// computeEffectiveViewportOwner matches Rust `compute_effective_viewport_owner`:
+// 1. Existing `OwnerClientID` if still live in the active (`!Inactive`) pool;
+// 2. Focused active client (most recently updated);
+// 3. OS-foreground `WindowActive` client (most recently updated);
+// 4. Most recently updated active client.
+func computeEffectiveViewportOwner(rec SharedPtyViewportRecord) (ownerID string, effCols, effRows uint16, ok bool) {
+	valid := make([]SharedPtyClientViewport, 0, len(rec.Clients))
+	active := make([]SharedPtyClientViewport, 0, len(rec.Clients))
+	for _, c := range rec.Clients {
+		if strings.TrimSpace(c.ClientID) == "" || c.Cols < 20 || c.Rows < 6 {
 			continue
 		}
 		valid = append(valid, c)
@@ -306,52 +320,79 @@ func computeEffectiveViewportClients(clients []SharedPtyClientViewport) (uint16,
 		}
 	}
 	if len(valid) == 0 {
-		return 0, 0, false
+		return "", 0, 0, false
 	}
 	pool := active
 	if len(pool) == 0 {
 		pool = valid
 	}
-	var termMinC, termMinR, allMinC, allMinR uint16
-	hasTerm := false
-	hasAll := false
+
+	curOwner := strings.TrimSpace(rec.OwnerClientID)
+	if curOwner != "" {
+		for _, c := range pool {
+			if c.ClientID == curOwner {
+				return c.ClientID, c.Cols, c.Rows, true
+			}
+		}
+	}
+	if best, found := pickNewestViewport(pool, func(c SharedPtyClientViewport) bool { return c.Focused }); found {
+		return best.ClientID, best.Cols, best.Rows, true
+	}
+	if best, found := pickNewestViewport(pool, func(c SharedPtyClientViewport) bool { return c.WindowActive }); found {
+		return best.ClientID, best.Cols, best.Rows, true
+	}
+	if best, found := pickNewestViewport(pool, func(SharedPtyClientViewport) bool { return true }); found {
+		return best.ClientID, best.Cols, best.Rows, true
+	}
+	return "", 0, 0, false
+}
+
+func pickNewestViewport(pool []SharedPtyClientViewport, pred func(SharedPtyClientViewport) bool) (SharedPtyClientViewport, bool) {
+	var best SharedPtyClientViewport
+	found := false
 	for _, c := range pool {
-		if !hasAll {
-			allMinC, allMinR = c.Cols, c.Rows
-			hasAll = true
-		} else {
-			if c.Cols < allMinC {
-				allMinC = c.Cols
-			}
-			if c.Rows < allMinR {
-				allMinR = c.Rows
-			}
+		if !pred(c) {
+			continue
 		}
-		if strings.HasPrefix(c.ClientID, "terminal:") {
-			if !hasTerm {
-				termMinC, termMinR = c.Cols, c.Rows
-				hasTerm = true
-			} else {
-				if c.Cols < termMinC {
-					termMinC = c.Cols
-				}
-				if c.Rows < termMinR {
-					termMinR = c.Rows
-				}
-			}
+		if !found || c.UpdatedAtMs >= best.UpdatedAtMs {
+			best = c
+			found = true
 		}
 	}
-	if !hasAll {
-		return 0, 0, false
+	return best, found
+}
+
+func summarizeViewportSnapshot(rec SharedPtyViewportRecord, clientID string, fallbackCols, fallbackRows uint16) SharedViewportSnapshot {
+	peerCount := 0
+	anyDesktopWinActive := false
+	for _, c := range rec.Clients {
+		if !c.Inactive && strings.HasPrefix(c.ClientID, "desktop:") && c.WindowActive {
+			anyDesktopWinActive = true
+		}
+		if c.ClientID == clientID || c.Inactive {
+			continue
+		}
+		peerCount++
 	}
-	if hasTerm {
-		return termMinC, termMinR, true
+	ownerID, ec, er, ok := computeEffectiveViewportOwner(rec)
+	if !ok {
+		ownerID = clientID
+		ec, er = fallbackCols, fallbackRows
 	}
-	return allMinC, allMinR, true
+	return SharedViewportSnapshot{
+		EffCols:                int(ec),
+		EffRows:                int(er),
+		OwnerClientID:          ownerID,
+		OwnerResizeMs:          rec.OwnerResizeMs,
+		IsOwner:                ownerID == "" || ownerID == clientID,
+		AnyDesktopWindowActive: anyDesktopWinActive,
+		PeerCount:              peerCount,
+	}
 }
 
 func pruneDeadViewportClientsLocked(vf *sharedViewportFile) bool {
 	changed := false
+	nowMs := time.Now().UnixMilli()
 	for ptyID, rec := range vf.Ptys {
 		live := make([]SharedPtyClientViewport, 0, len(rec.Clients))
 		for _, c := range rec.Clients {
@@ -367,9 +408,15 @@ func pruneDeadViewportClientsLocked(vf *sharedViewportFile) bool {
 		}
 		if len(live) != len(rec.Clients) {
 			rec.Clients = live
-			if mc, mr, ok := computeEffectiveViewportClients(live); ok {
-				rec.PtyCols = mc
-				rec.PtyRows = mr
+			if ownerID, mc, mr, ok := computeEffectiveViewportOwner(rec); ok {
+				rec.OwnerClientID = ownerID
+				if rec.PtyCols != mc || rec.PtyRows != mr {
+					rec.PtyCols = mc
+					rec.PtyRows = mr
+					rec.OwnerResizeMs = nowMs
+				}
+			} else {
+				rec.OwnerClientID = ""
 			}
 			vf.Ptys[ptyID] = rec
 		}
@@ -377,22 +424,63 @@ func pruneDeadViewportClientsLocked(vf *sharedViewportFile) bool {
 	return changed
 }
 
-// SyncSharedViewportClient records this terminal client's physical viewport and visibility into
-// `~/.hive/pty-viewports.json` and returns the authoritative `(effCols, effRows)` across all
-// active live clients (with active terminals authoritative for column width).
-func SyncSharedViewportClient(
+// InspectSharedViewportClient reads `~/.hive/pty-viewports.json` and returns the current
+// Active-Owner viewport snapshot for `clientID` without mutating the record (except dead-PID pruning).
+func InspectSharedViewportClient(hiveHome, ptyID, clientID string, fallbackCols, fallbackRows int) SharedViewportSnapshot {
+	c16 := clampU16(fallbackCols, 20, 400)
+	r16 := clampU16(fallbackRows, 6, 200)
+	cleanPty := strings.TrimSpace(ptyID)
+	cleanClient := strings.TrimSpace(clientID)
+	if cleanPty == "" {
+		return SharedViewportSnapshot{
+			EffCols:       int(c16),
+			EffRows:       int(r16),
+			OwnerClientID: cleanClient,
+			IsOwner:       true,
+		}
+	}
+	sharedViewportsMu.Lock()
+	defer sharedViewportsMu.Unlock()
+
+	vf := readViewportsRawLocked(hiveHome)
+	pruned := pruneDeadViewportClientsLocked(&vf)
+	rec, ok := vf.Ptys[cleanPty]
+	if pruned {
+		writeViewportsAtomicLocked(hiveHome, vf)
+	}
+	if !ok {
+		return SharedViewportSnapshot{
+			EffCols:       int(c16),
+			EffRows:       int(r16),
+			OwnerClientID: cleanClient,
+			IsOwner:       true,
+		}
+	}
+	return summarizeViewportSnapshot(rec, cleanClient, c16, r16)
+}
+
+// SyncSharedViewportClientEx records this client's physical viewport, foreground state, and optional
+// ownership claim into `~/.hive/pty-viewports.json` BEFORE sending `FRAME_RESIZE`, returning the
+// authoritative Active-Owner snapshot.
+func SyncSharedViewportClientEx(
 	hiveHome, ptyID, clientID string,
 	pid uint32,
 	physCols, physRows int,
-	claimFocus *bool,
+	claimOwner *bool,
+	windowActive *bool,
 	inactive bool,
-) (effCols, effRows int) {
+) SharedViewportSnapshot {
 	c16 := clampU16(physCols, 20, 400)
 	r16 := clampU16(physRows, 6, 200)
 	cleanPty := strings.TrimSpace(ptyID)
 	cleanClient := strings.TrimSpace(clientID)
 	if cleanPty == "" || cleanClient == "" {
-		return int(c16), int(r16)
+		return SharedViewportSnapshot{
+			EffCols:       int(c16),
+			EffRows:       int(r16),
+			OwnerClientID: cleanClient,
+			IsOwner:       true,
+		}
 	}
 
 	sharedViewportsMu.Lock()
@@ -401,14 +489,22 @@ func SyncSharedViewportClient(
 	vf := readViewportsRawLocked(hiveHome)
 	changed := pruneDeadViewportClientsLocked(&vf)
 	rec := vf.Ptys[cleanPty]
+	nowMs := time.Now().UnixMilli()
 
-	if claimFocus != nil && *claimFocus && !inactive {
+	if claimOwner != nil && *claimOwner && !inactive {
+		if rec.OwnerClientID != cleanClient {
+			rec.OwnerClientID = cleanClient
+			changed = true
+		}
 		for i := range rec.Clients {
 			if rec.Clients[i].ClientID != cleanClient && rec.Clients[i].Focused {
 				rec.Clients[i].Focused = false
 				changed = true
 			}
 		}
+	} else if inactive && rec.OwnerClientID == cleanClient {
+		rec.OwnerClientID = ""
+		changed = true
 	}
 
 	foundIdx := -1
@@ -418,62 +514,87 @@ func SyncSharedViewportClient(
 			break
 		}
 	}
-	nowMs := time.Now().UnixMilli()
 	if foundIdx >= 0 {
 		cur := rec.Clients[foundIdx]
 		nextFocused := cur.Focused
 		if inactive {
 			nextFocused = false
-		} else if claimFocus != nil {
-			nextFocused = *claimFocus
+		} else if claimOwner != nil {
+			nextFocused = *claimOwner
 		}
-		if cur.PID != pid || cur.Cols != c16 || cur.Rows != r16 || cur.Focused != nextFocused || cur.Inactive != inactive {
+		nextWinActive := cur.WindowActive
+		if inactive {
+			nextWinActive = false
+		} else if windowActive != nil {
+			nextWinActive = *windowActive
+		}
+		if cur.PID != pid || cur.Cols != c16 || cur.Rows != r16 || cur.Focused != nextFocused || cur.WindowActive != nextWinActive || cur.Inactive != inactive {
 			rec.Clients[foundIdx] = SharedPtyClientViewport{
-				ClientID:    cleanClient,
-				PID:         pid,
-				Cols:        c16,
-				Rows:        r16,
-				Focused:     nextFocused,
-				Inactive:    inactive,
-				UpdatedAtMs: nowMs,
+				ClientID:     cleanClient,
+				PID:          pid,
+				Cols:         c16,
+				Rows:         r16,
+				Focused:      nextFocused,
+				WindowActive: nextWinActive,
+				Inactive:     inactive,
+				UpdatedAtMs:  nowMs,
 			}
 			changed = true
 		}
 	} else {
-		initFocused := false
-		if !inactive && claimFocus != nil {
-			initFocused = *claimFocus
-		}
+		initFocused := !inactive && claimOwner != nil && *claimOwner
+		initWinActive := !inactive && windowActive != nil && *windowActive
 		rec.Clients = append(rec.Clients, SharedPtyClientViewport{
-			ClientID:    cleanClient,
-			PID:         pid,
-			Cols:        c16,
-			Rows:        r16,
-			Focused:     initFocused,
-			Inactive:    inactive,
-			UpdatedAtMs: nowMs,
+			ClientID:     cleanClient,
+			PID:          pid,
+			Cols:         c16,
+			Rows:         r16,
+			Focused:      initFocused,
+			WindowActive: initWinActive,
+			Inactive:     inactive,
+			UpdatedAtMs:  nowMs,
 		})
 		changed = true
 	}
 
-	effC, effR, ok := computeEffectiveViewportClients(rec.Clients)
-	if !ok {
-		effC, effR = c16, r16
-	}
-	if rec.PtyCols != effC || rec.PtyRows != effR {
-		rec.PtyCols = effC
-		rec.PtyRows = effR
+	if ownerID, effC, effR, ok := computeEffectiveViewportOwner(rec); ok {
+		if rec.OwnerClientID != ownerID {
+			rec.OwnerClientID = ownerID
+			changed = true
+		}
+		if rec.PtyCols != effC || rec.PtyRows != effR {
+			rec.PtyCols = effC
+			rec.PtyRows = effR
+			rec.OwnerResizeMs = nowMs
+			changed = true
+		}
+	} else {
+		rec.PtyCols = c16
+		rec.PtyRows = r16
+		rec.OwnerResizeMs = nowMs
 		changed = true
 	}
 	vf.Ptys[cleanPty] = rec
 	if changed {
 		writeViewportsAtomicLocked(hiveHome, vf)
 	}
-	return int(effC), int(effR)
+	return summarizeViewportSnapshot(rec, cleanClient, c16, r16)
+}
+
+// SyncSharedViewportClient is a backward-compatible wrapper around SyncSharedViewportClientEx.
+func SyncSharedViewportClient(
+	hiveHome, ptyID, clientID string,
+	pid uint32,
+	physCols, physRows int,
+	claimFocus *bool,
+	inactive bool,
+) (effCols, effRows int) {
+	snap := SyncSharedViewportClientEx(hiveHome, ptyID, clientID, pid, physCols, physRows, claimFocus, nil, inactive)
+	return snap.EffCols, snap.EffRows
 }
 
 // UnregisterSharedViewportClient removes a detaching terminal client from `~/.hive/pty-viewports.json`
-// and recomputes `pty_cols / pty_rows` for any remaining live clients.
+// and recomputes `owner_client_id / pty_cols / pty_rows` for any remaining live clients.
 func UnregisterSharedViewportClient(hiveHome, ptyID, clientID string) {
 	cleanPty := strings.TrimSpace(ptyID)
 	cleanClient := strings.TrimSpace(clientID)
@@ -485,6 +606,7 @@ func UnregisterSharedViewportClient(hiveHome, ptyID, clientID string) {
 
 	vf := readViewportsRawLocked(hiveHome)
 	changed := pruneDeadViewportClientsLocked(&vf)
+	nowMs := time.Now().UnixMilli()
 	if rec, ok := vf.Ptys[cleanPty]; ok {
 		kept := make([]SharedPtyClientViewport, 0, len(rec.Clients))
 		for _, c := range rec.Clients {
@@ -495,10 +617,15 @@ func UnregisterSharedViewportClient(hiveHome, ptyID, clientID string) {
 			kept = append(kept, c)
 		}
 		rec.Clients = kept
-		if mc, mr, hasLive := computeEffectiveViewportClients(kept); hasLive {
+		if rec.OwnerClientID == cleanClient {
+			rec.OwnerClientID = ""
+		}
+		if ownerID, mc, mr, hasLive := computeEffectiveViewportOwner(rec); hasLive {
+			rec.OwnerClientID = ownerID
 			if rec.PtyCols != mc || rec.PtyRows != mr {
 				rec.PtyCols = mc
 				rec.PtyRows = mr
+				rec.OwnerResizeMs = nowMs
 				changed = true
 			}
 		}
@@ -509,12 +636,7 @@ func UnregisterSharedViewportClient(hiveHome, ptyID, clientID string) {
 	}
 }
 
-func isTmuxPaneActivelyVisible(tmuxPane string) bool {
-	pane := strings.TrimSpace(tmuxPane)
-	if pane == "" {
-		return true
-	}
-	cmd := exec.Command("tmux", "-L", "hive", "display-message", "-p", "-t", pane, "#{window_name}\t#{session_attached}")
+func tmuxCleanEnv() []string {
 	cleanEnv := make([]string, 0, len(os.Environ()))
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "TMUX=") || strings.HasPrefix(kv, "TMUX_PANE=") {
@@ -522,18 +644,53 @@ func isTmuxPaneActivelyVisible(tmuxPane string) bool {
 		}
 		cleanEnv = append(cleanEnv, kv)
 	}
-	cmd.Env = cleanEnv
+	return cleanEnv
+}
+
+// inspectTmuxPaneState reports whether `tmuxPane` is actively visible in the `main` window of an
+// attached tmux session AND whether any attached tmux client currently holds OS window focus
+// (`focused` in `#{client_flags}`).
+func inspectTmuxPaneState(tmuxPane string) (visible bool, clientFocused bool) {
+	pane := strings.TrimSpace(tmuxPane)
+	if pane == "" {
+		return true, true
+	}
+	env := tmuxCleanEnv()
+	cmd := exec.Command("tmux", "-L", "hive", "display-message", "-p", "-t", pane, "#{window_name}\t#{session_attached}\t#{session_name}")
+	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
-		return false
+		return false, false
 	}
 	parts := strings.Split(strings.TrimSpace(string(out)), "\t")
 	if len(parts) < 2 {
-		return false
+		return false, false
 	}
 	winName := strings.TrimSpace(parts[0])
 	attached, _ := strconv.Atoi(strings.TrimSpace(parts[1]))
-	return attached > 0 && winName == "main"
+	if attached <= 0 || winName != "main" {
+		return false, false
+	}
+	sessName := ""
+	if len(parts) >= 3 {
+		sessName = strings.TrimSpace(parts[2])
+	}
+	args := []string{"-L", "hive", "list-clients", "-F", "#{client_flags}"}
+	if sessName != "" {
+		args = []string{"-L", "hive", "list-clients", "-t", sessName, "-F", "#{client_flags}"}
+	}
+	lcmd := exec.Command("tmux", args...)
+	lcmd.Env = env
+	if lout, lerr := lcmd.Output(); lerr == nil {
+		for _, line := range strings.Split(string(lout), "\n") {
+			for _, tok := range strings.Split(strings.TrimSpace(line), ",") {
+				if strings.TrimSpace(tok) == "focused" {
+					return true, true
+				}
+			}
+		}
+	}
+	return true, false
 }
 
 func removeViewportByPtyID(hiveHome, ptyID string) {
@@ -1067,6 +1224,182 @@ func (s *SharedSession) InjectWakePrompt(ctx context.Context, prompt string, typ
 	return s.conn.WriteStdin([]byte("\r"))
 }
 
+const peerResizeMuteWindowMs int64 = 450
+
+// terminalOutputGate manages Terminal's dual-mode output pipeline:
+// - When Terminal is the Active-Owner (`isOwner == true`): writes raw PTY `FRAME_STDOUT` directly
+//   to `stdout` at 0ms latency (100% native full-width TTY).
+// - When Desktop is the Active-Owner (`isOwner == false`): feeds `FRAME_STDOUT` into an exact
+//   `(effCols, effRows)` in-memory `passiveVTE`. During Desktop's 450ms resize-mute window
+//   (`nowMs - ownerResizeMs < 450`), writes ZERO bytes to `stdout` (zero Terminal flicker!).
+//   Outside resize windows, coalesced `RenderDiff` updates only changed rows cleanly wrapped onto
+//   Terminal's physical `(physCols, physRows)` pane with zero duplicated cursor-up lines.
+type terminalOutputGate struct {
+	mu            sync.Mutex
+	hiveHome      string
+	ptyID         string
+	clientID      string
+	vpPath        string
+	stdout        io.Writer
+	vte           *passiveVTE
+	isOwner       bool
+	ownerResizeMs int64
+	effCols       int
+	effRows       int
+	physCols      int
+	physRows      int
+	passiveDirty  bool
+	lastVpMod     time.Time
+}
+
+func newTerminalOutputGate(
+	hiveHome, ptyID, clientID string,
+	stdout io.Writer,
+	initSnap SharedViewportSnapshot,
+	physCols, physRows int,
+) *terminalOutputGate {
+	vpPath := SharedViewportsPath(hiveHome)
+	var mod time.Time
+	if fi, err := os.Stat(vpPath); err == nil {
+		mod = fi.ModTime()
+	}
+	return &terminalOutputGate{
+		hiveHome:      hiveHome,
+		ptyID:         ptyID,
+		clientID:      clientID,
+		vpPath:        vpPath,
+		stdout:        stdout,
+		vte:           newPassiveVTE(initSnap.EffCols, initSnap.EffRows),
+		isOwner:       initSnap.IsOwner,
+		ownerResizeMs: initSnap.OwnerResizeMs,
+		effCols:       initSnap.EffCols,
+		effRows:       initSnap.EffRows,
+		physCols:      clampInt(physCols, 20, 400),
+		physRows:      clampInt(physRows, 6, 200),
+		lastVpMod:     mod,
+	}
+}
+
+func (g *terminalOutputGate) AppWantsFocusEvents() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.vte.AppWantsFocusEvents()
+}
+
+func (g *terminalOutputGate) IsOwner() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.isOwner
+}
+
+func (g *terminalOutputGate) syncViewportOnMtimeLocked() {
+	if g.vpPath == "" || g.ptyID == "" {
+		return
+	}
+	fi, err := os.Stat(g.vpPath)
+	if err != nil {
+		return
+	}
+	mt := fi.ModTime()
+	if mt.Equal(g.lastVpMod) {
+		return
+	}
+	g.lastVpMod = mt
+	snap := InspectSharedViewportClient(g.hiveHome, g.ptyID, g.clientID, g.physCols, g.physRows)
+	g.applySnapshotLocked(snap)
+}
+
+func (g *terminalOutputGate) applySnapshotLocked(snap SharedViewportSnapshot) {
+	if snap.EffCols >= 20 && snap.EffRows >= 6 && (snap.EffCols != g.effCols || snap.EffRows != g.effRows) {
+		g.effCols = snap.EffCols
+		g.effRows = snap.EffRows
+		g.vte.Resize(g.effCols, g.effRows)
+	}
+	if !snap.IsOwner && g.isOwner {
+		g.vte.InvalidateRenderCache()
+		g.passiveDirty = false
+	}
+	g.isOwner = snap.IsOwner
+	g.ownerResizeMs = snap.OwnerResizeMs
+}
+
+func (g *terminalOutputGate) UpdateViewportSnapshot(snap SharedViewportSnapshot, physCols, physRows int, didSendResize bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	wasOwner := g.isOwner
+	g.physCols = clampInt(physCols, 20, 400)
+	g.physRows = clampInt(physRows, 6, 200)
+	if fi, err := os.Stat(g.vpPath); err == nil {
+		g.lastVpMod = fi.ModTime()
+	}
+	g.applySnapshotLocked(snap)
+	if snap.IsOwner && !wasOwner {
+		g.vte.InvalidateRenderCache()
+		g.passiveDirty = false
+		if !didSendResize {
+			// Same geometry as Desktop so no SIGWINCH redraw is coming: push one clean snapshot.
+			if frame := g.vte.RenderDiff(g.physCols, g.physRows, true); len(frame) > 0 {
+				_, _ = g.stdout.Write(frame)
+			}
+		}
+	}
+}
+
+func (g *terminalOutputGate) FeedReplay(replay []byte) {
+	if len(replay) == 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.vte.Feed(replay)
+	if g.isOwner {
+		_, _ = g.stdout.Write(replay)
+	} else {
+		if frame := g.vte.RenderDiff(g.physCols, g.physRows, true); len(frame) > 0 {
+			_, _ = g.stdout.Write(frame)
+		}
+	}
+}
+
+func (g *terminalOutputGate) HandleStdout(payload []byte, nowMs int64) {
+	if len(payload) == 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.syncViewportOnMtimeLocked()
+	g.vte.Feed(payload)
+	if g.isOwner {
+		_, _ = g.stdout.Write(payload)
+		g.passiveDirty = false
+		return
+	}
+	// Passive Terminal mode: mute Desktop's SIGWINCH resize redraw burst completely (0 bytes!).
+	if g.ownerResizeMs > 0 && nowMs-g.ownerResizeMs < peerResizeMuteWindowMs {
+		return
+	}
+	g.passiveDirty = true
+}
+
+func (g *terminalOutputGate) FlushPassiveIfDirty(physCols, physRows int, nowMs int64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.syncViewportOnMtimeLocked()
+	g.physCols = clampInt(physCols, 20, 400)
+	g.physRows = clampInt(physRows, 6, 200)
+	if g.isOwner || !g.passiveDirty {
+		return
+	}
+	if g.ownerResizeMs > 0 && nowMs-g.ownerResizeMs < peerResizeMuteWindowMs {
+		g.passiveDirty = false
+		return
+	}
+	if frame := g.vte.RenderDiff(g.physCols, g.physRows, false); len(frame) > 0 {
+		_, _ = g.stdout.Write(frame)
+	}
+	g.passiveDirty = false
+}
+
 // RunSharedInteractive attaches the current interactive TTY transparently to a shared `hive-pty-host`
 // PTY session (either by spawning/attaching via `LogicalKey`, or attaching directly via `AttachPtyID`).
 // Disconnecting/closing the terminal pane detaches cleanly without killing the shared process so
@@ -1093,6 +1426,7 @@ func RunSharedInteractive(
 
 	clientID := fmt.Sprintf("terminal:%d:%d", os.Getpid(), time.Now().UnixNano())
 	selfPID := uint32(os.Getpid())
+	tmuxPaneEnv := strings.TrimSpace(os.Getenv("TMUX_PANE"))
 
 	preKnownPtyID := strings.TrimSpace(attachPtyID)
 	if preKnownPtyID == "" && strings.TrimSpace(opts.LogicalKey) != "" {
@@ -1104,21 +1438,36 @@ func RunSharedInteractive(
 		}
 	}
 
-	effCols, effRows := physCols, physRows
+	initVisible, initTmuxFocused := inspectTmuxPaneState(tmuxPaneEnv)
+	initInactive := !initVisible
+
+	initSnap := SharedViewportSnapshot{
+		EffCols:       physCols,
+		EffRows:       physRows,
+		OwnerClientID: clientID,
+		IsOwner:       true,
+	}
 	if preKnownPtyID != "" {
-		effCols, effRows = SyncSharedViewportClient(
-			opts.HiveHome, preKnownPtyID, clientID, selfPID, physCols, physRows, nil, false,
+		preSnap := InspectSharedViewportClient(opts.HiveHome, preKnownPtyID, clientID, physCols, physRows)
+		var claimPtr *bool
+		if initVisible && (initTmuxFocused || !preSnap.AnyDesktopWindowActive) {
+			t := true
+			claimPtr = &t
+		}
+		winPtr := initTmuxFocused
+		initSnap = SyncSharedViewportClientEx(
+			opts.HiveHome, preKnownPtyID, clientID, selfPID, physCols, physRows, claimPtr, &winPtr, initInactive,
 		)
 	}
-	opts.Cols = effCols
-	opts.Rows = effRows
+	opts.Cols = initSnap.EffCols
+	opts.Rows = initSnap.EffRows
 
 	var (
 		sc  *SharedConnection
 		err error
 	)
 	if strings.TrimSpace(attachPtyID) != "" {
-		sc, err = AttachSharedByID(opts.HiveHome, attachPtyID, effCols, effRows)
+		sc, err = AttachSharedByID(opts.HiveHome, attachPtyID, initSnap.EffCols, initSnap.EffRows)
 	} else {
 		sc, err = SpawnOrAttachShared(opts)
 	}
@@ -1128,10 +1477,17 @@ func RunSharedInteractive(
 		}
 		return err
 	}
-	var decawmDisabled atomic.Bool
+
+	oldState, rawErr := term.MakeRaw(inFd)
+	if rawErr == nil {
+		// Enable XTerm Focus Reporting (?1004h) so Ghostty/tmux delivers 0ms `\x1b[I` / `\x1b[O`
+		// focus transitions cleanly (always restored to ?1004l on exit).
+		_, _ = os.Stdout.Write([]byte("\x1b[?1004h"))
+	}
 	defer func() {
-		if decawmDisabled.Swap(false) {
-			_, _ = os.Stdout.Write([]byte("\x1b[?7h"))
+		if rawErr == nil {
+			_, _ = os.Stdout.Write([]byte("\x1b[?1004l\x1b[?25h"))
+			_ = term.Restore(inFd, oldState)
 		}
 		UnregisterSharedViewportClient(opts.HiveHome, sc.PtyID, clientID)
 		_ = sc.Close()
@@ -1140,68 +1496,69 @@ func RunSharedInteractive(
 	if preKnownPtyID != "" && preKnownPtyID != sc.PtyID {
 		UnregisterSharedViewportClient(opts.HiveHome, preKnownPtyID, clientID)
 	}
-	if syncedC, syncedR := SyncSharedViewportClient(
-		opts.HiveHome, sc.PtyID, clientID, selfPID, physCols, physRows, nil, false,
-	); syncedC != effCols || syncedR != effRows {
-		effCols, effRows = syncedC, syncedR
-		_ = sc.Resize(effCols, effRows)
+	{
+		preSnap := InspectSharedViewportClient(opts.HiveHome, sc.PtyID, clientID, physCols, physRows)
+		var claimPtr *bool
+		if initVisible && (initTmuxFocused || !preSnap.AnyDesktopWindowActive) {
+			t := true
+			claimPtr = &t
+		}
+		winPtr := initTmuxFocused
+		synced := SyncSharedViewportClientEx(
+			opts.HiveHome, sc.PtyID, clientID, selfPID, physCols, physRows, claimPtr, &winPtr, initInactive,
+		)
+		if synced.IsOwner && (synced.EffCols != initSnap.EffCols || synced.EffRows != initSnap.EffRows) {
+			_ = sc.Resize(synced.EffCols, synced.EffRows)
+		}
+		initSnap = synced
 	}
 
 	var curEffCols, curEffRows atomic.Int32
-	curEffCols.Store(int32(effCols))
-	curEffRows.Store(int32(effRows))
-	tmuxPaneEnv := strings.TrimSpace(os.Getenv("TMUX_PANE"))
+	curEffCols.Store(int32(initSnap.EffCols))
+	curEffRows.Store(int32(initSnap.EffRows))
 
-	applyEffectiveResize := func(claimFocus *bool, inactive bool) (int, int) {
-		w, h := physCols, physRows
+	gate := newTerminalOutputGate(opts.HiveHome, sc.PtyID, clientID, os.Stdout, initSnap, physCols, physRows)
+
+	readPhysSize := func() (int, int) {
 		if tw, th, serr := term.GetSize(outFd); serr == nil && tw > 0 && th > 0 {
-			w, h = tw, th
+			return tw, th
 		}
-		ec, er := SyncSharedViewportClient(opts.HiveHome, sc.PtyID, clientID, selfPID, w, h, claimFocus, inactive)
-		// If this terminal pane is hidden/detached (`inactive`) and Desktop is wider than our
-		// hidden pane (`ec > w`), suppress DECAWM auto-wrap so hidden tmux panes never accumulate
-		// soft-wrapped duplicate spinner lines; restore DECAWM immediately once active again.
-		wantNoWrap := inactive && ec > w
-		if wantNoWrap && !decawmDisabled.Swap(true) {
-			_, _ = os.Stdout.Write([]byte("\x1b[?7l"))
-		} else if !wantNoWrap && decawmDisabled.Swap(false) {
-			_, _ = os.Stdout.Write([]byte("\x1b[?7h"))
-		}
-		prevC := int(curEffCols.Load())
-		prevR := int(curEffRows.Load())
-		if ec != prevC || er != prevR {
-			curEffCols.Store(int32(ec))
-			curEffRows.Store(int32(er))
-			_ = sc.Resize(ec, er)
-		}
-		return ec, er
+		return physCols, physRows
 	}
 
-	if tmuxPane := strings.TrimSpace(os.Getenv("TMUX_PANE")); tmuxPane != "" && strings.TrimSpace(sc.PtyID) != "" {
-		paneID := tmuxPane
+	applyViewportSync := func(claimOwner *bool, winActive *bool, inactive bool, sendFocusFrame bool) SharedViewportSnapshot {
+		w, h := readPhysSize()
+		// Sync `~/.hive/pty-viewports.json` FIRST so Desktop observes `owner_resize_ms` before SIGWINCH.
+		snap := SyncSharedViewportClientEx(opts.HiveHome, sc.PtyID, clientID, selfPID, w, h, claimOwner, winActive, inactive)
+		prevC := int(curEffCols.Load())
+		prevR := int(curEffRows.Load())
+		didSendResize := false
+		if snap.IsOwner {
+			if sendFocusFrame {
+				_ = sc.ClaimFocus(snap.EffCols, snap.EffRows)
+				didSendResize = (snap.EffCols != prevC || snap.EffRows != prevR)
+			} else if snap.EffCols != prevC || snap.EffRows != prevR {
+				_ = sc.Resize(snap.EffCols, snap.EffRows)
+				didSendResize = true
+			}
+		}
+		curEffCols.Store(int32(snap.EffCols))
+		curEffRows.Store(int32(snap.EffRows))
+		gate.UpdateViewportSnapshot(snap, w, h, didSendResize)
+		return snap
+	}
+
+	if tmuxPaneEnv != "" && strings.TrimSpace(sc.PtyID) != "" {
+		paneID := tmuxPaneEnv
 		ptyID := strings.TrimSpace(sc.PtyID)
 		go func() {
 			cmd := exec.Command("tmux", "-L", "hive", "set-option", "-p", "-t", paneID, "@hive_pty_id", ptyID)
-			cleanEnv := make([]string, 0, len(os.Environ()))
-			for _, kv := range os.Environ() {
-				if strings.HasPrefix(kv, "TMUX=") || strings.HasPrefix(kv, "TMUX_PANE=") {
-					continue
-				}
-				cleanEnv = append(cleanEnv, kv)
-			}
-			cmd.Env = cleanEnv
+			cmd.Env = tmuxCleanEnv()
 			_ = cmd.Run()
 		}()
 	}
 
-	oldState, rawErr := term.MakeRaw(inFd)
-	if rawErr == nil {
-		defer func() { _ = term.Restore(inFd, oldState) }()
-	}
-
-	if len(sc.Replay) > 0 {
-		_, _ = os.Stdout.Write(sc.Replay)
-	}
+	gate.FeedReplay(sc.Replay)
 
 	sess := &SharedSession{
 		conn:   sc,
@@ -1212,7 +1569,8 @@ func RunSharedInteractive(
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// Pump remote STDOUT frames directly to local stdout.
+	// Pump remote STDOUT frames through `terminalOutputGate` (native pass-through when Owner,
+	// zero-flicker passive VTE mirror + 450ms peer-resize mute when Desktop is Owner).
 	var exitErr error
 	go func() {
 		defer close(sess.doneCh)
@@ -1228,7 +1586,7 @@ func RunSharedInteractive(
 			switch tag {
 			case frameTagStdout:
 				if len(payload) > 0 {
-					_, _ = os.Stdout.Write(payload)
+					gate.HandleStdout(payload, time.Now().UnixMilli())
 				}
 			case frameTagExited:
 				return
@@ -1236,25 +1594,54 @@ func RunSharedInteractive(
 		}
 	}()
 
-	// Pump local human stdin to shared PTY while claiming focus using the smallest common
-	// `(effCols, effRows)` envelope across all attached clients (never overriding a narrower peer).
+	var curInactive atomic.Bool
+	curInactive.Store(initInactive)
+	var curTmuxFocused atomic.Bool
+	curTmuxFocused.Store(initTmuxFocused)
+
+	// Pump local stdin while strictly filtering Focus-Out (`\x1b[O`) and automatic terminal query
+	// replies so switching away from Ghostty NEVER steals ownership back from Desktop!
 	var lastFocusClaim atomic.Int64
 	go func() {
 		buf := make([]byte, 4096)
 		for {
 			n, rerr := os.Stdin.Read(buf)
 			if n > 0 {
-				nowNs := time.Now().UnixNano()
-				sess.lastUserInput.Store(nowNs)
-				prevClaim := lastFocusClaim.Load()
-				if prevClaim == 0 || nowNs-prevClaim > int64(1500*time.Millisecond) {
-					lastFocusClaim.Store(nowNs)
+				raw := buf[:n]
+				forward, humanInput, focusIn, focusOut, onlyAutoReply :=
+					classifyTerminalStdinChunk(raw, gate.AppWantsFocusEvents())
+
+				if focusOut && !focusIn && !humanInput {
+					curTmuxFocused.Store(false)
+					winFalse := false
+					applyViewportSync(nil, &winFalse, curInactive.Load(), false)
+				} else if focusIn && !curInactive.Load() {
+					curTmuxFocused.Store(true)
 					claimTrue := true
-					ec, er := applyEffectiveResize(&claimTrue, false)
-					_ = sc.ClaimFocus(ec, er)
+					winTrue := true
+					lastFocusClaim.Store(time.Now().UnixNano())
+					applyViewportSync(&claimTrue, &winTrue, false, true)
+				} else if humanInput {
+					nowNs := time.Now().UnixNano()
+					sess.lastUserInput.Store(nowNs)
+					curTmuxFocused.Store(true)
+					prevClaim := lastFocusClaim.Load()
+					if !gate.IsOwner() || prevClaim == 0 || nowNs-prevClaim > int64(1500*time.Millisecond) {
+						lastFocusClaim.Store(nowNs)
+						claimTrue := true
+						winTrue := true
+						applyViewportSync(&claimTrue, &winTrue, false, true)
+					}
 				}
-				if werr := sc.WriteStdin(buf[:n]); werr != nil {
-					return
+
+				if len(forward) > 0 {
+					// Never inject automatic terminal DSR/DA/OSC replies while passive!
+					if onlyAutoReply && !gate.IsOwner() {
+						continue
+					}
+					if werr := sc.WriteStdin(forward); werr != nil {
+						return
+					}
 				}
 			}
 			if rerr != nil {
@@ -1263,27 +1650,64 @@ func RunSharedInteractive(
 		}
 	}()
 
-	// Forward local SIGWINCH resize events through the shared viewport coordinator.
-	var curInactive atomic.Bool
+	// Debounce Terminal SIGWINCH by 90ms so dragging Ghostty's border emits one clean resize.
+	resizeTriggerCh := make(chan struct{}, 1)
 	go watchTerminalResize(runCtx, func() {
-		inactive := false
-		if tmuxPaneEnv != "" {
-			inactive = !isTmuxPaneActivelyVisible(tmuxPaneEnv)
+		select {
+		case resizeTriggerCh <- struct{}{}:
+		default:
 		}
-		curInactive.Store(inactive)
-		_, _ = applyEffectiveResize(nil, inactive)
 	})
+	go func() {
+		var timer *time.Timer
+		var timerC <-chan time.Time
+		for {
+			select {
+			case <-runCtx.Done():
+				if timer != nil {
+					timer.Stop()
+				}
+				return
+			case <-resizeTriggerCh:
+				if timer == nil {
+					timer = time.NewTimer(90 * time.Millisecond)
+				} else {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(90 * time.Millisecond)
+				}
+				timerC = timer.C
+			case <-timerC:
+				timerC = nil
+				visible, tmuxFocused := inspectTmuxPaneState(tmuxPaneEnv)
+				inactive := !visible
+				curInactive.Store(inactive)
+				curTmuxFocused.Store(tmuxFocused)
+				w, h := readPhysSize()
+				curSnap := InspectSharedViewportClient(opts.HiveHome, sc.PtyID, clientID, w, h)
+				var claimPtr *bool
+				if visible && (tmuxFocused || !curSnap.AnyDesktopWindowActive) {
+					t := true
+					claimPtr = &t
+				}
+				winPtr := tmuxFocused
+				applyViewportSync(claimPtr, &winPtr, inactive, claimPtr != nil)
+			}
+		}
+	}()
 
-	// Watch `~/.hive/pty-viewports.json` mtime (250ms) and tmux pane visibility (1.25s) so
-	// switching away or detaching Terminal releases Desktop back to its native font/width,
-	// while returning to Terminal immediately reclaims 100% full Terminal width.
+	// Coalesced 80ms passive VTE renderer + 400ms tmux client focus & viewport reconciliation.
 	go func() {
 		vpPath := SharedViewportsPath(opts.HiveHome)
 		var lastMod time.Time
 		if fi, serr := os.Stat(vpPath); serr == nil {
 			lastMod = fi.ModTime()
 		}
-		ticker := time.NewTicker(250 * time.Millisecond)
+		ticker := time.NewTicker(80 * time.Millisecond)
 		defer ticker.Stop()
 		ticks := 0
 		for {
@@ -1292,22 +1716,35 @@ func RunSharedInteractive(
 				return
 			case <-ticker.C:
 				ticks++
-				needSync := false
+				w, h := readPhysSize()
+				gate.FlushPassiveIfDirty(w, h, time.Now().UnixMilli())
+
 				if tmuxPaneEnv != "" && ticks%5 == 0 {
-					inactive := !isTmuxPaneActivelyVisible(tmuxPaneEnv)
-					if inactive != curInactive.Swap(inactive) {
-						needSync = true
+					visible, tmuxFocused := inspectTmuxPaneState(tmuxPaneEnv)
+					inactive := !visible
+					prevInactive := curInactive.Swap(inactive)
+					prevFocused := curTmuxFocused.Swap(tmuxFocused)
+					if inactive != prevInactive || tmuxFocused != prevFocused {
+						var claimPtr *bool
+						if visible && tmuxFocused && !prevFocused {
+							t := true
+							claimPtr = &t
+						}
+						winPtr := tmuxFocused
+						applyViewportSync(claimPtr, &winPtr, inactive, claimPtr != nil)
 					}
 				}
-				if fi, serr := os.Stat(vpPath); serr == nil {
-					mt := fi.ModTime()
-					if !mt.Equal(lastMod) {
-						lastMod = mt
-						needSync = true
+				if ticks%3 == 0 {
+					if fi, serr := os.Stat(vpPath); serr == nil {
+						mt := fi.ModTime()
+						if !mt.Equal(lastMod) {
+							lastMod = mt
+							snap := InspectSharedViewportClient(opts.HiveHome, sc.PtyID, clientID, w, h)
+							curEffCols.Store(int32(snap.EffCols))
+							curEffRows.Store(int32(snap.EffRows))
+							gate.UpdateViewportSnapshot(snap, w, h, false)
+						}
 					}
-				}
-				if needSync {
-					_, _ = applyEffectiveResize(nil, curInactive.Load())
 				}
 			}
 		}

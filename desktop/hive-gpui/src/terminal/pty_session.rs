@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::agent_catalog::{
@@ -577,7 +577,11 @@ pub struct TerminalSession {
     last_focus_notify_ms: AtomicU64,
     local_canvas_size: Mutex<(usize, usize)>,
     local_focused: AtomicBool,
-    terminal_peer_size: Mutex<Option<(usize, usize)>>,
+    local_window_active: AtomicBool,
+    is_viewport_owner: Arc<AtomicBool>,
+    pending_resize_deadline_ms: AtomicU64,
+    mute_visual_dirty_until_ms: Arc<AtomicU64>,
+    last_seen_owner_resize_ms: Arc<AtomicI64>,
     viewport_scroll_offset: AtomicUsize,
     suppress_pty_replies: Arc<AtomicBool>,
     hosted_ctrl: Mutex<Option<UnixStream>>,
@@ -965,7 +969,11 @@ impl TerminalSession {
     ) -> Result<Arc<Self>> {
         let cols = cols.clamp(20, 400);
         let rows = rows.clamp(6, 200);
-        let conn = pty_host::attach_via_host(hive_home, pty_id, cols, rows)?;
+        // Handshake with the last recorded PTY geometry (when known) so connecting before GPUI's
+        // first layout pass never injects a transient default `(110, 32)` SIGWINCH into live CLIs.
+        let (attach_cols, attach_rows) =
+            pty_host::read_recorded_pty_size(hive_home, pty_id).unwrap_or((cols, rows));
+        let conn = pty_host::attach_via_host(hive_home, pty_id, attach_cols, attach_rows)?;
         Self::from_hosted_connection(
             hive_home.to_path_buf(),
             conn,
@@ -1029,24 +1037,13 @@ impl TerminalSession {
         };
         let term = Arc::new(Mutex::new(Term::new(cfg, &replay_dims, proxy)));
 
-        // Replay prior ANSI output buffer in <2ms before streaming live frames
-        // (with `suppress_pty_replies == true` so historical DSR/DA queries never inject replies
-        // into the live agent prompt, and before turn_tracker starts recording live chunks).
+        // Replay prior ANSI output buffer in <2ms at its exact recorded geometry before streaming
+        // live frames (keeping `term` at `(replay_cols, replay_rows)` until GPUI's first real
+        // measured layout pass commits or adopts the active owner's size).
         if !conn.replay_bytes.is_empty() {
             let mut t = term.lock();
             let mut proc: AnsiProcessor = AnsiProcessor::new();
             proc.advance(&mut *t, &conn.replay_bytes);
-            if (cols, rows) != (replay_cols, replay_rows) {
-                t.resize(GridDimensions {
-                    columns: cols,
-                    screen_lines: rows,
-                });
-            }
-        } else if (cols, rows) != (replay_cols, replay_rows) {
-            term.lock().resize(GridDimensions {
-                columns: cols,
-                screen_lines: rows,
-            });
         }
         suppress_pty_replies.store(false, Ordering::Release);
 
@@ -1068,10 +1065,9 @@ impl TerminalSession {
             cols,
             rows,
         );
-        let init_term_peer_size = init_vp_snap
-            .terminal_peer_cols
-            .zip(init_vp_snap.terminal_peer_rows)
-            .map(|(c, r)| (c as usize, r as usize));
+        let is_viewport_owner = Arc::new(AtomicBool::new(init_vp_snap.is_owner));
+        let mute_visual_dirty_until_ms = Arc::new(AtomicU64::new(0));
+        let last_seen_owner_resize_ms = Arc::new(AtomicI64::new(init_vp_snap.owner_resize_ms));
 
         let sess = Arc::new(Self {
             title: title_arc,
@@ -1088,7 +1084,11 @@ impl TerminalSession {
             last_focus_notify_ms: AtomicU64::new(0),
             local_canvas_size: Mutex::new((cols, rows)),
             local_focused: AtomicBool::new(false),
-            terminal_peer_size: Mutex::new(init_term_peer_size),
+            local_window_active: AtomicBool::new(false),
+            is_viewport_owner: is_viewport_owner.clone(),
+            pending_resize_deadline_ms: AtomicU64::new(0),
+            mute_visual_dirty_until_ms: mute_visual_dirty_until_ms.clone(),
+            last_seen_owner_resize_ms: last_seen_owner_resize_ms.clone(),
             viewport_scroll_offset: AtomicUsize::new(0),
             suppress_pty_replies,
             hosted_ctrl: Mutex::new(Some(ctrl_stream)),
@@ -1102,28 +1102,35 @@ impl TerminalSession {
             last_user_input_ms,
             last_activity_ms: last_activity_ms.clone(),
             inject_lock,
-            last_size: Mutex::new((cols, rows)),
+            last_size: Mutex::new((replay_cols, replay_rows)),
             pending_unsubmitted_pastes: Mutex::new(Vec::new()),
             turn_tracker: turn_tracker.clone(),
         });
 
         // Reader thread pumping live binary frames from `hive-pty-host` into `alacritty_terminal`.
         {
+            let sess_weak = Arc::downgrade(&sess);
             let term = term.clone();
             let dirty_gen = dirty_gen.clone();
             let alive = alive.clone();
             let bridge_stop = bridge_stop.clone();
             let last_activity_ms = last_activity_ms.clone();
             let turn_tracker = turn_tracker.clone();
+            let is_owner_flag = is_viewport_owner.clone();
+            let mute_until = mute_visual_dirty_until_ms.clone();
             let track_agent = is_agent;
             let mut reader_stream = conn.reader_stream;
             std::thread::spawn(move || {
                 let mut processor: AnsiProcessor = AnsiProcessor::new();
                 let mut remote_exited = false;
+                let mut last_vp_mtime: Option<SystemTime> = None;
                 loop {
                     match pty_host::read_frame(&mut reader_stream) {
                         Ok(Some((tag, payload))) if pty_host::is_stdout_frame(tag) => {
                             if !payload.is_empty() {
+                                if let Some(s) = sess_weak.upgrade() {
+                                    s.reconcile_peer_resize_before_stdout(&mut last_vp_mtime);
+                                }
                                 {
                                     let mut t = term.lock();
                                     processor.advance(&mut *t, &payload);
@@ -1133,7 +1140,11 @@ impl TerminalSession {
                                 if track_agent {
                                     turn_tracker.lock().record_output_chunk(&payload, now);
                                 }
-                                dirty_gen.fetch_add(1, Ordering::Release);
+                                let muted = !is_owner_flag.load(Ordering::Acquire)
+                                    && now < mute_until.load(Ordering::Acquire);
+                                if !muted {
+                                    dirty_gen.fetch_add(1, Ordering::Release);
+                                }
                             }
                         }
                         Ok(Some((tag, _))) if pty_host::is_exited_frame(tag) => {
@@ -1361,7 +1372,11 @@ impl TerminalSession {
             last_focus_notify_ms: AtomicU64::new(0),
             local_canvas_size: Mutex::new((cols, rows)),
             local_focused: AtomicBool::new(true),
-            terminal_peer_size: Mutex::new(None),
+            local_window_active: AtomicBool::new(true),
+            is_viewport_owner: Arc::new(AtomicBool::new(true)),
+            pending_resize_deadline_ms: AtomicU64::new(0),
+            mute_visual_dirty_until_ms: Arc::new(AtomicU64::new(0)),
+            last_seen_owner_resize_ms: Arc::new(AtomicI64::new(0)),
             viewport_scroll_offset: AtomicUsize::new(0),
             suppress_pty_replies,
             hosted_ctrl: Mutex::new(None),
@@ -1716,22 +1731,24 @@ impl TerminalSession {
         }
     }
 
-    /// Claims input focus on the shared `hive-pty-host` without ever resizing or sending SIGWINCH
-    /// when an active Terminal client owns the shared PTY geometry, eliminating focus-click flicker.
-    pub fn notify_client_focused(&self) {
-        if !self.is_alive() {
-            return;
-        }
-        self.local_focused.store(true, Ordering::Release);
+    /// Commits Desktop as the authoritative Active-Owner in `~/.hive/pty-viewports.json` BEFORE
+    /// sending `FRAME_RESIZE` so any passive Terminal peer immediately sees `owner_resize_ms` and
+    /// mutes the resulting `SIGWINCH` redraw burst (zero Terminal flicker!), while `agy` / `codex`
+    /// / `claude` cleanly re-wraps across 100% of Desktop's center panel at configured font size.
+    fn commit_owner_viewport_now(
+        &self,
+        cols: usize,
+        rows: usize,
+        window_active: bool,
+    ) -> (usize, usize) {
+        let cols = cols.clamp(20, 400);
+        let rows = rows.clamp(6, 200);
+        self.pending_resize_deadline_ms.store(0, Ordering::Release);
+        self.mute_visual_dirty_until_ms.store(0, Ordering::Release);
+        self.is_viewport_owner.store(true, Ordering::Release);
         self.suppress_pty_replies.store(false, Ordering::Release);
-        let now = now_millis();
-        let prev_ms = self.last_focus_notify_ms.load(Ordering::Relaxed);
-        if prev_ms > 0 && now.saturating_sub(prev_ms) < 350 {
-            return;
-        }
-        self.last_focus_notify_ms.store(now, Ordering::Relaxed);
-        let (canvas_cols, canvas_rows) = *self.local_canvas_size.lock();
-        let (eff_cols, eff_rows, term_peer_active) = if let (Some(home), Some(pid)) =
+
+        let (eff_cols, eff_rows) = if let (Some(home), Some(pid)) =
             (self.host_hive_home.as_deref(), self.pty_id.as_deref())
         {
             let snap = pty_host::sync_client_viewport(
@@ -1739,120 +1756,23 @@ impl TerminalSession {
                 pid,
                 &self.viewport_client_id,
                 std::process::id(),
-                canvas_cols,
-                canvas_rows,
+                cols,
+                rows,
                 Some(true),
+                Some(window_active),
                 false,
             );
-            let next_term = snap
-                .terminal_peer_cols
-                .zip(snap.terminal_peer_rows)
-                .map(|(c, r)| (c as usize, r as usize));
-            *self.terminal_peer_size.lock() = next_term;
+            self.is_viewport_owner.store(snap.is_owner, Ordering::Release);
+            self.last_seen_owner_resize_ms
+                .store(snap.owner_resize_ms, Ordering::Release);
             (
-                snap.eff_cols as usize,
-                snap.eff_rows as usize,
-                next_term.is_some(),
+                (snap.eff_cols as usize).clamp(20, 400),
+                (snap.eff_rows as usize).clamp(6, 200),
             )
         } else {
-            let (c, r) = *self.last_size.lock();
-            (c, r, false)
+            (cols, rows)
         };
-        let eff_changed = {
-            let mut prev = self.last_size.lock();
-            if *prev != (eff_cols, eff_rows) {
-                *prev = (eff_cols, eff_rows);
-                true
-            } else {
-                false
-            }
-        };
-        if eff_changed {
-            self.term.lock().resize(GridDimensions {
-                columns: eff_cols,
-                screen_lines: eff_rows,
-            });
-            self.mark_dirty();
-        }
-        if let Some(ctrl) = self.hosted_ctrl.lock().as_mut() {
-            if !term_peer_active {
-                let _ = pty_host::send_focus_frame(ctrl, eff_cols as u16, eff_rows as u16);
-                if eff_changed || !self.initial_remote_sized.load(Ordering::Acquire) {
-                    let _ = pty_host::send_resize_frame(ctrl, eff_cols as u16, eff_rows as u16);
-                    self.initial_remote_sized.store(true, Ordering::Release);
-                }
-            } else {
-                self.initial_remote_sized.store(true, Ordering::Release);
-            }
-        }
-    }
 
-    #[allow(dead_code)]
-    pub fn resize(&self, cols: usize, rows: usize) {
-        let _ = self.resize_with_focus(cols, rows, true);
-    }
-
-    /// Keeps the internal VTE state machine synced with the shared PTY while completely isolating
-    /// Terminal from Desktop window resizes:
-    /// - When an active Terminal client owns the PTY (`terminal_peer_size == Some((tc, tr))`),
-    ///   Desktop records `(view_cols, view_rows)` in memory, keeps `self.term` at `(tc, tr)`,
-    ///   writes ZERO disk updates during drag, and sends ZERO `FRAME_RESIZE` (0 SIGWINCH, 0 Terminal
-    ///   flicker!). `TerminalCanvasElement` projects `(tc, tr)` onto `(view_cols, view_rows)` live
-    ///   at constant native font size.
-    /// - When no active Terminal client is viewing this PTY, Desktop resizes both `self.term` and
-    ///   `hive-pty-host` natively to `(view_cols, view_rows)`.
-    pub fn resize_with_focus(
-        &self,
-        canvas_cols: usize,
-        canvas_rows: usize,
-        is_focused: bool,
-    ) -> (usize, usize) {
-        let canvas_cols = canvas_cols.clamp(20, 400);
-        let canvas_rows = canvas_rows.clamp(6, 200);
-        let canvas_changed = {
-            let mut prev = self.local_canvas_size.lock();
-            if *prev == (canvas_cols, canvas_rows) {
-                false
-            } else {
-                *prev = (canvas_cols, canvas_rows);
-                true
-            }
-        };
-        let focus_changed = self.local_focused.swap(is_focused, Ordering::AcqRel) != is_focused;
-        let needs_initial_remote = !self.initial_remote_sized.load(Ordering::Acquire);
-        let had_active_term_peer = self.terminal_peer_size.lock().is_some();
-
-        // While an active Terminal peer owns PTY geometry, skip disk churn on pure Desktop drag!
-        let should_sync_disk =
-            (!had_active_term_peer && canvas_changed) || focus_changed || needs_initial_remote;
-        if should_sync_disk && self.host_hive_home.is_some() && self.pty_id.is_some() {
-            if let (Some(home), Some(pid)) =
-                (self.host_hive_home.as_deref(), self.pty_id.as_deref())
-            {
-                let snap = pty_host::sync_client_viewport(
-                    home,
-                    pid,
-                    &self.viewport_client_id,
-                    std::process::id(),
-                    canvas_cols,
-                    canvas_rows,
-                    Some(is_focused),
-                    false,
-                );
-                *self.terminal_peer_size.lock() = snap
-                    .terminal_peer_cols
-                    .zip(snap.terminal_peer_rows)
-                    .map(|(c, r)| (c as usize, r as usize));
-                self.suppress_pty_replies
-                    .store(snap.peer_count > 0 && !is_focused, Ordering::Release);
-            }
-        }
-
-        let term_peer_opt = *self.terminal_peer_size.lock();
-        let (eff_cols, eff_rows) = match term_peer_opt {
-            Some((tc, tr)) => (tc.clamp(20, 400), tr.clamp(6, 200)),
-            None => (canvas_cols, canvas_rows),
-        };
         let eff_changed = {
             let mut prev = self.last_size.lock();
             if *prev == (eff_cols, eff_rows) {
@@ -1862,13 +1782,19 @@ impl TerminalSession {
                 true
             }
         };
-        if !eff_changed && !needs_initial_remote {
-            return (eff_cols, eff_rows);
+        let needs_initial = !self.initial_remote_sized.load(Ordering::Acquire);
+        if eff_changed {
+            self.term.lock().resize(GridDimensions {
+                columns: eff_cols,
+                screen_lines: eff_rows,
+            });
         }
-
         if let Some(ctrl) = self.hosted_ctrl.lock().as_mut() {
-            if term_peer_opt.is_none() {
-                let _ = pty_host::send_resize_frame(ctrl, eff_cols as u16, eff_rows as u16);
+            if self.is_viewport_owner.load(Ordering::Acquire) {
+                let _ = pty_host::send_focus_frame(ctrl, eff_cols as u16, eff_rows as u16);
+                if eff_changed || needs_initial {
+                    let _ = pty_host::send_resize_frame(ctrl, eff_cols as u16, eff_rows as u16);
+                }
             }
             self.initial_remote_sized.store(true, Ordering::Release);
         } else if eff_changed {
@@ -1881,33 +1807,27 @@ impl TerminalSession {
                 });
             }
         }
-        if eff_changed {
-            let dims = GridDimensions {
-                columns: eff_cols,
-                screen_lines: eff_rows,
-            };
-            self.term.lock().resize(dims);
+        if eff_changed || needs_initial {
             self.mark_dirty();
         }
         (eff_cols, eff_rows)
     }
 
-    /// Refreshes peer client viewport state from `~/.hive/pty-viewports.json` (triggered on
-    /// mtime change every 250ms):
-    /// - When Terminal is active (`Some((tc, tr))`), matches Desktop's local `self.term` VTE grid
-    ///   to `(tc, tr)` without sending reverse `FRAME_RESIZE` back to Terminal.
-    /// - When Terminal switches away or detaches (`None`), publishes Desktop's latest in-memory
-    ///   `local_canvas_size` and restores Desktop's native `(cols, rows)` on both VTE and host PTY.
-    pub fn refresh_shared_viewport(&self) -> bool {
-        if !self.is_alive() {
-            return false;
-        }
+    /// Reconciles `~/.hive/pty-viewports.json` right before advancing VTE on live `FRAME_STDOUT`
+    /// (gated on cheap `stat` mtime change) so a Terminal peer's `SIGWINCH` redraw is parsed at
+    /// Terminal's exact `(eff_cols, eff_rows)` and muted for 450ms (zero Desktop flash!).
+    fn reconcile_peer_resize_before_stdout(&self, last_vp_mtime: &mut Option<SystemTime>) {
         let (Some(home), Some(pid)) = (self.host_hive_home.as_deref(), self.pty_id.as_deref())
         else {
-            return false;
+            return;
         };
+        let vp_path = pty_host::viewports_path(home);
+        let cur_mtime = std::fs::metadata(&vp_path).and_then(|m| m.modified()).ok();
+        if cur_mtime == *last_vp_mtime {
+            return;
+        }
+        *last_vp_mtime = cur_mtime;
         let (canvas_cols, canvas_rows) = *self.local_canvas_size.lock();
-        let is_focused = self.local_focused.load(Ordering::Acquire);
         let snap = pty_host::inspect_client_viewport(
             home,
             pid,
@@ -1915,33 +1835,42 @@ impl TerminalSession {
             canvas_cols,
             canvas_rows,
         );
-        let next_term_peer = snap
-            .terminal_peer_cols
-            .zip(snap.terminal_peer_rows)
-            .map(|(c, r)| (c as usize, r as usize));
-        let prev_term_peer = *self.terminal_peer_size.lock();
-        *self.terminal_peer_size.lock() = next_term_peer;
-        self.suppress_pty_replies
-            .store(snap.peer_count > 0 && !is_focused, Ordering::Release);
+        self.apply_peer_viewport_snapshot(snap, false);
+    }
 
-        // Terminal just became inactive/detached: flush Desktop's latest in-memory canvas size to disk.
-        if prev_term_peer.is_some() && next_term_peer.is_none() {
-            let _ = pty_host::sync_client_viewport(
-                home,
-                pid,
-                &self.viewport_client_id,
-                std::process::id(),
-                canvas_cols,
-                canvas_rows,
-                Some(is_focused),
-                false,
-            );
+    fn apply_peer_viewport_snapshot(
+        &self,
+        snap: pty_host::SharedPtyViewportSnapshot,
+        allow_owner_takeover_resize: bool,
+    ) -> bool {
+        let was_owner = self.is_viewport_owner.swap(snap.is_owner, Ordering::AcqRel);
+        self.suppress_pty_replies
+            .store(!snap.is_owner && snap.peer_count > 0, Ordering::Release);
+
+        let now = now_millis();
+        let prev_resize_ms = self
+            .last_seen_owner_resize_ms
+            .swap(snap.owner_resize_ms, Ordering::AcqRel);
+        if !snap.is_owner && snap.owner_resize_ms > 0 {
+            let resize_ms_u64 = snap.owner_resize_ms as u64;
+            if snap.owner_resize_ms != prev_resize_ms || now < resize_ms_u64.saturating_add(450) {
+                self.mute_visual_dirty_until_ms
+                    .store(resize_ms_u64.saturating_add(450), Ordering::Release);
+            }
+        } else if snap.is_owner {
+            self.mute_visual_dirty_until_ms.store(0, Ordering::Release);
         }
 
-        let (eff_cols, eff_rows) = match next_term_peer {
-            Some((tc, tr)) => (tc.clamp(20, 400), tr.clamp(6, 200)),
-            None => (canvas_cols, canvas_rows),
+        let (canvas_cols, canvas_rows) = *self.local_canvas_size.lock();
+        let (eff_cols, eff_rows) = if snap.is_owner {
+            (canvas_cols.clamp(20, 400), canvas_rows.clamp(6, 200))
+        } else {
+            (
+                (snap.eff_cols as usize).clamp(20, 400),
+                (snap.eff_rows as usize).clamp(6, 200),
+            )
         };
+
         let eff_changed = {
             let mut prev = self.last_size.lock();
             if *prev == (eff_cols, eff_rows) {
@@ -1951,23 +1880,257 @@ impl TerminalSession {
                 true
             }
         };
-        if !eff_changed && prev_term_peer == next_term_peer {
-            return false;
-        }
+
         if eff_changed {
-            if next_term_peer.is_none() {
+            self.term.lock().resize(GridDimensions {
+                columns: eff_cols,
+                screen_lines: eff_rows,
+            });
+            if snap.is_owner && allow_owner_takeover_resize {
                 if let Some(ctrl) = self.hosted_ctrl.lock().as_mut() {
                     let _ = pty_host::send_resize_frame(ctrl, eff_cols as u16, eff_rows as u16);
                     self.initial_remote_sized.store(true, Ordering::Release);
                 }
             }
-            self.term.lock().resize(GridDimensions {
-                columns: eff_cols,
-                screen_lines: eff_rows,
-            });
+        } else if snap.is_owner && !was_owner && allow_owner_takeover_resize {
+            // Terminal detached or became inactive: ensure Desktop's latest canvas size is published.
+            let win_active = self.local_window_active.load(Ordering::Acquire);
+            let _ = self.commit_owner_viewport_now(canvas_cols, canvas_rows, win_active);
+            return true;
         }
-        self.mark_dirty();
+
+        let muted = !snap.is_owner && now < self.mute_visual_dirty_until_ms.load(Ordering::Acquire);
+        if eff_changed && !muted {
+            self.mark_dirty();
+            return true;
+        }
+        false
+    }
+
+    /// Claims active ownership immediately when the user clicks, types, or scrolls in Desktop.
+    pub fn notify_client_focused(&self) {
+        if !self.is_alive() {
+            return;
+        }
+        self.local_focused.store(true, Ordering::Release);
+        self.local_window_active.store(true, Ordering::Release);
+        self.suppress_pty_replies.store(false, Ordering::Release);
+        let (canvas_cols, canvas_rows) = *self.local_canvas_size.lock();
+        let already_owner_and_matched = self.is_viewport_owner.load(Ordering::Acquire)
+            && *self.last_size.lock() == (canvas_cols, canvas_rows)
+            && self.initial_remote_sized.load(Ordering::Acquire);
+        let now = now_millis();
+        let prev_ms = self.last_focus_notify_ms.load(Ordering::Relaxed);
+        if already_owner_and_matched && prev_ms > 0 && now.saturating_sub(prev_ms) < 350 {
+            return;
+        }
+        self.last_focus_notify_ms.store(now, Ordering::Relaxed);
+        let _ = self.commit_owner_viewport_now(canvas_cols, canvas_rows, true);
+    }
+
+    /// Called by `WorkspaceApp::render` whenever `window.is_window_active()` transitions:
+    /// - `true`: immediately reclaims Active-Owner geometry for Desktop (`<15ms` full-width reflow);
+    /// - `false`: records `window_active = false` on disk WITHOUT dropping `owner_client_id`.
+    pub fn notify_window_active_changed(&self, window_active: bool) {
+        self.local_window_active
+            .store(window_active, Ordering::Release);
+        if !self.is_alive() || !self.initial_remote_sized.load(Ordering::Acquire) {
+            return;
+        }
+        let (canvas_cols, canvas_rows) = *self.local_canvas_size.lock();
+        if window_active {
+            let _ = self.commit_owner_viewport_now(canvas_cols, canvas_rows, true);
+        } else if let (Some(home), Some(pid)) =
+            (self.host_hive_home.as_deref(), self.pty_id.as_deref())
+        {
+            let _ = pty_host::sync_client_viewport(
+                home,
+                pid,
+                &self.viewport_client_id,
+                std::process::id(),
+                canvas_cols,
+                canvas_rows,
+                None,
+                Some(false),
+                false,
+            );
+        }
+    }
+
+    /// Invoked by `TerminalView`'s 16ms `poll_task`: commits a single clean debounced
+    /// `FRAME_RESIZE` 110ms after Desktop window / sidebar drag settles.
+    pub fn flush_settled_resize_if_due(&self) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
+        let deadline = self.pending_resize_deadline_ms.load(Ordering::Acquire);
+        if deadline == 0 || now_millis() < deadline {
+            return false;
+        }
+        if self
+            .pending_resize_deadline_ms
+            .compare_exchange(deadline, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let (cols, rows) = *self.local_canvas_size.lock();
+        let win_active = self.local_window_active.load(Ordering::Acquire);
+        let _ = self.commit_owner_viewport_now(cols, rows, win_active);
         true
+    }
+
+    #[allow(dead_code)]
+    pub fn resize(&self, cols: usize, rows: usize) {
+        let _ = self.resize_with_window_state(cols, rows, true, true);
+    }
+
+    /// Tracks Desktop's live canvas `(canvas_cols, canvas_rows)` at constant configured font size:
+    /// - Initial layout while foreground (`window_active`) or solo: commits immediately at 0ms.
+    /// - Window re-activation (`false -> true`): immediately reclaims Active-Owner at full width.
+    /// - Live window/splitter drag (`canvas_changed`): projects locally at 60fps with ZERO
+    ///   `FRAME_RESIZE` during drag, then commits ONE debounced resize 110ms after drag settles.
+    pub fn resize_with_window_state(
+        &self,
+        canvas_cols: usize,
+        canvas_rows: usize,
+        pane_focused: bool,
+        window_active: bool,
+    ) -> (usize, usize) {
+        let canvas_cols = canvas_cols.clamp(20, 400);
+        let canvas_rows = canvas_rows.clamp(6, 200);
+        let canvas_changed = {
+            let mut prev = self.local_canvas_size.lock();
+            if *prev == (canvas_cols, canvas_rows) {
+                false
+            } else {
+                *prev = (canvas_cols, canvas_rows);
+                true
+            }
+        };
+        self.local_focused.store(pane_focused, Ordering::Release);
+        let prev_win_active = self
+            .local_window_active
+            .swap(window_active, Ordering::AcqRel);
+        let window_became_active = window_active && !prev_win_active;
+        let window_lost_active = !window_active && prev_win_active;
+        let needs_initial = !self.initial_remote_sized.load(Ordering::Acquire);
+
+        // Local unhosted PTY (no `hive-pty-host`): resize directly with zero cross-process state.
+        if self.host_hive_home.is_none() || self.pty_id.is_none() {
+            let eff_changed = {
+                let mut prev = self.last_size.lock();
+                if *prev == (canvas_cols, canvas_rows) {
+                    false
+                } else {
+                    *prev = (canvas_cols, canvas_rows);
+                    true
+                }
+            };
+            self.initial_remote_sized.store(true, Ordering::Release);
+            if eff_changed {
+                if let Some(master) = self.pty_master.lock().as_ref() {
+                    let _ = master.resize(PtySize {
+                        rows: canvas_rows as u16,
+                        cols: canvas_cols as u16,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    });
+                }
+                self.term.lock().resize(GridDimensions {
+                    columns: canvas_cols,
+                    screen_lines: canvas_rows,
+                });
+                self.mark_dirty();
+            }
+            return (canvas_cols, canvas_rows);
+        }
+
+        if needs_initial {
+            let (Some(home), Some(pid)) =
+                (self.host_hive_home.as_deref(), self.pty_id.as_deref())
+            else {
+                return (canvas_cols, canvas_rows);
+            };
+            let snap = pty_host::inspect_client_viewport(
+                home,
+                pid,
+                &self.viewport_client_id,
+                canvas_cols,
+                canvas_rows,
+            );
+            if window_active || snap.peer_count == 0 || snap.is_owner {
+                return self.commit_owner_viewport_now(canvas_cols, canvas_rows, window_active);
+            }
+            // Launched in background while an active Terminal peer owns the PTY: register passively.
+            let passive_snap = pty_host::sync_client_viewport(
+                home,
+                pid,
+                &self.viewport_client_id,
+                std::process::id(),
+                canvas_cols,
+                canvas_rows,
+                None,
+                Some(false),
+                false,
+            );
+            self.initial_remote_sized.store(true, Ordering::Release);
+            let _ = self.apply_peer_viewport_snapshot(passive_snap, false);
+            return *self.last_size.lock();
+        }
+
+        if window_became_active {
+            return self.commit_owner_viewport_now(canvas_cols, canvas_rows, true);
+        }
+
+        if window_lost_active {
+            if let (Some(home), Some(pid)) =
+                (self.host_hive_home.as_deref(), self.pty_id.as_deref())
+            {
+                let _ = pty_host::sync_client_viewport(
+                    home,
+                    pid,
+                    &self.viewport_client_id,
+                    std::process::id(),
+                    canvas_cols,
+                    canvas_rows,
+                    None,
+                    Some(false),
+                    false,
+                );
+            }
+        }
+
+        if canvas_changed {
+            // Debounce drag resizes by 110ms so Desktop projects smoothly at 60fps during drag
+            // and emits ONE clean settled `FRAME_RESIZE` when the user releases/pauses.
+            self.pending_resize_deadline_ms
+                .store(now_millis().saturating_add(110), Ordering::Release);
+        }
+
+        *self.last_size.lock()
+    }
+
+    /// Refreshes peer client viewport state from `~/.hive/pty-viewports.json` (triggered on
+    /// mtime change every 250ms): aligns Desktop's VTE grid to Terminal's `(eff_cols, eff_rows)`
+    /// while Terminal owns the PTY, and smoothly reclaims Desktop's size if Terminal detaches.
+    pub fn refresh_shared_viewport(&self) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
+        let (Some(home), Some(pid)) = (self.host_hive_home.as_deref(), self.pty_id.as_deref())
+        else {
+            return false;
+        };
+        let (canvas_cols, canvas_rows) = *self.local_canvas_size.lock();
+        let snap = pty_host::inspect_client_viewport(
+            home,
+            pid,
+            &self.viewport_client_id,
+            canvas_cols,
+            canvas_rows,
+        );
+        self.apply_peer_viewport_snapshot(snap, true)
     }
 
     pub fn should_forward_mouse(&self) -> bool {

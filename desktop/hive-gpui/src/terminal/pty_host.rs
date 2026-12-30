@@ -350,6 +350,8 @@ pub struct SharedPtyClientViewport {
     #[serde(default)]
     pub focused: bool,
     #[serde(default)]
+    pub window_active: bool,
+    #[serde(default)]
     pub inactive: bool,
     #[serde(default)]
     pub updated_at_ms: i64,
@@ -362,6 +364,10 @@ pub struct SharedPtyViewportRecord {
     #[serde(default)]
     pub pty_rows: u16,
     #[serde(default)]
+    pub owner_client_id: String,
+    #[serde(default)]
+    pub owner_resize_ms: i64,
+    #[serde(default)]
     pub clients: Vec<SharedPtyClientViewport>,
 }
 
@@ -373,16 +379,16 @@ struct SharedPtyViewportFile {
     ptys: HashMap<String, SharedPtyViewportRecord>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SharedPtyViewportSnapshot {
     pub eff_cols: u16,
     pub eff_rows: u16,
     pub recorded_pty_cols: u16,
     pub recorded_pty_rows: u16,
-    pub terminal_peer_cols: Option<u16>,
-    pub terminal_peer_rows: Option<u16>,
-    pub peer_min_cols: Option<u16>,
-    pub peer_min_rows: Option<u16>,
+    pub owner_client_id: String,
+    pub owner_resize_ms: i64,
+    pub is_owner: bool,
+    pub any_desktop_window_active: bool,
     pub peer_count: usize,
     pub has_focused_peer: bool,
 }
@@ -430,6 +436,7 @@ fn write_viewports_locked(hive_home: &Path, data: &SharedPtyViewportFile) {
 
 fn prune_dead_viewport_clients(file: &mut SharedPtyViewportFile) -> bool {
     let mut changed = false;
+    let now_ms = now_unix_millis();
     for rec in file.ptys.values_mut() {
         let before = rec.clients.len();
         rec.clients.retain(|c| {
@@ -440,25 +447,35 @@ fn prune_dead_viewport_clients(file: &mut SharedPtyViewportFile) -> bool {
         });
         if rec.clients.len() != before {
             changed = true;
-            if let Some((mc, mr)) = compute_effective_viewport_size(&rec.clients) {
-                rec.pty_cols = mc;
-                rec.pty_rows = mr;
+            if let Some((owner_id, eff_c, eff_r)) = compute_effective_viewport_owner(rec) {
+                rec.owner_client_id = owner_id;
+                if rec.pty_cols != eff_c || rec.pty_rows != eff_r {
+                    rec.pty_cols = eff_c;
+                    rec.pty_rows = eff_r;
+                    rec.owner_resize_ms = now_ms;
+                }
+            } else {
+                rec.owner_client_id.clear();
             }
         }
     }
     changed
 }
 
-/// Computes the authoritative `(eff_cols, eff_rows)` for a shared PTY:
-/// - Active visible `terminal:*` clients dictate BOTH `eff_cols` and `eff_rows` (min across active
-///   terminals) so resizing Desktop windows sends zero SIGWINCH and never causes Terminal flicker
-///   or blank margins, while Desktop parses on the exact PTY grid and reflows display rows live at
-///   constant native font size.
-/// - When no active `terminal:*` client is viewing the PTY, active Desktop clients dictate both.
-fn compute_effective_viewport_size(clients: &[SharedPtyClientViewport]) -> Option<(u16, u16)> {
-    let valid: Vec<&SharedPtyClientViewport> = clients
+/// Computes the authoritative `(owner_client_id, eff_cols, eff_rows)` for a shared PTY using
+/// Active-Owner Authority:
+/// 1. Existing `owner_client_id` if still live and visible (`!inactive`);
+/// 2. Focused active client (most recently updated);
+/// 3. OS-foreground `window_active` client (most recently updated);
+/// 4. Most recently updated active client.
+/// Whichever app the user is actively interacting with or resizing owns the PTY geometry so TUI
+/// CLIs (`agy` / `codex` / `claude`) wrap paragraphs and status bars across 100% of that window,
+/// while passive peers mirror without resize flicker.
+fn compute_effective_viewport_owner(rec: &SharedPtyViewportRecord) -> Option<(String, u16, u16)> {
+    let valid: Vec<&SharedPtyClientViewport> = rec
+        .clients
         .iter()
-        .filter(|c| c.cols >= 20 && c.rows >= 6)
+        .filter(|c| !c.client_id.trim().is_empty() && c.cols >= 20 && c.rows >= 6)
         .collect();
     if valid.is_empty() {
         return None;
@@ -467,21 +484,29 @@ fn compute_effective_viewport_size(clients: &[SharedPtyClientViewport]) -> Optio
         valid.iter().copied().filter(|c| !c.inactive).collect();
     let pool = if active.is_empty() { &valid } else { &active };
 
-    let mut term_min_c: Option<u16> = None;
-    let mut term_min_r: Option<u16> = None;
-    let mut all_min_c: Option<u16> = None;
-    let mut all_min_r: Option<u16> = None;
-    for c in pool {
-        all_min_c = Some(all_min_c.map_or(c.cols, |prev| prev.min(c.cols)));
-        all_min_r = Some(all_min_r.map_or(c.rows, |prev| prev.min(c.rows)));
-        if c.client_id.starts_with("terminal:") {
-            term_min_c = Some(term_min_c.map_or(c.cols, |prev| prev.min(c.cols)));
-            term_min_r = Some(term_min_r.map_or(c.rows, |prev| prev.min(c.rows)));
+    let cur_owner = rec.owner_client_id.trim();
+    if !cur_owner.is_empty() {
+        if let Some(found) = pool.iter().find(|c| c.client_id == cur_owner) {
+            return Some((found.client_id.clone(), found.cols, found.rows));
         }
     }
-    let eff_c = term_min_c.or(all_min_c)?;
-    let eff_r = term_min_r.or(all_min_r)?;
-    Some((eff_c, eff_r))
+    if let Some(best) = pool
+        .iter()
+        .filter(|c| c.focused)
+        .max_by_key(|c| c.updated_at_ms)
+    {
+        return Some((best.client_id.clone(), best.cols, best.rows));
+    }
+    if let Some(best) = pool
+        .iter()
+        .filter(|c| c.window_active)
+        .max_by_key(|c| c.updated_at_ms)
+    {
+        return Some((best.client_id.clone(), best.cols, best.rows));
+    }
+    pool.iter()
+        .max_by_key(|c| c.updated_at_ms)
+        .map(|c| (c.client_id.clone(), c.cols, c.rows))
 }
 
 fn summarize_viewport_for_client(
@@ -491,13 +516,13 @@ fn summarize_viewport_for_client(
     fallback_rows: u16,
     recorded_before: (u16, u16),
 ) -> SharedPtyViewportSnapshot {
-    let mut term_peer_c: Option<u16> = None;
-    let mut term_peer_r: Option<u16> = None;
-    let mut peer_min_c: Option<u16> = None;
-    let mut peer_min_r: Option<u16> = None;
     let mut peer_count = 0usize;
     let mut has_focused_peer = false;
+    let mut any_desktop_window_active = false;
     for c in &rec.clients {
+        if !c.inactive && c.client_id.starts_with("desktop:") && c.window_active {
+            any_desktop_window_active = true;
+        }
         if c.client_id == client_id || c.inactive {
             continue;
         }
@@ -505,33 +530,19 @@ fn summarize_viewport_for_client(
         if c.focused {
             has_focused_peer = true;
         }
-        if c.cols >= 20 && c.rows >= 6 {
-            peer_min_c = Some(peer_min_c.map_or(c.cols, |prev| prev.min(c.cols)));
-            peer_min_r = Some(peer_min_r.map_or(c.rows, |prev| prev.min(c.rows)));
-            if c.client_id.starts_with("terminal:") {
-                term_peer_c = Some(term_peer_c.map_or(c.cols, |prev| prev.min(c.cols)));
-                term_peer_r = Some(term_peer_r.map_or(c.rows, |prev| prev.min(c.rows)));
-            }
-        }
     }
-    let (eff_cols, eff_rows) = compute_effective_viewport_size(&rec.clients).unwrap_or_else(|| {
-        let ec = term_peer_c.unwrap_or_else(|| {
-            peer_min_c.map_or(fallback_cols, |pc| fallback_cols.min(pc))
-        });
-        let er = term_peer_r.unwrap_or_else(|| {
-            peer_min_r.map_or(fallback_rows, |pr| fallback_rows.min(pr))
-        });
-        (ec, er)
-    });
+    let (owner_client_id, eff_cols, eff_rows) = compute_effective_viewport_owner(rec)
+        .unwrap_or_else(|| (client_id.to_string(), fallback_cols, fallback_rows));
+    let is_owner = owner_client_id.is_empty() || owner_client_id == client_id;
     SharedPtyViewportSnapshot {
         eff_cols,
         eff_rows,
         recorded_pty_cols: recorded_before.0,
         recorded_pty_rows: recorded_before.1,
-        terminal_peer_cols: term_peer_c,
-        terminal_peer_rows: term_peer_r,
-        peer_min_cols: peer_min_c,
-        peer_min_rows: peer_min_r,
+        owner_client_id,
+        owner_resize_ms: rec.owner_resize_ms,
+        is_owner,
+        any_desktop_window_active,
         peer_count,
         has_focused_peer,
     }
@@ -553,11 +564,13 @@ pub fn read_recorded_pty_size(hive_home: &Path, pty_id: &str) -> Option<(usize, 
     if rec.pty_cols >= 20 && rec.pty_rows >= 6 {
         return Some((rec.pty_cols as usize, rec.pty_rows as usize));
     }
-    compute_effective_viewport_size(&rec.clients).map(|(c, r)| (c as usize, r as usize))
+    compute_effective_viewport_owner(rec).map(|(_, c, r)| (c as usize, r as usize))
 }
 
 /// Synchronizes a live attached client's physical viewport into `~/.hive/pty-viewports.json`
-/// and computes the authoritative `(eff_cols, eff_rows)` across all active live clients.
+/// and computes the authoritative Active-Owner `(eff_cols, eff_rows)` and `owner_resize_ms`.
+/// Callers MUST invoke this BEFORE sending `FRAME_RESIZE` so passive peers observe the updated
+/// `owner_resize_ms` before any `SIGWINCH` redraw bytes arrive.
 #[allow(clippy::too_many_arguments)]
 pub fn sync_client_viewport(
     hive_home: &Path,
@@ -566,7 +579,8 @@ pub fn sync_client_viewport(
     pid: u32,
     phys_cols: usize,
     phys_rows: usize,
-    claim_focus: Option<bool>,
+    claim_owner: Option<bool>,
+    window_active: Option<bool>,
     inactive: bool,
 ) -> SharedPtyViewportSnapshot {
     let cols_u16 = phys_cols.clamp(20, 400) as u16;
@@ -577,6 +591,8 @@ pub fn sync_client_viewport(
         return SharedPtyViewportSnapshot {
             eff_cols: cols_u16,
             eff_rows: rows_u16,
+            owner_client_id: clean_client.to_string(),
+            is_owner: true,
             ..SharedPtyViewportSnapshot::default()
         };
     }
@@ -584,37 +600,56 @@ pub fn sync_client_viewport(
     let _guard = VIEWPORTS_FILE_LOCK.lock();
     let mut file = read_viewports_raw_locked(hive_home);
     let mut changed = prune_dead_viewport_clients(&mut file);
+    let now_ms = now_unix_millis();
 
     let rec = file.ptys.entry(clean_pty.to_string()).or_default();
     let recorded_before = (rec.pty_cols, rec.pty_rows);
 
-    if claim_focus == Some(true) && !inactive {
+    if claim_owner == Some(true) && !inactive {
+        if rec.owner_client_id != clean_client {
+            rec.owner_client_id = clean_client.to_string();
+            changed = true;
+        }
         for other in &mut rec.clients {
             if other.client_id != clean_client && other.focused {
                 other.focused = false;
                 changed = true;
             }
         }
+    } else if inactive && rec.owner_client_id == clean_client {
+        rec.owner_client_id.clear();
+        changed = true;
     }
 
     if let Some(existing) = rec.clients.iter_mut().find(|c| c.client_id == clean_client) {
         let next_focused = if inactive {
             false
+        } else if claim_owner == Some(true) {
+            true
+        } else if claim_owner == Some(false) {
+            false
         } else {
-            claim_focus.unwrap_or(existing.focused)
+            existing.focused
+        };
+        let next_win_active = if inactive {
+            false
+        } else {
+            window_active.unwrap_or(existing.window_active)
         };
         if existing.pid != pid
             || existing.cols != cols_u16
             || existing.rows != rows_u16
             || existing.focused != next_focused
+            || existing.window_active != next_win_active
             || existing.inactive != inactive
         {
             existing.pid = pid;
             existing.cols = cols_u16;
             existing.rows = rows_u16;
             existing.focused = next_focused;
+            existing.window_active = next_win_active;
             existing.inactive = inactive;
-            existing.updated_at_ms = now_unix_millis();
+            existing.updated_at_ms = now_ms;
             changed = true;
         }
     } else {
@@ -623,17 +658,23 @@ pub fn sync_client_viewport(
             pid,
             cols: cols_u16,
             rows: rows_u16,
-            focused: !inactive && claim_focus.unwrap_or(false),
+            focused: !inactive && claim_owner == Some(true),
+            window_active: !inactive && window_active.unwrap_or(false),
             inactive,
-            updated_at_ms: now_unix_millis(),
+            updated_at_ms: now_ms,
         });
         changed = true;
     }
 
-    if let Some((eff_c, eff_r)) = compute_effective_viewport_size(&rec.clients) {
+    if let Some((eff_owner, eff_c, eff_r)) = compute_effective_viewport_owner(rec) {
+        if rec.owner_client_id != eff_owner {
+            rec.owner_client_id = eff_owner;
+            changed = true;
+        }
         if rec.pty_cols != eff_c || rec.pty_rows != eff_r {
             rec.pty_cols = eff_c;
             rec.pty_rows = eff_r;
+            rec.owner_resize_ms = now_ms;
             changed = true;
         }
     }
@@ -662,6 +703,8 @@ pub fn inspect_client_viewport(
         return SharedPtyViewportSnapshot {
             eff_cols: cols_u16,
             eff_rows: rows_u16,
+            owner_client_id: client_id.trim().to_string(),
+            is_owner: true,
             ..SharedPtyViewportSnapshot::default()
         };
     }
@@ -680,6 +723,8 @@ pub fn inspect_client_viewport(
         SharedPtyViewportSnapshot {
             eff_cols: cols_u16,
             eff_rows: rows_u16,
+            owner_client_id: client_id.trim().to_string(),
+            is_owner: true,
             ..SharedPtyViewportSnapshot::default()
         }
     };
@@ -690,7 +735,7 @@ pub fn inspect_client_viewport(
 }
 
 /// Removes a detaching/exiting client from `~/.hive/pty-viewports.json` and recomputes
-/// `pty_cols / pty_rows` for any remaining clients (preserving last recorded geometry when empty).
+/// `owner_client_id` / `pty_cols` / `pty_rows` for any remaining clients.
 pub fn unregister_client_viewport(hive_home: &Path, pty_id: &str, client_id: &str) {
     let clean_pty = pty_id.trim();
     let clean_client = client_id.trim();
@@ -700,14 +745,22 @@ pub fn unregister_client_viewport(hive_home: &Path, pty_id: &str, client_id: &st
     let _guard = VIEWPORTS_FILE_LOCK.lock();
     let mut file = read_viewports_raw_locked(hive_home);
     let mut changed = prune_dead_viewport_clients(&mut file);
+    let now_ms = now_unix_millis();
     if let Some(rec) = file.ptys.get_mut(clean_pty) {
         let before = rec.clients.len();
         rec.clients.retain(|c| c.client_id != clean_client);
         if rec.clients.len() != before {
             changed = true;
-            if let Some((eff_c, eff_r)) = compute_effective_viewport_size(&rec.clients) {
-                rec.pty_cols = eff_c;
-                rec.pty_rows = eff_r;
+            if rec.owner_client_id == clean_client {
+                rec.owner_client_id.clear();
+            }
+            if let Some((eff_owner, eff_c, eff_r)) = compute_effective_viewport_owner(rec) {
+                rec.owner_client_id = eff_owner;
+                if rec.pty_cols != eff_c || rec.pty_rows != eff_r {
+                    rec.pty_cols = eff_c;
+                    rec.pty_rows = eff_r;
+                    rec.owner_resize_ms = now_ms;
+                }
             }
         }
     }
@@ -895,36 +948,20 @@ impl HostedPty {
         }
     }
 
-    fn recompute_min_subscriber_size(&self) -> Option<(u16, u16)> {
-        let sizes = self.subscriber_sizes.lock();
-        let mut min_c: Option<u16> = None;
-        let mut min_r: Option<u16> = None;
-        for &(c, r) in sizes.values() {
-            if c >= 20 && r >= 6 {
-                min_c = Some(min_c.map_or(c, |prev| prev.min(c)));
-                min_r = Some(min_r.map_or(r, |prev| prev.min(r)));
-            }
-        }
-        min_c.zip(min_r)
-    }
-
-    /// Implements `Smallest-Attached Envelope` (mirroring `tmux window-size smallest`):
-    /// tracks every subscriber's viewport size and keeps the underlying PTY locked to
-    /// `(min_cols, min_rows)` across all live subscribers so no narrower VTE ever wraps
-    /// ANSI relative cursor-up sequences into duplicate lines.
+    /// Implements Active-Owner Authority for v2 `hive-pty-host`: tracks every subscriber's size
+    /// and applies `master.resize` for the active/claiming subscriber (or sole subscriber) so the
+    /// active app always gets 100% full-width TUI formatting without being clamped by background
+    /// peers.
     fn resize_from_subscriber(&self, sub_id: u64, cols: u16, rows: u16, claim_focus: bool) {
         let cols = cols.clamp(20, 400);
         let rows = rows.clamp(6, 200);
         self.subscriber_sizes.lock().insert(sub_id, (cols, rows));
-        if claim_focus {
+        let active = self.active_sub_id.load(Ordering::Acquire);
+        let sub_count = self.subscribers.lock().len();
+        if claim_focus || active == 0 || active == sub_id || sub_count <= 1 {
             self.active_sub_id.store(sub_id, Ordering::Release);
-        } else if self.active_sub_id.load(Ordering::Acquire) == 0 {
-            self.active_sub_id.store(sub_id, Ordering::Release);
+            self.apply_resize_now(cols, rows, false);
         }
-        let (eff_cols, eff_rows) = self
-            .recompute_min_subscriber_size()
-            .unwrap_or((cols, rows));
-        self.apply_resize_now(eff_cols, eff_rows, false);
     }
 
     fn write_stdin_from_subscriber(&self, sub_id: u64, bytes: &[u8]) {
@@ -948,11 +985,14 @@ impl HostedPty {
         };
         self.subscriber_sizes.lock().remove(&sub_id);
         if self.active_sub_id.load(Ordering::Acquire) == sub_id {
-            self.active_sub_id
-                .store(remaining_next.unwrap_or(0), Ordering::Release);
-        }
-        if let Some((eff_cols, eff_rows)) = self.recompute_min_subscriber_size() {
-            self.apply_resize_now(eff_cols, eff_rows, false);
+            if let Some(next_id) = remaining_next {
+                self.active_sub_id.store(next_id, Ordering::Release);
+                if let Some(&(cols, rows)) = self.subscriber_sizes.lock().get(&next_id) {
+                    self.apply_resize_now(cols, rows, false);
+                }
+            } else {
+                self.active_sub_id.store(0, Ordering::Release);
+            }
         }
     }
 }
@@ -1319,7 +1359,8 @@ fn attach_subscriber_to_entry(
     }
     let _ = write_stream.flush();
     if alive {
-        entry.resize_from_subscriber(sub_id, cols, rows, true);
+        let claim_on_attach = !attached_existing || entry.active_sub_id.load(Ordering::Acquire) == 0;
+        entry.resize_from_subscriber(sub_id, cols, rows, claim_on_attach);
         pump_client_control_frames(state, &entry, sub_id, reader);
     } else {
         state.remove_entry_indexes(&entry.pty_id, &entry.logical_key);
@@ -2097,58 +2138,142 @@ mod tests {
     }
 
     #[test]
-    fn test_shared_viewport_smallest_geometry_and_unregister_restore() {
+    fn test_shared_viewport_active_owner_authority_and_resize_timestamps() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         let my_pid = std::process::id();
 
-        // 1. Desktop scaled small (76x39) alone -> uses Desktop's native 76x39
-        let s1 = sync_client_viewport(home, "pty_1", "desktop:1", my_pid, 76, 39, Some(true), false);
-        assert_eq!((s1.eff_cols, s1.eff_rows), (76, 39));
-        assert_eq!(s1.terminal_peer_cols, None);
-        assert_eq!(s1.peer_count, 0);
+        // 1. Desktop (138x42) active foreground window claims ownership -> full 138x42
+        let s1 = sync_client_viewport(
+            home,
+            "pty_1",
+            "desktop:1",
+            my_pid,
+            138,
+            42,
+            Some(true),
+            Some(true),
+            false,
+        );
+        assert_eq!((s1.eff_cols, s1.eff_rows), (138, 42));
+        assert!(s1.is_owner);
+        assert_eq!(s1.owner_client_id, "desktop:1");
+        assert!(s1.owner_resize_ms > 0);
+        assert!(s1.any_desktop_window_active);
+        let ts1 = s1.owner_resize_ms;
 
-        // 2. Active Terminal (129x59) joins -> Terminal dictates full 129x59 (BOTH width AND height!)
-        let s2 =
-            sync_client_viewport(home, "pty_1", "terminal:2", my_pid, 129, 59, Some(true), false);
-        assert_eq!((s2.eff_cols, s2.eff_rows), (129, 59));
+        // 2. Background Terminal (103x28) attaches passively (claim_owner=None) -> Desktop stays Owner at 138x42!
+        let s2 = sync_client_viewport(
+            home,
+            "pty_1",
+            "terminal:2",
+            my_pid,
+            103,
+            28,
+            None,
+            Some(false),
+            false,
+        );
+        assert_eq!((s2.eff_cols, s2.eff_rows), (138, 42));
+        assert!(!s2.is_owner);
+        assert_eq!(s2.owner_client_id, "desktop:1");
+        assert!(s2.any_desktop_window_active);
         assert_eq!(s2.peer_count, 1);
-        assert_eq!(read_recorded_pty_size(home, "pty_1"), Some((129, 59)));
+        assert_eq!(s2.owner_resize_ms, ts1);
 
-        // Desktop inspects -> sees terminal_peer_cols == Some(129) & terminal_peer_rows == Some(59)!
-        let sd = inspect_client_viewport(home, "pty_1", "desktop:1", 76, 39);
-        assert_eq!((sd.eff_cols, sd.eff_rows), (129, 59));
-        assert_eq!(sd.terminal_peer_cols, Some(129));
-        assert_eq!(sd.terminal_peer_rows, Some(59));
+        // 3. Desktop resizes wider (152x46) -> Desktop keeps full 152x46 and updates owner_resize_ms!
+        let s3 = sync_client_viewport(
+            home,
+            "pty_1",
+            "desktop:1",
+            my_pid,
+            152,
+            46,
+            Some(true),
+            Some(true),
+            false,
+        );
+        assert_eq!((s3.eff_cols, s3.eff_rows), (152, 46));
+        assert!(s3.is_owner);
+        assert!(s3.owner_resize_ms >= ts1);
+        assert_eq!(read_recorded_pty_size(home, "pty_1"), Some((152, 46)));
 
-        // 3. Desktop expands wider (150x48) while Terminal shrinks height (129x40) -> 129x40
-        let _ = sync_client_viewport(home, "pty_1", "terminal:2", my_pid, 129, 40, None, false);
-        let s3 =
-            sync_client_viewport(home, "pty_1", "desktop:1", my_pid, 150, 48, Some(true), false);
-        assert_eq!((s3.eff_cols, s3.eff_rows), (129, 40));
-        assert_eq!(s3.terminal_peer_cols, Some(129));
-        assert_eq!(s3.terminal_peer_rows, Some(40));
+        // 4. Desktop loses OS window focus (e.g. user switched to Chrome) without Terminal claiming ->
+        //    Desktop STILL stays Owner at 152x46 (no unsolicited jump to Terminal's 103x28!).
+        let s4 = sync_client_viewport(
+            home,
+            "pty_1",
+            "desktop:1",
+            my_pid,
+            152,
+            46,
+            None,
+            Some(false),
+            false,
+        );
+        assert_eq!((s4.eff_cols, s4.eff_rows), (152, 46));
+        assert!(s4.is_owner);
+        assert!(!s4.any_desktop_window_active);
 
-        // 4. Dead PID client is automatically pruned and never constrains live clients
-        let _ = sync_client_viewport(home, "pty_1", "terminal:dead", 999_999, 40, 12, None, false);
-        let s4 = inspect_client_viewport(home, "pty_1", "desktop:1", 150, 48);
-        assert_eq!((s4.eff_cols, s4.eff_rows), (129, 40));
-        assert_eq!(s4.terminal_peer_cols, Some(129));
-        assert_eq!(s4.terminal_peer_rows, Some(40));
-        assert_eq!(s4.peer_count, 1);
+        // 5. User switches to Terminal -> Terminal explicitly claims ownership -> full 103x28!
+        let s5 = sync_client_viewport(
+            home,
+            "pty_1",
+            "terminal:2",
+            my_pid,
+            103,
+            28,
+            Some(true),
+            Some(true),
+            false,
+        );
+        assert_eq!((s5.eff_cols, s5.eff_rows), (103, 28));
+        assert!(s5.is_owner);
+        assert_eq!(s5.owner_client_id, "terminal:2");
 
-        // 5. Terminal becomes inactive (switched to another pane / detached tmux) -> Desktop restores 150x48!
-        let _ = sync_client_viewport(home, "pty_1", "terminal:2", my_pid, 129, 40, None, true);
-        let s5 = inspect_client_viewport(home, "pty_1", "desktop:1", 150, 48);
-        assert_eq!((s5.eff_cols, s5.eff_rows), (150, 48));
-        assert_eq!(s5.terminal_peer_cols, None);
-        assert_eq!(s5.terminal_peer_rows, None);
-        assert_eq!(s5.peer_count, 0);
-        assert_eq!(read_recorded_pty_size(home, "pty_1"), Some((150, 48)));
+        // Desktop inspects -> sees Terminal is Owner (103x28)
+        let sd = inspect_client_viewport(home, "pty_1", "desktop:1", 152, 46);
+        assert_eq!((sd.eff_cols, sd.eff_rows), (103, 28));
+        assert!(!sd.is_owner);
+        assert_eq!(sd.owner_client_id, "terminal:2");
 
-        // 6. Terminal unregisters & Desktop detaches -> last recorded 150x48 preserved for replay!
+        // 6. Dead PID client is automatically pruned and never hijacks live clients
+        let _ = sync_client_viewport(
+            home,
+            "pty_1",
+            "terminal:dead",
+            999_999,
+            40,
+            12,
+            Some(true),
+            Some(true),
+            false,
+        );
+        let s6 = inspect_client_viewport(home, "pty_1", "desktop:1", 152, 46);
+        assert_eq!((s6.eff_cols, s6.eff_rows), (103, 28));
+        assert_eq!(s6.owner_client_id, "terminal:2");
+        assert_eq!(s6.peer_count, 1);
+
+        // 7. Terminal becomes inactive -> Desktop immediately reclaims 152x46!
+        let _ = sync_client_viewport(
+            home,
+            "pty_1",
+            "terminal:2",
+            my_pid,
+            103,
+            28,
+            None,
+            Some(false),
+            true,
+        );
+        let s7 = inspect_client_viewport(home, "pty_1", "desktop:1", 152, 46);
+        assert_eq!((s7.eff_cols, s7.eff_rows), (152, 46));
+        assert!(s7.is_owner);
+        assert_eq!(read_recorded_pty_size(home, "pty_1"), Some((152, 46)));
+
+        // 8. Both detach -> last recorded 152x46 preserved for replay!
         unregister_client_viewport(home, "pty_1", "terminal:2");
         unregister_client_viewport(home, "pty_1", "desktop:1");
-        assert_eq!(read_recorded_pty_size(home, "pty_1"), Some((150, 48)));
+        assert_eq!(read_recorded_pty_size(home, "pty_1"), Some((152, 46)));
     }
 }
