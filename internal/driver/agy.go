@@ -60,6 +60,16 @@ func (d *AgyDriver) BuildArgs(req TurnRequest) []string {
 	if strings.TrimSpace(req.Member.Model) != "" {
 		args = append(args, "--model", strings.TrimSpace(req.Member.Model))
 	}
+	wdNorm := strings.TrimRight(strings.TrimSpace(req.WorkDir), "/")
+	seenDirs := map[string]bool{}
+	for _, d := range req.ExtraDirs {
+		dt := strings.TrimRight(strings.TrimSpace(d), "/")
+		if dt == "" || dt == wdNorm || seenDirs[dt] {
+			continue
+		}
+		seenDirs[dt] = true
+		args = append(args, "--add-dir", dt)
+	}
 	prompt := req.Prompt
 	if strings.TrimSpace(prompt) == "" {
 		prompt = " "

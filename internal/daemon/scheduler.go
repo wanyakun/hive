@@ -254,6 +254,27 @@ func (sc *Scheduler) HasActiveEphemeralWorkers(ctx context.Context, sessionID, e
 	return false
 }
 
+// IsMemberPendingOrActive reports whether memberName in sessionID is still queued, running an active
+// headless turn, or marked working in the store. Used by synchronous `worker.spawn(wait=true)` callers.
+func (sc *Scheduler) IsMemberPendingOrActive(ctx context.Context, sessionID, memberName string) bool {
+	name := strings.TrimPrefix(strings.TrimSpace(memberName), "@")
+	if name == "" {
+		return false
+	}
+	sc.mu.Lock()
+	_, isActive := sc.activeTurns[turnKey(sessionID, name)]
+	isPending := sc.pending[sessionID] != nil && sc.pending[sessionID][name]
+	sc.mu.Unlock()
+	if isActive || isPending {
+		return true
+	}
+	m, err := sc.srv.store.GetMember(ctx, sessionID, name)
+	if err != nil || m == nil {
+		return false
+	}
+	return m.State == "working"
+}
+
 func (sc *Scheduler) drainSession(sessionID string) {
 	ctx := context.Background()
 	sess, err := sc.srv.store.GetSession(ctx, sessionID)
@@ -515,6 +536,7 @@ func (sc *Scheduler) runMemberTurn(
 		SessionName: sess.Name,
 		RepoRoot:    sess.RepoRoot,
 		WorkDir:     workDir,
+		ExtraDirs:   sess.EffectiveExtraDirs(workDir),
 		SocketPath:  sc.srv.paths.SocketPath,
 		HiveHome:    sc.srv.paths.Root,
 		TurnID:      turn.ID,

@@ -167,7 +167,7 @@ func ApplyWorkspaceHeritage(
 		}
 		_ = memory.EnsureLocalGitExclude(normDerived)
 		if !singleWorktree && !HasGitDir(normDerived) {
-			if ensureOuterAgentsEntry(normDerived) {
+			if EnsureOuterAgentsEntry(normDerived) {
 				res.GeneratedAgentsEntry = true
 			}
 		}
@@ -251,36 +251,267 @@ func ApplyWorkspaceHeritage(
 	// 6. Keep Git status 100% clean via local info/exclude on single-repo worktrees.
 	_ = memory.EnsureLocalGitExclude(normDerived)
 
-	// 7. For non-Git multi-repo outer container directories, generate a concise root AGENTS.md pointer
-	//    so any native CLI started in Solo mode loads the workspace topology immediately.
+	// 7. For non-Git multi-repo outer container directories, generate/upgrade concise root
+	//    AGENTS.md + CLAUDE.md pointers so any native CLI started in Solo mode loads the
+	//    workspace topology and elastic delegation contract on Turn 1.
 	if !singleWorktree && !HasGitDir(normDerived) {
-		if ensureOuterAgentsEntry(normDerived) {
+		if EnsureOuterAgentsEntry(normDerived) {
 			res.GeneratedAgentsEntry = true
 		}
 	}
 	return res, nil
 }
 
-const outerAgentsEntryHeader = "# Workspace Context Entry (Hive Multi-Repo Workspace)"
+// OuterAgentsEntryHeader is the stable Hive-owned header used to identify and safely
+// upgrade or clean up Hive-generated outer workspace entry files without touching user files.
+const OuterAgentsEntryHeader = "# Workspace Context Entry (Hive Multi-Repo Workspace)"
 
-func ensureOuterAgentsEntry(projectDir string) bool {
-	agentsPath := filepath.Join(projectDir, "AGENTS.md")
-	if _, err := os.Lstat(agentsPath); err == nil {
-		return false
-	}
-	const content = outerAgentsEntryHeader + `
+const outerAgentsEntryBody = OuterAgentsEntryHeader + `
 
-本目录是由 Hive 创建的多仓库复合工作区，已自动继承源项目拓扑与长期记忆：
+本目录是由 Hive 管理的多仓库 / 多目录复合工作区，已配置工作区拓扑索引与弹性协作准则：
 
-1. **优先阅读工作区拓扑图谱**：开始跨模块检索前，先读取 [.hive/ATLAS.md](.hive/ATLAS.md) 了解各子仓库/子目录的职责边界、技术栈、文档入口与运行环境，避免盲搜无关仓库。
-2. **查阅跨会话长期记忆**：如需了解历史架构决策与踩坑红线，请查阅 [.hive/MEMORY.md](.hive/MEMORY.md)。
-3. **弹性并行分治准则**：
-   - 局部明确改动（单目录且检索 <= 5 个文件）直接原地处理；
-   - 跨 2 个及以上子仓库/子目录的未知定位或大日志排查，优先通过 MCP ` + "`hive_worker_spawn(workspace_mode=\"readonly\", lifecycle=\"ephemeral\")`" + ` 并发派出即用即毁只读探针汇总精简结论，严控主会话上下文体积防止超时与压缩失忆；
-   - 互不重叠的多子仓/子目录修改任务，可按需派生绑定各自 ` + "`primary_repo`" + ` 或 ` + "`scope_path`" + ` 的临时 Worker 并行执行，完成后自动退役。
+1. **首轮必读拓扑图谱（Turn 1 路由）**：开始任何跨模块检索前，**必须先读取 [.hive/ATLAS.md](.hive/ATLAS.md)**，掌握各子仓/子目录的职责边界、技术栈、测试脚本与本地运行环境（` + "`.venv`" + ` / ` + "`venv`" + ` / ` + "`node_modules`" + `），再按图索骥查阅对应子目录的 ` + "`AGENTS.md`" + ` / ` + "`CLAUDE.md`" + `；严禁盲扫无关仓库或满盘 ` + "`find`" + ` 搜寻 Python/构建环境。
+2. **查阅跨会话长期记忆**：如需核查历史架构决策与踩坑红线，请查阅 [.hive/MEMORY.md](.hive/MEMORY.md)。
+3. **硬性「反温水煮青蛙（Anti-Creep）」爬坡熔断阈值（满足任一条立即触发）**：
+   即使初始报错看似指向单个文件，一旦排查过程触发以下任一客观条件，**必须立刻停止主上下文串行深挖**，转为并行只读子探针扇出：
+   - **跨界阈值**：检索跨入 **第 2 个及以上** 子仓库或独立业务子目录；
+   - **考古阈值**：需要回溯对比 **超过 3 条** ` + "`git log -p`" + ` / ` + "`git diff`" + ` 核查历史分支状态；
+   - **体积阈值**：单轮定位累计读取 **超过 8 个文件** 仍未闭合根因。
+4. **双层弹性探针协同（主上下文稳控在 < 60K 低熵区间，杜绝长上下文超时）**：
+   - **优先层 · 宿主原生同步子探针（如 ` + "`invoke_subagent(research)`" + ` / 原生子任务）**：规划（Plan Mode）与代码定位阶段**首选**！单轮并行派出多个只读探针分仓核查（例如探针 A 查客户端调用链与测试脚本、探针 B 查服务端产物链路与测试入口），要求每个探针仅回传 ` + "`< 1200 字`" + ` 带 ` + "`path:line`" + ` 的精简结构化结论，在同轮内同步收敛。
+   - **隔离层 · Hive 即用即毁 Worker（MCP ` + "`hive_worker_spawn`" + `）**：需要跨子仓独立编译/跑重型单测、异构驱动交叉审校或按 ` + "`primary_repo`" + ` / ` + "`scope_path`" + ` 并行分片改码时，调用 ` + "`hive_worker_spawn(workspace=\"readonly\"|\"worktree\"|\"scoped_dir\", lifecycle=\"ephemeral\", wait=true)`" + `；设置 ` + "`wait=true`" + ` 会在单次工具调用内同步阻塞等待该临时 Worker 完成并直接返回其 ` + "`deliverables`" + ` 汇报（随后自动退役释放配额）。
 `
-	if err := os.WriteFile(agentsPath, []byte(content), 0o644); err != nil {
+
+// EnsureOuterAgentsEntry idempotently creates or upgrades Hive-owned root AGENTS.md and
+// CLAUDE.md entry files on a non-Git outer container directory, never overwriting user-authored files.
+func EnsureOuterAgentsEntry(projectDir string) bool {
+	if strings.TrimSpace(projectDir) == "" || HasGitDir(projectDir) {
 		return false
 	}
-	return true
+	changed := false
+	for _, filename := range []string{"AGENTS.md", "CLAUDE.md"} {
+		target := filepath.Join(projectDir, filename)
+		existing, err := os.ReadFile(target)
+		if err == nil {
+			// Respect user-authored files that do not carry Hive's managed header.
+			if !strings.HasPrefix(string(existing), OuterAgentsEntryHeader) {
+				continue
+			}
+			if string(existing) == outerAgentsEntryBody {
+				continue
+			}
+		} else if !os.IsNotExist(err) {
+			continue
+		}
+		if werr := os.WriteFile(target, []byte(outerAgentsEntryBody), 0o644); werr == nil {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// HeritageBackfillResult summarizes what environment symlinks, metadata, and entry files were
+// backfilled on an existing single-repo, multi-repo worktree, or multi-folder workspace.
+type HeritageBackfillResult struct {
+	SourceProjectRoot string              `json:"source_project_root,omitempty"`
+	LinkedShared      map[string][]string `json:"linked_shared,omitempty"`
+	LinkedEnv         map[string][]string `json:"linked_env,omitempty"`
+	UpdatedOuterEntry bool                `json:"updated_outer_entry,omitempty"`
+}
+
+// BackfillExistingWorkspaceHeritage idempotently repairs legacy derived worktrees and existing
+// multi-repo / multi-folder workspaces with zero git pollution:
+// 1. For each linked Git worktree unit, resolves its canonical main repository via git common-dir
+//    and backfills missing shared cache symlinks (.venv, venv, node_modules) + git-ignored .env*
+//    files while adding them to local git info/exclude.
+// 2. Infers/persists .hive/origin.json and symlinks missing MEMORY.md / copies roles & .hive.toml.
+// 3. Ensures non-Git multi-unit outer container directories have up-to-date root AGENTS.md + CLAUDE.md.
+func BackfillExistingWorkspaceHeritage(
+	projectRoot string,
+	subRepos []store.SubRepoSpec,
+	sharedDirs []string,
+) (*HeritageBackfillResult, error) {
+	normRoot, err := NormalizePath(projectRoot)
+	if err != nil || normRoot == "" {
+		normRoot = filepath.Clean(strings.TrimSpace(projectRoot))
+	}
+	if normRoot == "" {
+		return nil, fmt.Errorf("projectRoot must not be empty")
+	}
+	fi, err := os.Stat(normRoot)
+	if err != nil || !fi.IsDir() {
+		return nil, fmt.Errorf("工作区目录不存在: %s", normRoot)
+	}
+
+	effShared := sharedDirs
+	if len(effShared) == 0 {
+		effShared = []string{".venv", "venv", "node_modules"}
+	}
+
+	res := &HeritageBackfillResult{
+		LinkedShared: map[string][]string{},
+		LinkedEnv:    map[string][]string{},
+	}
+
+	rootHasGit := HasGitDir(normRoot)
+	var gitUnits []string
+	var plainUnitCount int
+	seenUnits := map[string]bool{}
+	addGitUnit := func(p string) {
+		cp := filepath.Clean(strings.TrimSpace(p))
+		if cp == "" || seenUnits[cp] {
+			return
+		}
+		if st, serr := os.Stat(cp); serr != nil || !st.IsDir() {
+			return
+		}
+		if HasGitDir(cp) {
+			seenUnits[cp] = true
+			gitUnits = append(gitUnits, cp)
+		}
+	}
+
+	if len(subRepos) > 0 {
+		for _, sr := range subRepos {
+			eff := strings.TrimSpace(sr.EffectivePath)
+			if eff == "" {
+				eff = strings.TrimSpace(sr.Path)
+			}
+			addGitUnit(eff)
+		}
+	} else if rootHasGit {
+		addGitUnit(normRoot)
+	} else {
+		if entries, rerr := os.ReadDir(normRoot); rerr == nil {
+			for _, ent := range entries {
+				name := ent.Name()
+				if name == "" || strings.HasPrefix(name, ".") || ignoredChildDirs[strings.ToLower(name)] {
+					continue
+				}
+				childPath := filepath.Join(normRoot, name)
+				if st, serr := os.Stat(childPath); serr != nil || !st.IsDir() {
+					continue
+				}
+				if HasGitDir(childPath) {
+					addGitUnit(childPath)
+				} else {
+					plainUnitCount++
+				}
+			}
+		}
+	}
+
+	homeDir, _ := os.UserHomeDir()
+	normHome, _ := NormalizePath(homeDir)
+	parentVotes := map[string]int{}
+	bestParent := ""
+	bestVotes := 0
+	singleMainRepo := ""
+
+	for _, unitDir := range gitUnits {
+		gitEntry := filepath.Join(unitDir, ".git")
+		gfi, lerr := os.Lstat(gitEntry)
+		if lerr != nil || gfi.IsDir() {
+			// Only linked worktrees have a `.git` file pointing back to their main repo.
+			continue
+		}
+		mainRepo, merr := ResolveMainRepoRoot(unitDir)
+		if merr != nil || mainRepo == "" || mainRepo == unitDir {
+			continue
+		}
+		if len(gitUnits) == 1 && rootHasGit {
+			singleMainRepo = mainRepo
+		} else {
+			parent := filepath.Clean(filepath.Dir(mainRepo))
+			if parent != "" && parent != "/" && parent != "." && (normHome == "" || parent != normHome) {
+				parentVotes[parent]++
+				if parentVotes[parent] > bestVotes {
+					bestVotes = parentVotes[parent]
+					bestParent = parent
+				}
+			}
+		}
+		if linked, linkErr := LinkSharedDirs(mainRepo, unitDir, effShared); linkErr == nil && len(linked) > 0 {
+			EnsureLinkedSharedExcluded(unitDir, linked)
+			res.LinkedShared[filepath.Base(unitDir)] = linked
+		}
+		if envLinked := LinkGitIgnoredEnvFiles(mainRepo, unitDir); len(envLinked) > 0 {
+			res.LinkedEnv[filepath.Base(unitDir)] = envLinked
+		}
+		_ = memory.EnsureLocalGitExclude(unitDir)
+	}
+
+	sourceProjectRoot := memory.ReadOriginProject(normRoot)
+	if sourceProjectRoot == "" {
+		if singleMainRepo != "" {
+			sourceProjectRoot = singleMainRepo
+		} else if bestParent != "" && (bestVotes >= 2 || (len(gitUnits) == 1 && bestVotes == 1)) {
+			sourceProjectRoot = bestParent
+		}
+	}
+	if sourceProjectRoot != "" {
+		if ns, nerr := NormalizePath(sourceProjectRoot); nerr == nil && ns != "" {
+			sourceProjectRoot = ns
+		}
+	}
+	if sourceProjectRoot != "" && sourceProjectRoot != normRoot {
+		res.SourceProjectRoot = sourceProjectRoot
+		derivedHiveDir := filepath.Join(normRoot, ".hive")
+		if os.MkdirAll(derivedHiveDir, 0o755) == nil {
+			originPath := memory.OriginMetaPath(normRoot)
+			if _, serr := os.Stat(originPath); os.IsNotExist(serr) {
+				origin := memory.OriginMeta{
+					SourceProject: sourceProjectRoot,
+					CreatedAt:     time.Now().Unix(),
+				}
+				if raw, merr := json.MarshalIndent(origin, "", "  "); merr == nil {
+					_ = os.WriteFile(originPath, append(raw, '\n'), 0o644)
+				}
+			}
+			// Ensure source MEMORY.md exists and link into derived .hive/MEMORY.md if absent.
+			srcMemPath := memory.MemoryPath(sourceProjectRoot)
+			if _, serr := os.Stat(srcMemPath); os.IsNotExist(serr) {
+				_, _ = memory.WriteMemory(sourceProjectRoot, "", 0)
+				_ = memory.EnsureLocalGitExclude(sourceProjectRoot)
+			}
+			dstMemPath := memory.MemoryPath(normRoot)
+			if _, lerr := os.Lstat(dstMemPath); os.IsNotExist(lerr) {
+				if _, serr := os.Stat(srcMemPath); serr == nil {
+					_ = os.Symlink(srcMemPath, dstMemPath)
+				}
+			}
+			// Copy missing role SOUL files and .hive.toml from source project.
+			srcRolesDir := filepath.Join(sourceProjectRoot, ".hive", "roles")
+			if entries, rerr := os.ReadDir(srcRolesDir); rerr == nil && len(entries) > 0 {
+				dstRolesDir := filepath.Join(derivedHiveDir, "roles")
+				if os.MkdirAll(dstRolesDir, 0o755) == nil {
+					for _, ent := range entries {
+						if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".md") {
+							continue
+						}
+						dstFile := filepath.Join(dstRolesDir, ent.Name())
+						if _, existsErr := os.Stat(dstFile); existsErr == nil {
+							continue
+						}
+						if data, readErr := os.ReadFile(filepath.Join(srcRolesDir, ent.Name())); readErr == nil {
+							_ = os.WriteFile(dstFile, data, 0o644)
+						}
+					}
+				}
+			}
+			srcHiveToml := filepath.Join(sourceProjectRoot, ".hive.toml")
+			dstHiveToml := filepath.Join(normRoot, ".hive.toml")
+			if data, rerr := os.ReadFile(srcHiveToml); rerr == nil {
+				if _, existsErr := os.Lstat(dstHiveToml); os.IsNotExist(existsErr) {
+					_ = os.WriteFile(dstHiveToml, data, 0o644)
+				}
+			}
+		}
+	}
+
+	_ = memory.EnsureLocalGitExclude(normRoot)
+	if !rootHasGit && (len(subRepos) > 0 || len(gitUnits) >= 2 || plainUnitCount >= 2) {
+		res.UpdatedOuterEntry = EnsureOuterAgentsEntry(normRoot)
+	}
+	return res, nil
 }

@@ -23,6 +23,7 @@ type TurnRequest struct {
 	SessionName string
 	RepoRoot    string
 	WorkDir     string
+	ExtraDirs   []string
 	SocketPath  string
 	HiveHome    string
 	TurnID      string
@@ -91,6 +92,9 @@ func buildIsolatedEnv(req TurnRequest) []string {
 	}
 	if req.HiveHome != "" {
 		overrides["HIVE_HOME"] = req.HiveHome
+	}
+	if len(req.ExtraDirs) > 0 {
+		overrides["HIVE_EXTRA_DIRS"] = strings.Join(req.ExtraDirs, string(os.PathListSeparator))
 	}
 
 	out := make([]string, 0, len(env)+len(overrides))

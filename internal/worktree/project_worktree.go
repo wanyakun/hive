@@ -1034,9 +1034,9 @@ func isCleanupRemovableOuterEntry(projectRoot string, ent os.DirEntry) bool {
 	if name == ".DS_Store" {
 		return true
 	}
-	if name == "AGENTS.md" && !ent.IsDir() {
+	if (name == "AGENTS.md" || name == "CLAUDE.md") && !ent.IsDir() {
 		raw, err := os.ReadFile(filepath.Join(projectRoot, name))
-		return err == nil && strings.HasPrefix(string(raw), outerAgentsEntryHeader)
+		return err == nil && strings.HasPrefix(string(raw), OuterAgentsEntryHeader)
 	}
 	if name == ".hive" && ent.IsDir() {
 		entries, err := os.ReadDir(filepath.Join(projectRoot, name))

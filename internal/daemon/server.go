@@ -16,6 +16,7 @@ import (
 	"github.com/wanyakun/hive/internal/config"
 	"github.com/wanyakun/hive/internal/driver"
 	"github.com/wanyakun/hive/internal/gate"
+	"github.com/wanyakun/hive/internal/memory"
 	"github.com/wanyakun/hive/internal/store"
 	"github.com/wanyakun/hive/internal/sysproc"
 	"github.com/wanyakun/hive/internal/worktree"
@@ -637,6 +638,13 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 				m.WorktreePath = wtPath
 				m.BranchName = br
 			}
+		}
+		// Ensure existing/legacy projects and derived worktrees automatically inherit shared caches
+		// (.venv, venv, node_modules, .env*), outer AGENTS.md/CLAUDE.md entry, and an L0 ATLAS.md
+		// before the Solo/Team CLI opens its first turn (< 150ms, zero tokens, zero git pollution).
+		_, _ = worktree.BackfillExistingWorkspaceHeritage(repoRoot, res.Session.SubRepos, cfg.Worktree.SharedDirs)
+		if _, serr := os.Stat(memory.AtlasPath(repoRoot)); os.IsNotExist(serr) {
+			_, _ = memory.BuildL0Atlas(repoRoot, res.Session.SubRepos)
 		}
 		return okResp(req.ID, res)
 
@@ -2311,8 +2319,77 @@ func (s *Server) handleSpawnWorker(ctx context.Context, p SpawnWorkerParams) (*S
 		Post:      post,
 		Lease:     lease,
 	})
+	if !p.Wait {
+		s.scheduler.EnqueueMembers(p.SessionID, m.Name)
+		return &SpawnWorkerResult{Member: *m, Post: *post, Lease: *lease}, nil
+	}
+
+	// Synchronous barrier wait mode (`wait=true`): subscribe & mark actor as an active waiter
+	// BEFORE enqueuing so no event is missed and interactive PTY Bridge won't double-wake.
+	ch, cancel := s.hub.Subscribe(p.SessionID)
+	defer cancel()
+	if actor != "" && actor != "human" {
+		s.incActiveWaiter(p.SessionID, actor)
+		defer s.decActiveWaiter(p.SessionID, actor)
+	}
+
 	s.scheduler.EnqueueMembers(p.SessionID, m.Name)
-	return &SpawnWorkerResult{Member: *m, Post: *post, Lease: *lease}, nil
+
+	timeoutSecs := p.WaitTimeoutSecs
+	if timeoutSecs <= 0 {
+		timeoutSecs = 300
+	} else if timeoutSecs > 1800 {
+		timeoutSecs = 1800
+	}
+	timer := time.NewTimer(time.Duration(timeoutSecs) * time.Second)
+	defer timer.Stop()
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+
+	timedOut := false
+	for s.scheduler.IsMemberPendingOrActive(ctx, p.SessionID, m.Name) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+			timedOut = true
+		case <-ch:
+		case <-ticker.C:
+		}
+		if timedOut {
+			break
+		}
+	}
+
+	freshMember := *m
+	if latestM, merr := s.store.GetMember(ctx, p.SessionID, m.Name); merr == nil && latestM != nil {
+		freshMember = *latestM
+	}
+	freshLease := *lease
+	if latestL, lerr := s.store.GetLease(ctx, p.SessionID); lerr == nil && latestL != nil {
+		freshLease = *latestL
+	}
+	var deliverables []store.BoardPost
+	if posts, rerr := s.store.ReadPosts(ctx, store.ReadPostsInput{
+		SessionID: p.SessionID,
+		Agent:     actor,
+		SinceSeq:  post.Seq,
+		FullBody:  true,
+	}); rerr == nil {
+		for _, bp := range posts {
+			if bp.Author == m.Name {
+				deliverables = append(deliverables, bp)
+			}
+		}
+	}
+	return &SpawnWorkerResult{
+		Member:       freshMember,
+		Post:         *post,
+		Lease:        freshLease,
+		Waited:       true,
+		TimedOut:     timedOut,
+		Deliverables: deliverables,
+	}, nil
 }
 
 func (s *Server) handleRetireWorker(ctx context.Context, p RetireWorkerParams) (*store.Member, error) {

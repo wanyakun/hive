@@ -511,53 +511,148 @@ func scanSingleAtlasUnit(projectRoot, name, absPath string) scannedAtlasUnit {
 		return serr == nil && st.IsDir()
 	}
 
-	// Detect stacks and concise build/test command hints.
-	if hasFile("go.mod") {
-		u.Stacks = append(u.Stacks, "Go")
-		u.BuildHints = append(u.BuildHints, "`go test ./...`")
-	}
-	if hasFile("Cargo.toml") {
-		u.Stacks = append(u.Stacks, "Rust")
-		u.BuildHints = append(u.BuildHints, "`cargo test`")
-	}
-	if hasFile("package.json") {
-		u.Stacks = append(u.Stacks, "Node/TS")
-		if scripts := extractPackageJSONScripts(filepath.Join(absPath, "package.json")); len(scripts) > 0 {
-			u.BuildHints = append(u.BuildHints, scripts...)
-		}
-	}
-	if hasFile("pyproject.toml") || hasFile("requirements.txt") || hasFile("manage.py") {
-		u.Stacks = append(u.Stacks, "Python")
-		if hasFile("manage.py") {
-			u.BuildHints = append(u.BuildHints, "`python manage.py test`")
-		} else {
-			u.BuildHints = append(u.BuildHints, "`pytest`")
-		}
-	}
-	if hasFile("build.gradle") || hasFile("build.gradle.kts") || hasFile("settings.gradle") || hasFile("settings.gradle.kts") {
-		u.Stacks = append(u.Stacks, "Gradle/JVM")
-		u.BuildHints = append(u.BuildHints, "`./gradlew test`")
-	} else if hasFile("pom.xml") {
-		u.Stacks = append(u.Stacks, "Maven/Java")
-		u.BuildHints = append(u.BuildHints, "`mvn test`")
-	}
-	if hasFile("Package.swift") || hasGlobMatch(absPath, "*.xcodeproj") || hasGlobMatch(absPath, "*.xcworkspace") {
-		u.Stacks = append(u.Stacks, "Swift/Apple")
-	}
-	if hasFile("Makefile") {
-		if targets := extractMakefileTargets(filepath.Join(absPath, "Makefile")); len(targets) > 0 {
-			u.BuildHints = append(u.BuildHints, fmt.Sprintf("Make: %s", strings.Join(targets, "/")))
-		}
-	}
-	if len(u.Stacks) == 0 {
-		u.Stacks = append(u.Stacks, "通用目录")
-	}
-
-	// Detect local dependency/runtime directories.
+	// Detect local dependency/runtime directories first so command hints can reference exact venvs.
 	for _, rt := range []string{".venv", "venv", "node_modules", "Pods"} {
 		if hasDir(rt) {
 			u.RuntimeDirs = append(u.RuntimeDirs, rt)
 		}
+	}
+
+	stackSet := map[string]bool{}
+	addStack := func(s string) {
+		if s != "" && !stackSet[s] {
+			stackSet[s] = true
+			u.Stacks = append(u.Stacks, s)
+		}
+	}
+	hintSet := map[string]bool{}
+	addHint := func(h string) {
+		if h != "" && !hintSet[h] {
+			hintSet[h] = true
+			u.BuildHints = append(u.BuildHints, h)
+		}
+	}
+
+	// Detect stacks and concise build/test command hints (root level).
+	if hasFile("go.mod") {
+		addStack("Go")
+		addHint("`go test ./...`")
+	}
+	if hasFile("Cargo.toml") {
+		addStack("Rust")
+		addHint("`cargo test`")
+	}
+	if hasFile("package.json") {
+		addStack("Node/TS")
+		for _, sc := range extractPackageJSONScripts(filepath.Join(absPath, "package.json")) {
+			addHint(sc)
+		}
+	}
+	if hasFile("pyproject.toml") || hasFile("requirements.txt") || hasFile("manage.py") {
+		addStack("Python")
+		if hasFile("manage.py") {
+			switch {
+			case hasFile("venv/bin/python"):
+				addHint("`venv/bin/python manage.py test`")
+			case hasFile(".venv/bin/python"):
+				addHint("`.venv/bin/python manage.py test`")
+			default:
+				addHint("`python manage.py test`")
+			}
+		} else {
+			switch {
+			case hasFile(".venv/bin/pytest"):
+				addHint("`.venv/bin/pytest`")
+			case hasFile("venv/bin/pytest"):
+				addHint("`venv/bin/pytest`")
+			default:
+				addHint("`pytest`")
+			}
+		}
+	}
+	if hasFile("build.gradle") || hasFile("build.gradle.kts") || hasFile("settings.gradle") || hasFile("settings.gradle.kts") {
+		addStack("Gradle/JVM")
+		addHint("`./gradlew test`")
+	} else if hasFile("pom.xml") {
+		addStack("Maven/Java")
+		addHint("`mvn test`")
+	}
+	if hasFile("Package.swift") || hasFile("Podfile") || hasGlobMatch(absPath, "*.xcodeproj") || hasGlobMatch(absPath, "*.xcworkspace") {
+		addStack("Swift/Apple")
+	}
+	if hasFile("Makefile") {
+		if targets := extractMakefileTargets(filepath.Join(absPath, "Makefile")); len(targets) > 0 {
+			addHint(fmt.Sprintf("Make: %s", strings.Join(targets, "/")))
+		}
+	}
+
+	// Capture concise top-level directory skeleton and perform 2nd-level project/runtime detection
+	// for nested structures (e.g. `perf-ios/perf-ios/*.xcodeproj`, `js-dam/server/package.json`).
+	entries, _ := os.ReadDir(absPath)
+	rtSet := map[string]bool{}
+	for _, rt := range u.RuntimeDirs {
+		rtSet[rt] = true
+	}
+	for _, ent := range entries {
+		dn := ent.Name()
+		if dn == "" || strings.HasPrefix(dn, ".") || atlasIgnoredDirs[strings.ToLower(dn)] {
+			continue
+		}
+		if !ent.IsDir() {
+			continue
+		}
+		if len(u.TopDirs) < 8 {
+			u.TopDirs = append(u.TopDirs, dn)
+		}
+		subPath := filepath.Join(absPath, dn)
+		subHasFile := func(f string) bool {
+			st, serr := os.Stat(filepath.Join(subPath, f))
+			return serr == nil && !st.IsDir()
+		}
+		subHasDir := func(d string) bool {
+			st, serr := os.Stat(filepath.Join(subPath, d))
+			return serr == nil && st.IsDir()
+		}
+		if !stackSet["Swift/Apple"] && (subHasFile("Package.swift") || subHasFile("Podfile") || hasGlobMatch(subPath, "*.xcodeproj") || hasGlobMatch(subPath, "*.xcworkspace")) {
+			addStack("Swift/Apple")
+		}
+		if !stackSet["Node/TS"] && subHasFile("package.json") {
+			addStack("Node/TS")
+		}
+		if !stackSet["Python"] && (subHasFile("pyproject.toml") || subHasFile("requirements.txt") || subHasFile("manage.py")) {
+			addStack("Python")
+		}
+		if !stackSet["Rust"] && subHasFile("Cargo.toml") {
+			addStack("Rust")
+		}
+		if !stackSet["Go"] && subHasFile("go.mod") {
+			addStack("Go")
+		}
+		if !stackSet["Gradle/JVM"] && (subHasFile("build.gradle") || subHasFile("build.gradle.kts")) {
+			addStack("Gradle/JVM")
+		} else if !stackSet["Maven/Java"] && subHasFile("pom.xml") {
+			addStack("Maven/Java")
+		}
+		if len(u.RuntimeDirs) < 3 {
+			for _, rt := range []string{".venv", "venv", "node_modules", "Pods"} {
+				if !rtSet[rt] && subHasDir(rt) {
+					relRT := filepath.ToSlash(filepath.Join(dn, rt))
+					if !rtSet[relRT] {
+						rtSet[relRT] = true
+						u.RuntimeDirs = append(u.RuntimeDirs, relRT)
+					}
+				}
+			}
+		}
+	}
+
+	// Discover key build/test helper shell scripts under `scripts/` (up to 3, preferring test scripts).
+	for _, sc := range extractUnitTestScripts(absPath) {
+		addHint(sc)
+	}
+
+	if len(u.Stacks) == 0 {
+		addStack("通用目录")
 	}
 
 	// Index local guidance & key docs (pointers only — avoid bloating context).
@@ -568,9 +663,9 @@ func scanSingleAtlasUnit(projectRoot, name, absPath string) scannedAtlasUnit {
 	}
 	for _, docDir := range []string{"docs", "doc"} {
 		if hasDir(docDir) {
-			entries, _ := os.ReadDir(filepath.Join(absPath, docDir))
+			docEntries, _ := os.ReadDir(filepath.Join(absPath, docDir))
 			added := 0
-			for _, ent := range entries {
+			for _, ent := range docEntries {
 				if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".md") {
 					continue
 				}
@@ -579,21 +674,6 @@ func scanSingleAtlasUnit(projectRoot, name, absPath string) scannedAtlasUnit {
 				if added >= 3 {
 					break
 				}
-			}
-		}
-	}
-
-	// Capture concise top-level directory skeleton.
-	entries, _ := os.ReadDir(absPath)
-	for _, ent := range entries {
-		dn := ent.Name()
-		if dn == "" || strings.HasPrefix(dn, ".") || atlasIgnoredDirs[strings.ToLower(dn)] {
-			continue
-		}
-		if ent.IsDir() {
-			u.TopDirs = append(u.TopDirs, dn)
-			if len(u.TopDirs) >= 8 {
-				break
 			}
 		}
 	}
@@ -663,10 +743,43 @@ func renderL0AtlasMarkdown(projectRoot string, units []scannedAtlasUnit) string 
 	}
 
 	sb.WriteString("\n## 多仓 / 多目录高效协作准则\n")
-	sb.WriteString("- **先路由再读码**：先依据上方拓扑表定位相关模块，按需查阅对应子目录的 `AGENTS.md` / `CLAUDE.md`，避免盲读无关仓库。\n")
-	sb.WriteString("- **薄主控 + 临时探针扇出**：跨 2 个及以上子仓库/独立目录的未知定位或大日志排查，优先通过 `hive_worker_spawn(workspace_mode=\"readonly\", lifecycle=\"ephemeral\")` 并发派出短命只读探针汇总精简结论，严控主会话上下文体积防止超时与压缩失忆。\n")
+	sb.WriteString("- **先路由再读码**：先依据上方拓扑表定位相关模块，直接使用已标注的测试脚本与虚拟环境路径（如 `.venv/bin/pytest`、`bash scripts/...`），按需查阅目标子目录的 `AGENTS.md` / `CLAUDE.md`，避免盲扫无关仓库与环境。\n")
+	sb.WriteString("- **反温水煮青蛙熔断**：凡检索跨入 `>= 2` 个子仓库/目录、需对比 `> 3` 条 `git log -p / diff` 或累计读超 `8` 个文件仍未闭合，立刻停止主上下文串行追查，改用并行只读探针扇出（规划/定位期优先宿主原生 `invoke_subagent(research)`；隔离测试/异构审校/分片改码使用 `hive_worker_spawn(..., lifecycle=\"ephemeral\", wait=true)` 同步获取汇总报告并自动退役）。\n")
 	sb.WriteString("- **隔离与收敛**：跨目录并行写入可按子仓（`primary_repo`）或普通子文件夹（`scoped_dir`）分片；当前任务因果链闭环后即收敛汇报，大规模外围普查或长历史考古先通过决策卡请示人类确认。\n")
 	return sb.String()
+}
+
+func extractUnitTestScripts(unitPath string) []string {
+	scriptsDir := filepath.Join(unitPath, "scripts")
+	entries, err := os.ReadDir(scriptsDir)
+	if err != nil {
+		return nil
+	}
+	var primary, secondary []string
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		lower := strings.ToLower(name)
+		if !strings.HasSuffix(lower, ".sh") {
+			continue
+		}
+		cmd := fmt.Sprintf("`bash scripts/%s`", name)
+		switch {
+		case strings.Contains(lower, "test") || strings.Contains(lower, "verify"):
+			primary = append(primary, cmd)
+		case strings.Contains(lower, "check") || strings.Contains(lower, "build"):
+			secondary = append(secondary, cmd)
+		}
+	}
+	sort.Strings(primary)
+	sort.Strings(secondary)
+	combined := append(primary, secondary...)
+	if len(combined) > 3 {
+		combined = combined[:3]
+	}
+	return combined
 }
 
 func dirHasGit(dir string) bool {

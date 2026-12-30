@@ -80,10 +80,21 @@ type toolCallParams struct {
 }
 
 // Serve runs the MCP JSON-RPC 2.0 loop on r/w until EOF or ctx cancellation.
-// Supports both standard newline-delimited JSON-RPC and Content-Length framing seamlessly.
+// Supports both standard newline-delimited JSON-RPC and Content-Length framing seamlessly,
+// dispatching requests concurrently so parallel tool calls (e.g. multiple `hive_worker_spawn(wait=true)`)
+// execute simultaneously without head-of-line blocking on stdio.
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	br := bufio.NewReaderSize(r, 256*1024)
 	bw := bufio.NewWriter(w)
+	var writeMu sync.Mutex
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	writeLocked := func(resp rpcResponse, useCL bool) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return writeFrame(bw, resp, useCL)
+	}
 
 	for {
 		select {
@@ -105,7 +116,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 
 		var req rpcRequest
 		if err := json.Unmarshal(payload, &req); err != nil {
-			_ = writeFrame(bw, rpcResponse{
+			_ = writeLocked(rpcResponse{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
 				Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
@@ -118,8 +129,20 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 			continue
 		}
 
+		// Handle lightweight handshake/discovery synchronously to preserve strict initialization ordering;
+		// dispatch `tools/call` concurrently so parallel blocking tool calls run in parallel.
+		if req.Method == "tools/call" {
+			wg.Add(1)
+			go func(reqCopy rpcRequest, useCL bool) {
+				defer wg.Done()
+				resp := s.handleRequest(ctx, reqCopy)
+				_ = writeLocked(resp, useCL)
+			}(req, useContentLength)
+			continue
+		}
+
 		resp := s.handleRequest(ctx, req)
-		if err := writeFrame(bw, resp, useContentLength); err != nil {
+		if err := writeLocked(resp, useContentLength); err != nil {
 			return err
 		}
 	}
@@ -499,21 +522,24 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		if err != nil {
 			return nil, err
 		}
+		waitTimeout, _ := argInt(args, "wait_timeout_secs")
 		var res daemon.SpawnWorkerResult
 		err = s.client.Call(ctx, "worker.spawn", daemon.SpawnWorkerParams{
-			SessionID:     sid,
-			Actor:         agent,
-			Name:          strings.TrimPrefix(strings.TrimSpace(argString(args, "name")), "@"),
-			Role:          argString(args, "role"),
-			Driver:        argString(args, "driver"),
-			Model:         argString(args, "model"),
-			WorkspaceMode: argString(args, "workspace"),
-			Brief:         argString(args, "brief"),
-			TTL:           argString(args, "ttl"),
-			PrimaryRepo:   strings.TrimSpace(argString(args, "primary_repo")),
-			RemotePeer:    strings.TrimSpace(argString(args, "peer", "remote_peer")),
-			Lifecycle:     strings.TrimSpace(argString(args, "lifecycle")),
-			ScopePath:     strings.TrimSpace(argString(args, "scope_path")),
+			SessionID:       sid,
+			Actor:           agent,
+			Name:            strings.TrimPrefix(strings.TrimSpace(argString(args, "name")), "@"),
+			Role:            argString(args, "role"),
+			Driver:          argString(args, "driver"),
+			Model:           argString(args, "model"),
+			WorkspaceMode:   argString(args, "workspace"),
+			Brief:           argString(args, "brief"),
+			TTL:             argString(args, "ttl"),
+			PrimaryRepo:     strings.TrimSpace(argString(args, "primary_repo")),
+			RemotePeer:      strings.TrimSpace(argString(args, "peer", "remote_peer")),
+			Lifecycle:       strings.TrimSpace(argString(args, "lifecycle")),
+			ScopePath:       strings.TrimSpace(argString(args, "scope_path")),
+			Wait:            argBool(args, "wait", false),
+			WaitTimeoutSecs: waitTimeout,
 		}, &res)
 		return res, err
 
@@ -835,8 +861,10 @@ func toolDefinitions() []map[string]any {
 					"scope_path":   map[string]any{"type": "string", "description": "可选：搭配 workspace=scoped_dir 指定相对子文件夹路径（原生支持非 Git 普通目录隔离）"},
 					"primary_repo": map[string]any{"type": "string", "description": "可选：多仓场景下该成员主攻子仓名称或路径"},
 					"peer":         map[string]any{"type": "string", "description": "可选：远端协作节点名称"},
-					"brief":        map[string]any{"type": "string"},
-					"ttl":          map[string]any{"type": "string", "description": "自动回收 TTL，如 20m / 2h"},
+					"brief":             map[string]any{"type": "string"},
+					"ttl":               map[string]any{"type": "string", "description": "自动回收 TTL，如 20m / 2h"},
+					"wait":              map[string]any{"type": "boolean", "description": "设为 true 时同步阻塞等待该临时 Worker 执行完毕并直接返回其 deliverables 汇报帖（适合 Plan Mode 或单轮并行扇出多个探针）"},
+					"wait_timeout_secs": map[string]any{"type": "integer", "description": "wait=true 时的最大等待秒数（默认 300，上限 1800）"},
 				},
 				"required": []string{"name", "role", "driver", "workspace", "brief"},
 			},

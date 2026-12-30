@@ -776,7 +776,7 @@ pub fn cleanup_linked_worktrees(
                     let p = ent.path();
                     let removable = if fname == ".DS_Store" {
                         true
-                    } else if fname == "AGENTS.md" && p.is_file() {
+                    } else if (fname == "AGENTS.md" || fname == "CLAUDE.md") && p.is_file() {
                         std::fs::read_to_string(&p)
                             .map(|s| {
                                 s.starts_with(
@@ -12376,7 +12376,7 @@ impl Render for WorkspaceApp {
                                 .min_h(px(TITLEBAR_HEIGHT))
                                 .bg(p.bg_shell)
                                 .border_b_1()
-                                .border_color(p.border)
+                                .border_color(p.border_panel)
                                 .window_control_area(gpui::WindowControlArea::Drag)
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -12409,7 +12409,7 @@ impl Render for WorkspaceApp {
                         .border_color(if self.dragging_splitter == Some(DragSplitter::Left) {
                             p.accent
                         } else {
-                            p.border
+                            p.border_panel
                         })
                         .overflow_hidden()
                         .child(self.render_left_column_header(window, cx))
@@ -12438,12 +12438,12 @@ impl Render for WorkspaceApp {
                             .min_w(px(crate::theme::MIN_RIGHT_INSPECTOR_WIDTH))
                             .h_full()
                             .min_h_0()
-                            .bg(p.bg_sidebar)
+                            .bg(p.bg_shell)
                             .border_l_1()
                             .border_color(if self.dragging_splitter == Some(DragSplitter::Right) {
                                 p.accent
                             } else {
-                                p.border
+                                p.border_panel
                             })
                             .overflow_hidden()
                             .child(self.render_right_column_header(window, cx))

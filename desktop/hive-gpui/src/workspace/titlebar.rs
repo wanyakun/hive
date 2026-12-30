@@ -42,7 +42,7 @@ impl WorkspaceApp {
             .pr(px(8.0))
             .bg(p.bg_shell)
             .border_b_1()
-            .border_color(p.border)
+            .border_color(p.border_panel)
             .window_control_area(WindowControlArea::Drag)
             .on_mouse_down(
                 MouseButton::Left,
@@ -553,7 +553,7 @@ impl WorkspaceApp {
             .pr(px(8.0))
             .bg(p.bg_shell)
             .border_b_1()
-            .border_color(p.border)
+            .border_color(p.border_panel)
             .when(show_left_restore, |this| {
                 this.child(
                     div()
@@ -691,7 +691,7 @@ impl WorkspaceApp {
             .px(px(8.0))
             .bg(p.bg_shell)
             .border_b_1()
-            .border_color(p.border)
+            .border_color(p.border_panel)
             .child(
                 div()
                     .flex()
@@ -2224,7 +2224,7 @@ impl WorkspaceApp {
                     .child(popover_menu_row(
                         "ctx-p-atlas-build",
                         UiIcon::RefreshCw,
-                        "生成 / 刷新拓扑图谱 (Atlas)",
+                        "生成 / 刷新拓扑图谱与环境继承 (Atlas)",
                         "",
                         p.accent,
                         p,

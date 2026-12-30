@@ -273,8 +273,8 @@ impl WorkspaceApp {
             });
             items.push(PaletteItem {
                 category: "协作",
-                label: "生成 / 刷新项目拓扑图谱 (ATLAS.md)".into(),
-                detail: "零 Token L0 静态扫描 + 异步 L1 深度语义精炼".into(),
+                label: "生成 / 刷新项目拓扑图谱与环境继承 (ATLAS.md)".into(),
+                detail: "自动回填存量 Worktree 环境软链与外层引导，并执行 L0/L1 图谱更新".into(),
                 action: PaletteAction::BuildProjectAtlas,
             });
             items.push(PaletteItem {

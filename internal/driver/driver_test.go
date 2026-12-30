@@ -155,3 +155,30 @@ func TestBuildTurnPromptFixOnReview(t *testing.T) {
 		}
 	}
 }
+
+func TestHeadlessDriversPropagateExtraDirs(t *testing.T) {
+	req := TurnRequest{
+		WorkDir:   "/tmp/ws",
+		ExtraDirs: []string{"/tmp/ws/perf-ios", "/tmp/ws/polygenix", "/tmp/ws/perf-ios", "/tmp/ws"},
+		Member:    store.Member{Name: "scout", Role: "worker", WorkspaceMode: "readonly"},
+		Prompt:    "check repos",
+	}
+
+	agyArgs := strings.Join(NewAgyDriver().BuildArgs(req), " ")
+	if strings.Count(agyArgs, "--add-dir") != 2 || !strings.Contains(agyArgs, "--add-dir /tmp/ws/perf-ios") || !strings.Contains(agyArgs, "--add-dir /tmp/ws/polygenix") {
+		t.Fatalf("unexpected agy extra dirs args: %s", agyArgs)
+	}
+	if strings.Index(agyArgs, "--add-dir") > strings.Index(agyArgs, "--print=") {
+		t.Fatalf("agy --add-dir must appear before --print=: %s", agyArgs)
+	}
+
+	codexArgs := strings.Join(NewCodexDriver().BuildArgs(req), " ")
+	if strings.Count(codexArgs, "--add-dir") != 2 || !strings.HasSuffix(codexArgs, " -") {
+		t.Fatalf("unexpected codex extra dirs args: %s", codexArgs)
+	}
+
+	claudeArgs := strings.Join(NewClaudeDriver().BuildArgs(req), " ")
+	if strings.Count(claudeArgs, "--add-dir") != 2 || !strings.Contains(claudeArgs, "--add-dir /tmp/ws/polygenix") {
+		t.Fatalf("unexpected claude extra dirs args: %s", claudeArgs)
+	}
+}

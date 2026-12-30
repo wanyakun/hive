@@ -248,25 +248,30 @@ type PlanUpdateParams struct {
 }
 
 type SpawnWorkerParams struct {
-	SessionID     string `json:"session_id"`
-	Actor         string `json:"actor"`
-	Name          string `json:"name"`
-	Role          string `json:"role"`
-	Driver        string `json:"driver"`
-	Model         string `json:"model,omitempty"`
-	WorkspaceMode string `json:"workspace_mode"`
-	Brief         string `json:"brief"`
-	TTL           string `json:"ttl,omitempty"`
-	PrimaryRepo   string `json:"primary_repo,omitempty"`
-	RemotePeer    string `json:"remote_peer,omitempty"`
-	Lifecycle     string `json:"lifecycle,omitempty"`
-	ScopePath     string `json:"scope_path,omitempty"`
+	SessionID       string `json:"session_id"`
+	Actor           string `json:"actor"`
+	Name            string `json:"name"`
+	Role            string `json:"role"`
+	Driver          string `json:"driver"`
+	Model           string `json:"model,omitempty"`
+	WorkspaceMode   string `json:"workspace_mode"`
+	Brief           string `json:"brief"`
+	TTL             string `json:"ttl,omitempty"`
+	PrimaryRepo     string `json:"primary_repo,omitempty"`
+	RemotePeer      string `json:"remote_peer,omitempty"`
+	Lifecycle       string `json:"lifecycle,omitempty"`
+	ScopePath       string `json:"scope_path,omitempty"`
+	Wait            bool   `json:"wait,omitempty"`
+	WaitTimeoutSecs int    `json:"wait_timeout_secs,omitempty"`
 }
 
 type SpawnWorkerResult struct {
-	Member store.Member     `json:"member"`
-	Post   store.BoardPost  `json:"post"`
-	Lease  store.WriteLease `json:"lease"`
+	Member       store.Member      `json:"member"`
+	Post         store.BoardPost   `json:"post"`
+	Lease        store.WriteLease  `json:"lease"`
+	Waited       bool              `json:"waited,omitempty"`
+	TimedOut     bool              `json:"timed_out,omitempty"`
+	Deliverables []store.BoardPost `json:"deliverables,omitempty"`
 }
 
 type RetireWorkerParams struct {

@@ -164,3 +164,91 @@ func TestWorkspaceHeritageAutoBackfillSymlinksAndCleanStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestBackfillExistingWorkspaceHeritageRepairsLegacyWorktreeAndOuterEntries(t *testing.T) {
+	srcParent := t.TempDir()
+	pySrc := filepath.Join(srcParent, "polygenix")
+	iosSrc := filepath.Join(srcParent, "perf-ios")
+
+	initTestRepoWithBranch(t, pySrc, "main")
+	initTestRepoWithBranch(t, iosSrc, "main")
+
+	if err := os.WriteFile(filepath.Join(pySrc, ".gitignore"), []byte(".venv/\n.env.local\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(pySrc, "add", ".gitignore"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(pySrc, "commit", "-m", "add gitignore"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(pySrc, ".venv", "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pySrc, ".env.local"), []byte("KEY=val\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a legacy derived multi-repo worktree created BEFORE Heritage Protocol existed:
+	// raw `git worktree add` directly with NO origin.json, NO .venv symlink, NO outer AGENTS.md/CLAUDE.md.
+	legacyRoot := filepath.Join(t.TempDir(), "bugs-legacy")
+	pyWT := filepath.Join(legacyRoot, "polygenix")
+	iosWT := filepath.Join(legacyRoot, "perf-ios")
+	if err := os.MkdirAll(legacyRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(pySrc, "worktree", "add", "-b", "fix/legacy", pyWT, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(iosSrc, "worktree", "add", "-b", "fix/legacy", iosWT, "main"); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := BackfillExistingWorkspaceHeritage(legacyRoot, nil, nil)
+	if err != nil {
+		t.Fatalf("BackfillExistingWorkspaceHeritage failed: %v", err)
+	}
+	normSrcParent, _ := NormalizePath(srcParent)
+	if res.SourceProjectRoot != normSrcParent {
+		t.Fatalf("expected inferred SourceProjectRoot=%q, got %q", normSrcParent, res.SourceProjectRoot)
+	}
+	if !res.UpdatedOuterEntry {
+		t.Fatalf("expected UpdatedOuterEntry=true")
+	}
+
+	// Verify .venv & .env.local symlinked cleanly with zero git status noise.
+	for _, p := range []string{filepath.Join(pyWT, ".venv"), filepath.Join(pyWT, ".env.local")} {
+		fi, lerr := os.Lstat(p)
+		if lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected symlink at %s, err=%v", p, lerr)
+		}
+	}
+	statusOut, err := runGit(pyWT, "status", "--porcelain")
+	if err != nil || strings.TrimSpace(statusOut) != "" {
+		t.Fatalf("expected clean git status in backfilled worktree, err=%v out=%q", err, statusOut)
+	}
+
+	// Verify outer AGENTS.md and CLAUDE.md both exist with Anti-Creep + wait=true guidance.
+	for _, fname := range []string{"AGENTS.md", "CLAUDE.md"} {
+		raw, rerr := os.ReadFile(filepath.Join(legacyRoot, fname))
+		if rerr != nil {
+			t.Fatalf("expected outer %s: %v", fname, rerr)
+		}
+		txt := string(raw)
+		for _, want := range []string{OuterAgentsEntryHeader, ".hive/ATLAS.md", "invoke_subagent", "wait=true", "超过 8 个文件"} {
+			if !strings.Contains(txt, want) {
+				t.Fatalf("expected %q in outer %s, got:\n%s", want, fname, txt)
+			}
+		}
+	}
+
+	// Verify CleanupLinkedWorktrees still removes the entire container cleanly (including CLAUDE.md).
+	wtInfo := DetectProjectLinkedWorktreesFast(legacyRoot)
+	removed, errs := CleanupLinkedWorktrees(legacyRoot, wtInfo)
+	if removed != 2 || len(errs) != 0 {
+		t.Fatalf("CleanupLinkedWorktrees failed: removed=%d errs=%v", removed, errs)
+	}
+	if _, serr := os.Stat(legacyRoot); !os.IsNotExist(serr) {
+		t.Fatalf("expected legacy outer container %s completely cleaned up, stat err=%v", legacyRoot, serr)
+	}
+}

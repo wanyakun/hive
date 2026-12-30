@@ -52,6 +52,16 @@ func (d *ClaudeDriver) BuildArgs(req TurnRequest) []string {
 	if model := strings.TrimSpace(req.Member.Model); model != "" {
 		args = append(args, "--model", model)
 	}
+	wdNorm := strings.TrimRight(strings.TrimSpace(req.WorkDir), "/")
+	seenDirs := map[string]bool{}
+	for _, d := range req.ExtraDirs {
+		dt := strings.TrimRight(strings.TrimSpace(d), "/")
+		if dt == "" || dt == wdNorm || seenDirs[dt] {
+			continue
+		}
+		seenDirs[dt] = true
+		args = append(args, "--add-dir", dt)
+	}
 	return args
 }
 

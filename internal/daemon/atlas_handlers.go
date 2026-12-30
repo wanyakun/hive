@@ -155,6 +155,14 @@ func (s *Server) handleAtlasBuild(ctx context.Context, raw json.RawMessage) (*me
 		subRepos = sessSubs
 	}
 
+	// Step 0: Idempotently backfill legacy worktree shared caches (.venv, venv, node_modules, .env*)
+	// and outer AGENTS.md / CLAUDE.md entry before L0 scan so newly linked runtimes appear immediately.
+	cfg, cfgErr := config.LoadRepoConfig(repoRoot)
+	if cfgErr != nil {
+		cfg = config.DefaultConfig()
+	}
+	_, _ = worktree.BackfillExistingWorkspaceHeritage(repoRoot, subRepos, cfg.Worktree.SharedDirs)
+
 	// Step 1: Always materialize/refresh L0 deterministic structural atlas immediately (< 200ms).
 	doc, err := memory.BuildL0Atlas(repoRoot, subRepos)
 	if err != nil {
@@ -208,7 +216,7 @@ func (s *Server) triggerBackgroundAtlasEnrich(projectRoot, sessionID string, sub
 			delete(s.atlasBuilding, key)
 			s.atlasMu.Unlock()
 		}()
-		enrichCtx, cancel := context.WithTimeout(s.baseCtx(), 2*time.Minute)
+		enrichCtx, cancel := context.WithTimeout(s.baseCtx(), 4*time.Minute)
 		defer cancel()
 		doc, err := s.runAtlasL1Enrich(enrichCtx, key, subRepos)
 		if sessionID != "" {
@@ -220,11 +228,19 @@ func (s *Server) triggerBackgroundAtlasEnrich(projectRoot, sessionID string, sub
 					Summary:   fmt.Sprintf("工作区拓扑图谱已升级为 %s (%d B)", doc.Level, doc.ByteSize),
 				})
 			} else {
+				errNote := ""
+				if err != nil {
+					msg := strings.TrimSpace(err.Error())
+					if len(msg) > 80 {
+						msg = msg[:80] + "..."
+					}
+					errNote = ": " + msg
+				}
 				s.hub.Publish(StreamEvent{
 					SessionID: sessionID,
 					Kind:      "atlas",
 					TS:        time.Now().Unix(),
-					Summary:   "已保留 L0 确定性拓扑图谱（L1 语义增强跳过）",
+					Summary:   "已保留 L0 确定性拓扑图谱（L1 语义增强跳过" + errNote + "）",
 				})
 			}
 		}
@@ -265,18 +281,49 @@ func (s *Server) runAtlasL1Enrich(ctx context.Context, projectRoot string, subRe
 	}
 
 	prompt := fmt.Sprintf(`你正在执行一次性只读架构索引任务，为当前工作区提炼高密度的 **L1 跨模块拓扑图谱**（总长度严格控制在 6 KiB 以内）。
-禁止修改任何文件，仅基于下方 L0 静态骨架与少量关键文档抽样（只读 README/AGENTS/配置清单，不要全仓通读源码），直接输出最终 Markdown 正文：
+硬性约束：禁止修改任何文件；最多只抽样读取 <= 8 个 README / AGENTS / 工程清单文件，严禁翻阅业务源码与 git log，请快速直接输出最终 Markdown 正文：
 
 要求输出结构：
 1. 标题必须为 `+"`# Workspace Atlas (L1 · 语义拓扑图谱)`"+`
 2. 保留各子仓/目录核心职责表格（用一句话精准概括每个仓库/目录负责什么、不负责什么）
 3. 补充「跨仓/跨目录依赖与共享契约」小节（梳理数据流、接口边界或构建/测试联动关系）
-4. 保留各模块常用构建/测试入口与本地规范文档指针（AGENTS.md / CLAUDE.md）
-5. 保留「多仓 / 多目录弹性协作建议」
+4. 保留各模块常用构建/测试入口（含本地 .venv / scripts/*.sh）与规范文档指针（AGENTS.md / CLAUDE.md）
+5. 保留「多仓 / 多目录弹性协作建议」与反温水煮青蛙熔断规则
 
 --- 当前 L0 静态拓扑骨架 ---
 %s
 `, l0Doc.Content)
+
+	var extraDirs []string
+	seenExtra := map[string]bool{filepath.Clean(projectRoot): true}
+	addExtra := func(p string) {
+		cp := filepath.Clean(strings.TrimSpace(p))
+		if cp == "" || seenExtra[cp] {
+			return
+		}
+		if st, serr := os.Stat(cp); serr == nil && st.IsDir() {
+			seenExtra[cp] = true
+			extraDirs = append(extraDirs, cp)
+		}
+	}
+	for _, sr := range subRepos {
+		if strings.TrimSpace(sr.EffectivePath) != "" {
+			addExtra(sr.EffectivePath)
+		} else {
+			addExtra(sr.Path)
+		}
+	}
+	if len(extraDirs) == 0 && !worktree.HasGitDir(projectRoot) {
+		if entries, rerr := os.ReadDir(projectRoot); rerr == nil {
+			for _, ent := range entries {
+				name := ent.Name()
+				if name == "" || strings.HasPrefix(name, ".") || !ent.IsDir() {
+					continue
+				}
+				addExtra(filepath.Join(projectRoot, name))
+			}
+		}
+	}
 
 	var textChunks []string
 	_, runErr := drv.RunTurn(ctx, driver.TurnRequest{
@@ -284,6 +331,7 @@ func (s *Server) runAtlasL1Enrich(ctx context.Context, projectRoot string, subRe
 		SessionName: "atlas-l1",
 		RepoRoot:    projectRoot,
 		WorkDir:     projectRoot,
+		ExtraDirs:   extraDirs,
 		SocketPath:  s.paths.SocketPath,
 		HiveHome:    s.paths.Root,
 		TurnID:      fmt.Sprintf("atlas_%d", time.Now().UnixNano()),

@@ -126,3 +126,54 @@ func TestBuildL0AtlasMultiLanguagePlainFolderBoundsAndCleanGit(t *testing.T) {
 		t.Fatalf("expected source atlas updated through symlink, got err=%v doc=%+v", err, reRead)
 	}
 }
+
+func TestBuildL0AtlasTwoLevelSwiftVenvAndTestScripts(t *testing.T) {
+	ws := t.TempDir()
+	iosRepo := filepath.Join(ws, "perf-ios")
+	pyRepo := filepath.Join(ws, "polygenix")
+	damRepo := filepath.Join(ws, "js-dam")
+
+	for _, r := range []string{iosRepo, pyRepo, damRepo} {
+		if err := os.MkdirAll(r, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitForAtlasTest(t, r, "init", "-b", "main")
+		runGitForAtlasTest(t, r, "config", "user.email", "test@example.com")
+		runGitForAtlasTest(t, r, "config", "user.name", "Test")
+	}
+
+	// Nested 2nd-level Xcode project & scripts/*.sh inside perf-ios
+	for rel, body := range map[string]string{
+		"perf-ios/perf-ios/perf-ios.xcodeproj/project.pbxproj": "// xcodeproj\n",
+		"perf-ios/scripts/run_loopi_device_tests.sh":           "#!/usr/bin/env bash\n",
+		"perf-ios/scripts/clean_stage.sh":                      "#!/usr/bin/env bash\n",
+		"polygenix/pyproject.toml":                             "[project]\nname = \"polygenix\"\n",
+		"polygenix/.venv/bin/pytest":                           "#!/usr/bin/env bash\n",
+		"js-dam/server/package.json":                           `{"name":"dam-server"}`,
+	} {
+		full := filepath.Join(ws, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	doc, err := BuildL0Atlas(ws, nil)
+	if err != nil {
+		t.Fatalf("BuildL0Atlas failed: %v", err)
+	}
+	for _, want := range []string{
+		"| `perf-ios` | `perf-ios` | Git (`main`) | Swift/Apple |",
+		"| `js-dam` | `js-dam` | Git (`main`) | Node/TS |",
+		"`.venv/bin/pytest`",
+		"`bash scripts/run_loopi_device_tests.sh`",
+		"反温水煮青蛙熔断",
+		"wait=true",
+	} {
+		if !strings.Contains(doc.Content, want) {
+			t.Fatalf("expected %q in L0 atlas, got:\n%s", want, doc.Content)
+		}
+	}
+}

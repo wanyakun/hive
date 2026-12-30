@@ -60,6 +60,16 @@ func (d *CodexDriver) BuildArgs(req TurnRequest) []string {
 		args = append(args, "-C", req.WorkDir)
 	}
 	args = append(args, "-s", sandbox)
+	wdNorm := strings.TrimRight(strings.TrimSpace(req.WorkDir), "/")
+	seenDirs := map[string]bool{}
+	for _, d := range req.ExtraDirs {
+		dt := strings.TrimRight(strings.TrimSpace(d), "/")
+		if dt == "" || dt == wdNorm || seenDirs[dt] {
+			continue
+		}
+		seenDirs[dt] = true
+		args = append(args, "--add-dir", dt)
+	}
 	if model != "" {
 		args = append(args, "-m", model)
 	}

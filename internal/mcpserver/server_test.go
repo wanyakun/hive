@@ -9,10 +9,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/wanyakun/hive/internal/config"
 	"github.com/wanyakun/hive/internal/daemon"
+	"github.com/wanyakun/hive/internal/driver"
 	"github.com/wanyakun/hive/internal/store"
 )
 
@@ -551,4 +554,165 @@ func TestMCPMemoryAndTriggerToolsWithCrossSessionGuardrail(t *testing.T) {
 
 	_ = wInW.Close()
 	<-wDone
+}
+
+type stubDriver struct {
+	name string
+	fn   func(ctx context.Context, req driver.TurnRequest, hooks driver.TurnHooks) (*driver.TurnResult, error)
+}
+
+func (d *stubDriver) Name() string { return d.name }
+func (d *stubDriver) RunTurn(ctx context.Context, req driver.TurnRequest, hooks driver.TurnHooks) (*driver.TurnResult, error) {
+	return d.fn(ctx, req, hooks)
+}
+
+func TestConcurrentSpawnWaitReturnsDeliverablesInParallel(t *testing.T) {
+	shortDir, err := os.MkdirTemp("/tmp", "hive-mcp-par-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+
+	paths := config.HomePathsFromRoot(shortDir)
+	st, err := store.Open(paths.DBPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	srv := daemon.NewServer(paths, st)
+	cli := daemon.NewClient(paths)
+
+	// Rendezvous barrier: BOTH probes must start executing concurrently before either can finish.
+	// If MCP Serve() serialized tools/call requests, this test would time out!
+	var arrivedMu sync.Mutex
+	arrived := 0
+	bothStarted := make(chan struct{})
+	srv.SetDrivers(map[string]driver.Driver{
+		"agy": &stubDriver{
+			name: "agy",
+			fn: func(ctx context.Context, req driver.TurnRequest, hooks driver.TurnHooks) (*driver.TurnResult, error) {
+				arrivedMu.Lock()
+				arrived++
+				if arrived == 2 {
+					close(bothStarted)
+				}
+				arrivedMu.Unlock()
+				select {
+				case <-bothStarted:
+				case <-time.After(5 * time.Second):
+					return nil, context.DeadlineExceeded
+				}
+				var postRes daemon.PostResult
+				if err := cli.Call(ctx, "board.post", daemon.PostParams{
+					SessionID: req.SessionID,
+					Author:    req.Member.Name,
+					Mentions:  []string{"agy"},
+					Type:      "REPORT",
+					Title:     "并行探针结论: " + req.Member.Name,
+					Body:      "证据路径: " + req.Member.Name + "/main.go:42",
+				}, &postRes); err != nil {
+					return nil, err
+				}
+				return &driver.TurnResult{NativeSessionID: "native-" + req.Member.Name}, nil
+			},
+		},
+	})
+
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	t.Cleanup(srv.Stop)
+
+	plainRoot := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var created store.CreateSessionResult
+	if err := cli.Call(ctx, "session.create", daemon.CreateSessionParams{
+		Name:        "solo-parallel-wait",
+		RepoRoot:    plainRoot,
+		Mode:        "solo",
+		CoordDriver: "agy",
+	}, &created); err != nil {
+		t.Fatalf("session.create solo failed: %v", err)
+	}
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	mcpSrv := New(cli, Options{
+		LockedSessionID: created.Session.ID,
+		LockedAgent:     "agy",
+		DefaultWorkDir:  plainRoot,
+	})
+	done := make(chan error, 1)
+	go func() { done <- mcpSrv.Serve(ctx, inR, outW) }()
+	br := bufio.NewReader(outR)
+
+	// Send BOTH hive_worker_spawn(wait=true) requests back-to-back without waiting for the first response!
+	for i, probeName := range []string{"probe-ios", "probe-py"} {
+		req := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      300 + i,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "hive_worker_spawn",
+				"arguments": map[string]any{
+					"name":              probeName,
+					"role":              "worker",
+					"driver":            "agy",
+					"workspace":         "readonly",
+					"lifecycle":         "ephemeral",
+					"brief":             "parallel readonly probe " + probeName,
+					"wait":              true,
+					"wait_timeout_secs": 10,
+				},
+			},
+		}
+		b, _ := json.Marshal(req)
+		if _, err := inW.Write(append(b, '\n')); err != nil {
+			t.Fatalf("write parallel spawn %s: %v", probeName, err)
+		}
+	}
+
+	resultsByName := map[string]daemon.SpawnWorkerResult{}
+	for i := 0; i < 2; i++ {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read parallel spawn resp %d: %v", i, err)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			t.Fatalf("unmarshal resp: %v", err)
+		}
+		res := resp["result"].(map[string]any)
+		txt := res["content"].([]any)[0].(map[string]any)["text"].(string)
+		if res["isError"].(bool) {
+			t.Fatalf("parallel spawn returned error: %s", txt)
+		}
+		var sr daemon.SpawnWorkerResult
+		if err := json.Unmarshal([]byte(txt), &sr); err != nil {
+			t.Fatalf("decode SpawnWorkerResult: %v (%s)", err, txt)
+		}
+		resultsByName[sr.Member.Name] = sr
+	}
+
+	for _, probeName := range []string{"probe-ios", "probe-py"} {
+		sr, ok := resultsByName[probeName]
+		if !ok {
+			t.Fatalf("missing result for %s", probeName)
+		}
+		if !sr.Waited || sr.TimedOut {
+			t.Fatalf("expected waited=true timed_out=false for %s, got %+v", probeName, sr)
+		}
+		if sr.Member.State != "killed" {
+			t.Fatalf("expected ephemeral %s auto-retired to killed, got %q", probeName, sr.Member.State)
+		}
+		if len(sr.Deliverables) != 1 || !strings.Contains(sr.Deliverables[0].Body, probeName+"/main.go:42") {
+			t.Fatalf("expected deliverable report for %s, got %+v", probeName, sr.Deliverables)
+		}
+	}
+
+	_ = inW.Close()
+	<-done
 }

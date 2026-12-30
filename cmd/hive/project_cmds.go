@@ -121,6 +121,11 @@ func newProjectAtlasBuildCmd() *cobra.Command {
 					}
 				}
 			}
+			cfg, cfgErr := config.LoadRepoConfig(resolved)
+			if cfgErr != nil {
+				cfg = config.DefaultConfig()
+			}
+			_, _ = worktree.BackfillExistingWorkspaceHeritage(resolved, nil, cfg.Worktree.SharedDirs)
 			doc, err := memory.BuildL0Atlas(resolved, nil)
 			if err != nil {
 				return err

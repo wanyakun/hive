@@ -220,20 +220,22 @@ IsLeadMember(session, member) :=
   - `members` 新增 `lifecycle TEXT NOT NULL DEFAULT 'persistent'`、`scope_path TEXT NOT NULL DEFAULT ''`，放宽 `workspace_mode`（新增 `scoped_dir`、`external`）、`state`（新增 `retired`）与 `role`（新增 `lead`）CHECK 约束；
   - `board_posts` 放宽 `type` CHECK 约束新增 `'REPORT'`。
 - **Daemon RPC & MCP 工具**：
-  - RPC 新增 `atlas.read`、`atlas.write`、`atlas.build`；`session.create` 新增 `governance`；`worker.add` / `worker.spawn` 新增 `lifecycle`、`scope_path`；`worktree.create_project` 返回 `source_project_root`、`backfilled_source_atlas` 并推送 `atlas_sync` 进度阶段；
-  - MCP 工具数由 14 扩充至 16：新增 `hive_atlas_read`、`hive_atlas_build`，`hive_post` 支持 `REPORT`，`hive_worker_spawn` 支持 `lifecycle`、`scope_path` 与 `scoped_dir`。
+  - RPC 新增 `atlas.read`、`atlas.write`、`atlas.build`（构建前自动执行 `BackfillExistingWorkspaceHeritage` 回填存量 Worktree `.venv`/`.env*` 软链与外层 `AGENTS.md`/`CLAUDE.md`）；`session.create` 新增 `governance` 并在新建会话前自动补齐存量项目缺失的 L0 `ATLAS.md`、外层引导与环境软链；`worker.add` / `worker.spawn` 新增 `lifecycle`、`scope_path` 与同步汇聚参数 `wait` / `wait_timeout_secs`；无头驱动（`agy`/`codex`/`claude`）全面透传 `ExtraDirs`（`--add-dir`）；
+  - MCP 工具数由 14 扩充至 16：新增 `hive_atlas_read`、`hive_atlas_build`，`hive_post` 支持 `REPORT`，`hive_worker_spawn` 支持 `lifecycle`、`scope_path`、`scoped_dir` 与 `wait=true` 同步返回 `deliverables`，且 MCP stdio 服务端支持并发派发并行 `tools/call`。
+  - L0 扫描增强二级子目录工程栈识别（如 `perf-ios/perf-ios/*.xcodeproj`、`server/package.json`）、本地虚拟环境测试命令（`.venv/bin/pytest`）与 `scripts/*.sh` 测试脚本提取；外层 `AGENTS.md`/`CLAUDE.md` 内置硬性「反温水煮青蛙」熔断阈值与「宿主原生 `invoke_subagent` + `hive_worker_spawn(wait=true)`」双层弹性探针策略。
 - **核心源码模块索引**：
   - 领域模型、迁移、路径锁与门控：`internal/config/config.go`、`internal/store/{models,sqlite,sessions,members,leases,board}.go`、`internal/gate/gitcheck.go`
   - Atlas 引擎、模板与 Worktree 继承：`internal/memory/{atlas,templates}.go`、`internal/worktree/{heritage,project_worktree}.go`、`internal/daemon/atlas_handlers.go`
-  - 弹性调度、提示词、MCP 与 CLI：`internal/daemon/{protocol,server,scheduler,memory_handlers}.go`、`internal/driver/prompt.go`、`internal/mcpserver/server.go`、`cmd/hive/{project,session,worker,runtime}_cmds.go`
+  - 弹性调度、提示词、MCP 与 CLI：`internal/daemon/{protocol,server,scheduler,memory_handlers}.go`、`internal/driver/{driver,agy,codex,claude,prompt}.go`、`internal/mcpserver/server.go`、`cmd/hive/{project,session,worker,runtime}_cmds.go`
   - 双端界面：`internal/tui/{app,modals,workspace}.go`、`desktop/hive-gpui/src/{models,daemon_client}.rs`、`desktop/hive-gpui/src/terminal/pty_session.rs`、`desktop/hive-gpui/src/workspace/{mod,modals,titlebar,right_inspector,left_sidebar}.rs`
 
 ### 6.3 自动化验收测试矩阵
 
 | 测试套件 | 核心验证覆盖点 | 状态 |
 | --- | --- | --- |
-| `internal/memory/atlas_test.go` | 多语言混合 Git 仓与纯非 Git 普通文件夹 L0 扫描速度、8 KiB / 4 KiB UTF-8 安全裁剪、穿透软链更新、`.git/info/exclude` 零脏状态 | PASS (`-race`) |
-| `internal/worktree/heritage_test.go` | 无 Atlas 多仓源项目派生 Worktree 自动回填源 `ATLAS.md`、软链 `ATLAS.md`/`MEMORY.md`/`.venv`/`venv`/`node_modules`/git-ignored `.env.local`、生成外层 `AGENTS.md`、全部子工作树 `git status` 洁净 | PASS (`-race`) |
+| `internal/memory/atlas_test.go` | 多语言混合 Git 仓与纯非 Git 普通文件夹 L0 扫描速度、二级目录 `Swift/Apple` / `.venv/bin/pytest` / `scripts/*.sh` 识别、8 KiB / 4 KiB UTF-8 安全裁剪、穿透软链更新、`.git/info/exclude` 零脏状态 | PASS (`-race`) |
+| `internal/worktree/heritage_test.go` | 新建与存量派生 Worktree 自动反推源项目、回填 `ATLAS.md`/`MEMORY.md`/`.venv`/`venv`/`node_modules`/git-ignored `.env.local`、生成/升级外层 `AGENTS.md` + `CLAUDE.md`（不覆盖用户自建文件）、全部子工作树 `git status` 洁净与容器安全清理 | PASS (`-race`) |
 | `internal/store/governance_scoped_test.go` | 纯非 Git 项目并行 disjoint `scoped_dir` 零冲突、父子重叠目录 `ErrLockViolation`、路径越界拦截、`adversarial` vs `cooperative` vs `open` 门控差异 | PASS (`-race`) |
 | `internal/daemon/elastic_solo_ephemeral_test.go` | `Solo` 主控派生 `readonly` + `scoped_dir` 临时探针、下属二次 spawn `PERMISSION_DENIED`、`REPORT` 自动退役释放 `MaxTotalMembers` 配额槽位、Batch Wake Bridge 严格仅唤醒主控 1 次 | PASS (`-race`) |
-| `desktop/hive-gpui` 单元测试 | `AtlasDocDto`、`Session.governance`、`Member.lifecycle`/`scope_path`、`CreateWorktreeProjectResult` 及 4 套内置模板 fallback（含 `multirepo-cooperative`）序列化与默认值 | PASS (114/114) |
+| `internal/mcpserver/server_test.go` | 四层防串台鉴权、并发 MCP `Serve()` 同时派发多个 `hive_worker_spawn(wait=true)` 并行执行、自动退役与同步返回 `deliverables` | PASS (`-race`) |
+| `desktop/hive-gpui` 单元测试 | `AtlasDocDto`、`Session.governance`、`Member.lifecycle`/`scope_path`、`CreateWorktreeProjectResult`、4 套内置模板及桌面 UI 渲染与字体策略 | PASS (`release`) |
