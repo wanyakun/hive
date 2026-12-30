@@ -212,6 +212,126 @@ pub fn ui_tooltip(
     }
 }
 
+struct UiRichTooltipView {
+    title: SharedString,
+    badge: SharedString,
+    body: SharedString,
+    footer: SharedString,
+    palette: ThemePalette,
+}
+
+impl gpui::Render for UiRichTooltipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let lines: Vec<String> = self
+            .body
+            .as_ref()
+            .split('\n')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+
+        div()
+            .max_w(px(360.0))
+            .px_2p5()
+            .py_2()
+            .rounded(px(7.0))
+            .bg(p.bg_elevated)
+            .border_1()
+            .border_color(p.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(crate::theme::ui_px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(self.title.clone()),
+                    )
+                    .when(!self.badge.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(p.bg_sidebar)
+                                .border_1()
+                                .border_color(p.border)
+                                .font_family(SharedString::from("Menlo"))
+                                .text_size(crate::theme::ui_px(9.5))
+                                .text_color(p.accent)
+                                .child(self.badge.clone()),
+                        )
+                    }),
+            )
+            .when(!lines.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .children(lines.into_iter().map(|line| {
+                            div()
+                                .text_size(crate::theme::ui_px(10.5))
+                                .line_height(px(15.5))
+                                .text_color(p.text_secondary)
+                                .child(line)
+                        })),
+                )
+            })
+            .when(!self.footer.is_empty(), |this| {
+                this.child(
+                    div()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(p.border)
+                        .text_size(crate::theme::ui_px(10.0))
+                        .line_height(px(14.5))
+                        .text_color(p.accent)
+                        .child(self.footer.clone()),
+                )
+            })
+    }
+}
+
+/// Builds a multi-line floating explanation tooltip card with optional badge and footer metadata.
+pub fn ui_rich_tooltip(
+    title: impl Into<SharedString>,
+    badge: impl Into<SharedString>,
+    body: impl Into<SharedString>,
+    footer: impl Into<SharedString>,
+    palette: ThemePalette,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let title: SharedString = title.into();
+    let badge: SharedString = badge.into();
+    let body: SharedString = body.into();
+    let footer: SharedString = footer.into();
+    move |_window, cx| {
+        let t = title.clone();
+        let b = badge.clone();
+        let body_s = body.clone();
+        let f = footer.clone();
+        cx.new(move |_| UiRichTooltipView {
+            title: t,
+            badge: b,
+            body: body_s,
+            footer: f,
+            palette,
+        })
+        .into()
+    }
+}
+
 impl UiIcon {
     #[cfg(test)]
     pub const ALL: &'static [UiIcon] = &[

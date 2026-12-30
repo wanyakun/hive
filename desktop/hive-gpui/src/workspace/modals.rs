@@ -6,7 +6,7 @@ use gpui::{
     KeyDownEvent, MouseButton, SharedString, Window, div, prelude::*, px, rgba,
 };
 
-use crate::icons::{UiIcon, agent_brand_icon, ui_icon, ui_tooltip};
+use crate::icons::{UiIcon, agent_brand_icon, ui_icon, ui_rich_tooltip, ui_tooltip};
 use crate::models::{
     CreateProjectTabMode, Member, QuickCommand, SettingsCategory, SubRepoSpec, WorktreeBranchMatch,
     WorktreeBranchMode, WorktreeRepoRow, aggregate_candidate_branches,
@@ -541,6 +541,7 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.palette;
+        let win_w = f32::from(window.viewport_size().width).max(600.0);
         let win_h = f32::from(window.viewport_size().height).max(480.0);
         let backdrop_pt = (win_h * 0.06).clamp(24.0, 64.0);
         let modal_body_max_h = (win_h - backdrop_pt - 136.0).clamp(260.0, 740.0);
@@ -3351,157 +3352,268 @@ impl WorkspaceApp {
 
                 let selected_sub_count = sub_list.iter().filter(|s| s.selected).count();
                 let has_selected_git_sub = sub_list.iter().any(|s| s.selected && s.spec.is_git);
+                let ns_modal_w = (win_w - 64.0).clamp(560.0, 680.0);
 
-                let mode_card = |id: &'static str,
-                                 val: &'static str,
-                                 title: &'static str,
-                                 desc: &'static str,
-                                 cur_mode: &str,
-                                 cx: &mut Context<Self>| {
-                    let act = cur_mode == val;
-                    div()
-                        .id(id)
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .p_2()
-                        .rounded(px(7.0))
-                        .cursor(CursorStyle::PointingHand)
-                        .bg(if act { p.accent_bg } else { p.bg_sidebar })
-                        .border_1()
-                        .border_color(if act { p.accent } else { p.border })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |app, _, _, cx| {
-                                if let Some(ModalState::NewSession {
-                                    mode,
-                                    template_id,
-                                    templates,
-                                    ..
-                                }) = &mut app.modal
-                                {
-                                    *mode = val.to_string();
-                                    if val == "solo" {
-                                        template_id.clear();
-                                    } else if !template_id.is_empty() {
-                                        let matches_mode = templates
-                                            .iter()
-                                            .find(|t| t.id == *template_id)
-                                            .map(|t| {
-                                                t.mode.trim().is_empty()
-                                                    || t.mode.eq_ignore_ascii_case(val)
-                                            })
-                                            .unwrap_or(false);
-                                        if !matches_mode {
-                                            template_id.clear();
+                let mode_choices: [(&'static str, &'static str, &'static str, &'static str, &'static str); 4] = [
+                    (
+                        "ns-mode-solo",
+                        "solo",
+                        "弹性单主控",
+                        "纯净启动原生 CLI，不注入协调官噪音；复杂跨仓排查或并行子任务时可随时派生即用即毁临时探针。",
+                        "纯净原生 CLI，遇跨仓检索或并行子项可按需派生即用即毁探针",
+                    ),
+                    (
+                        "ns-mode-team",
+                        "team",
+                        "多智能体团队",
+                        "启用 @coord 协调官、协作留言板、Task DAG 与多角色并发编排，默认协同分治，可按需开启红蓝对抗。",
+                        "启用 @coord 协调官、留言板与 Task DAG，支持多角色协同或红蓝对抗",
+                    ),
+                    (
+                        "ns-mode-writing",
+                        "writing",
+                        "写作编审",
+                        "面向长文、技术方案与报告编创，免除 Git 洁净提交限制，自动核验 SHA-256 文档快照指纹。",
+                        "面向文档与内容编创，免 Git 提交门控，自动校验 SHA-256 文档快照",
+                    ),
+                    (
+                        "ns-mode-research",
+                        "research",
+                        "并行调研",
+                        "多路独立取证与交叉反证避免确认偏差，免除 Git 提交门控，汇总输出结构化综合研报。",
+                        "多路独立取证与交叉反证，汇总输出结构化研报",
+                    ),
+                ];
+
+                let active_mode_hint = mode_choices
+                    .iter()
+                    .find(|(_, val, _, _, _)| *val == cur_mode.as_str())
+                    .map(|(_, _, _, _, short)| *short)
+                    .unwrap_or("纯净原生 CLI，按需派生即用即毁探针");
+
+                let mode_row = div().flex().flex_shrink_0().gap_1p5().children(
+                    mode_choices
+                        .into_iter()
+                        .map(|(id, val, title, tip_body, _)| {
+                            let act = cur_mode == val;
+                            div()
+                                .id(id)
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(6.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .bg(if act { p.accent_bg } else { p.bg_sidebar })
+                                .border_1()
+                                .border_color(if act { p.accent } else { p.border })
+                                .hover(move |s| s.bg(if act { p.accent_bg } else { p.bg_hover }))
+                                .tooltip(ui_rich_tooltip(title, val, tip_body, "", p))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |app, _, _, cx| {
+                                        if let Some(ModalState::NewSession {
+                                            mode,
+                                            template_id,
+                                            templates,
+                                            ..
+                                        }) = &mut app.modal
+                                        {
+                                            *mode = val.to_string();
+                                            if val == "solo" {
+                                                template_id.clear();
+                                            } else if !template_id.is_empty() {
+                                                let matches_mode = templates
+                                                    .iter()
+                                                    .find(|t| t.id == *template_id)
+                                                    .map(|t| {
+                                                        t.mode.trim().is_empty()
+                                                            || t.mode.eq_ignore_ascii_case(val)
+                                                    })
+                                                    .unwrap_or(false);
+                                                if !matches_mode {
+                                                    template_id.clear();
+                                                }
+                                            }
                                         }
-                                    }
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .text_size(crate::theme::ui_px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if act { p.accent } else { p.text_primary })
-                                .truncate()
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .mt_0p5()
-                                .text_size(crate::theme::ui_px(10.0))
-                                .text_color(p.text_muted)
-                                .child(desc),
-                        )
-                };
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::ui_px(11.5))
+                                        .font_weight(if act {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if act { p.accent } else { p.text_primary })
+                                        .truncate()
+                                        .child(title),
+                                )
+                        }),
+                );
 
                 let mut body = div()
                     .id("ns-body-scroll")
                     .flex()
                     .flex_col()
-                    .gap_2p5()
+                    .gap_2()
                     .p_3()
                     .max_h(px(modal_body_max_h))
                     .overflow_y_scroll()
-                    // 1. Session Mode Switcher: 4-way compact 2x2 cards
-                    .child(field_label("会话模式", p))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_shrink_0()
-                            .gap_1p5()
-                            .child(
+                    // 1. Session Mode Switcher: single-row 4-way compact capsules + 1-line active summary
+                    .child(field_label_with_help(
+                        "ns-help-mode",
+                        "会话模式",
+                        "会话模式对照",
+                        "· 弹性单主控 (solo)：纯净原生 CLI，按需派生即用即毁探针\n· 多智能体团队 (team)：@coord 协调官 + 留言板 + Task DAG\n· 写作编审 (writing)：免 Git 提交限制，校验 SHA-256 文档快照\n· 并行调研 (research)：多路独立取证交叉反证，输出综合研报",
+                        p,
+                    ))
+                    .child(mode_row)
+                    .child(active_selection_hint(active_mode_hint, p));
+
+                // 2. Governance policy & mode-filtered preset templates when mode != solo
+                if !is_solo {
+                    let gov_choices: [(&'static str, &'static str, &'static str, &'static str); 3] = [
+                        (
+                            "cooperative",
+                            "协同分治 · 默认",
+                            "非对抗并行分治：依托 Task DAG 自动解锁推进，互不重叠的子仓库或非 Git 普通子文件夹 (scoped_dir) 可 100% 并发修改。",
+                            "并行分治无强制对抗，互不重叠子仓或普通子目录可并发修改",
+                        ),
+                        (
+                            "adversarial",
+                            "红蓝对抗",
+                            "高可靠工程双签制衡：@coord 严守只读裁判，强制单写锁串行交审移交、独立 @verifier 审校与 Fix-on-Review 门控。",
+                            "严格单写锁串行交审移交 + 独立 @verifier 审校与洁净提交门控",
+                        ),
+                        (
+                            "open",
+                            "自由研讨",
+                            "关闭写锁移交与洁净树阻断，所有成员自由发帖与交叉评议，适合架构方案多视角 PK 与头脑风暴。",
+                            "无写锁与洁净树阻断，适合架构脑暴与多视角并行调研",
+                        ),
+                    ];
+                    let active_gov_hint = gov_choices
+                        .iter()
+                        .find(|(gval, _, _, _)| *gval == cur_governance.as_str())
+                        .map(|(_, _, _, short)| *short)
+                        .unwrap_or("并行分治无强制对抗，互不重叠子仓或普通子目录可并发修改");
+
+                    let gov_row = div().flex().gap_1p5().flex_shrink_0().children(
+                        gov_choices
+                            .into_iter()
+                            .enumerate()
+                            .map(|(gi, (gval, gtitle, gtip, _))| {
+                                let act = cur_governance == gval;
+                                let g_set = gval.to_string();
                                 div()
+                                    .id(("ns-gov", gi))
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
-                                    .gap_1p5()
-                                    .child(mode_card(
-                                        "ns-mode-solo",
-                                        "solo",
-                                        "弹性单主控 (solo)",
-                                        "纯净启动原生 CLI，复杂任务可随时派生即用即毁探针",
-                                        &cur_mode,
-                                        cx,
-                                    ))
-                                    .child(mode_card(
-                                        "ns-mode-team",
-                                        "team",
-                                        "多智能体团队 (team)",
-                                        "启用协调官、留言板与弹性治理（默认协同分治，可选红蓝对抗）",
-                                        &cur_mode,
-                                        cx,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_1p5()
-                                    .child(mode_card(
-                                        "ns-mode-writing",
-                                        "writing",
-                                        "写作编审 (writing · 文档快照门控)",
-                                        "长文/文档撰写与编辑审校，自动核验 SHA-256 文档快照",
-                                        &cur_mode,
-                                        cx,
-                                    ))
-                                    .child(mode_card(
-                                        "ns-mode-research",
-                                        "research",
-                                        "并行调研 (research)",
-                                        "多路独立取证、交叉审校反证，输出结构化综合研报",
-                                        &cur_mode,
-                                        cx,
-                                    )),
-                            ),
+                                    .items_center()
+                                    .justify_center()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(6.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(if act { p.accent_bg } else { p.bg_sidebar })
+                                    .border_1()
+                                    .border_color(if act { p.accent } else { p.border })
+                                    .hover(move |s| {
+                                        s.bg(if act { p.accent_bg } else { p.bg_hover })
+                                    })
+                                    .tooltip(ui_rich_tooltip(gtitle, gval, gtip, "", p))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            if let Some(ModalState::NewSession {
+                                                governance, ..
+                                            }) = &mut app.modal
+                                            {
+                                                *governance = g_set.clone();
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(crate::theme::ui_px(11.0))
+                                            .font_weight(if act {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if act { p.accent } else { p.text_primary })
+                                            .truncate()
+                                            .child(gtitle),
+                                    )
+                            }),
                     );
 
-                // 2. Team preset template cards when mode != solo
-                if !is_solo {
-                    let is_blank = cur_template_id.is_empty();
-                    let selected_tmpl = tmpl_list.iter().find(|t| t.id == cur_template_id);
-                    let roles_preview = match selected_tmpl {
-                        Some(t) if !t.roles.is_empty() => {
-                            let mut parts = vec!["@coord (coordinator)".to_string()];
-                            for r in &t.roles {
-                                parts.push(format!("@{} ({}/{})", r.name, r.role, r.driver));
-                            }
-                            format!("将自动创建角色：{}", parts.join(" · "))
-                        }
-                        _ => "将自动初始化：@coord (coordinator)，可后续按需加人".to_string(),
+                    // Filter templates strictly by active session mode
+                    let filtered_tmpls: Vec<&crate::models::TeamTemplateDto> = tmpl_list
+                        .iter()
+                        .filter(|t| {
+                            t.mode.trim().is_empty()
+                                || t.mode.eq_ignore_ascii_case(&cur_mode)
+                        })
+                        .collect();
+
+                    let is_blank = cur_template_id.is_empty()
+                        || !filtered_tmpls.iter().any(|t| t.id == cur_template_id);
+                    let selected_tmpl = if is_blank {
+                        None
+                    } else {
+                        filtered_tmpls
+                            .iter()
+                            .copied()
+                            .find(|t| t.id == cur_template_id)
                     };
 
-                    let mut tmpl_cards = div().flex().flex_wrap().flex_shrink_0().gap_1p5().child(
+                    let tmpl_active_hint = match selected_tmpl {
+                        Some(t) => {
+                            let mut parts = vec!["@coord".to_string()];
+                            for r in &t.roles {
+                                parts.push(format!("@{} ({})", r.name, r.driver));
+                            }
+                            let desc = t.description.trim();
+                            if desc.is_empty() {
+                                format!("阵容：{}", parts.join(" · "))
+                            } else {
+                                format!("阵容：{} — {}", parts.join(" · "), desc)
+                            }
+                        }
+                        None => "阵容：仅初始化 @coord (coordinator)，可随时按需动态孵化角色"
+                            .to_string(),
+                    };
+
+                    let mut tmpl_pills = div().flex().flex_wrap().flex_shrink_0().gap_1p5().child(
                         div()
                             .id("ns-tmpl-blank")
-                            .w(px(236.0))
-                            .p_2()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2p5()
+                            .py_1p5()
                             .rounded(px(6.0))
                             .cursor(CursorStyle::PointingHand)
                             .bg(if is_blank { p.accent_bg } else { p.bg_sidebar })
                             .border_1()
                             .border_color(if is_blank { p.accent } else { p.border })
+                            .hover(move |s| s.bg(if is_blank { p.accent_bg } else { p.bg_hover }))
+                            .tooltip(ui_rich_tooltip(
+                                "空白团队",
+                                "blank",
+                                "不预设额外常驻成员，由 @coord 协调官按任务需要随时动态孵化临时或常驻角色。",
+                                "初始阵容：@coord (coordinator)",
+                                p,
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|app, _, _, cx| {
@@ -3515,56 +3627,76 @@ impl WorkspaceApp {
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_size(crate::theme::ui_px(11.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if is_blank {
-                                                p.accent
-                                            } else {
-                                                p.text_primary
-                                            })
-                                            .child("空白团队 (仅 @coord)"),
-                                    ),
+                                    .text_size(crate::theme::ui_px(11.0))
+                                    .font_weight(if is_blank {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_blank { p.accent } else { p.text_primary })
+                                    .child("空白团队"),
                             )
                             .child(
                                 div()
-                                    .mt_0p5()
+                                    .px_1()
+                                    .rounded(px(3.0))
+                                    .bg(p.bg_elevated)
                                     .text_size(crate::theme::ui_px(9.5))
                                     .text_color(p.text_muted)
-                                    .child("不预设额外成员，由 @coord 按需动态孵化"),
+                                    .child("仅 @coord"),
                             ),
                     );
 
-                    for (ti, tmpl) in tmpl_list.iter().enumerate() {
-                        let is_sel = cur_template_id == tmpl.id;
+                    for (ti, tmpl) in filtered_tmpls.iter().enumerate() {
+                        let is_sel = !is_blank && cur_template_id == tmpl.id;
                         let tid = tmpl.id.clone();
                         let tmode = tmpl.mode.clone();
                         let tgov = tmpl.governance.clone();
-                        let tlabel = if tmpl.name.trim().is_empty() {
+                        let display_name = if tmpl.name.trim().is_empty() {
                             tmpl.id.clone()
                         } else {
-                            format!("{} · {}", tmpl.id, tmpl.name)
+                            tmpl.name.trim().to_string()
                         };
-                        let tdesc = if tmpl.description.trim().is_empty() {
-                            format!("预设 {} 个角色", tmpl.roles.len())
+                        let tip_badge = if !tmpl.governance.trim().is_empty() {
+                            format!("{} · {}", tmpl.id, tmpl.governance.trim())
+                        } else if !tmpl.mode.trim().is_empty() {
+                            format!("{} · {}", tmpl.id, tmpl.mode.trim())
                         } else {
-                            tmpl.description.clone()
+                            tmpl.id.clone()
                         };
-                        tmpl_cards = tmpl_cards.child(
+                        let tip_body = if tmpl.description.trim().is_empty() {
+                            format!("预设 {} 个协作角色。", tmpl.roles.len())
+                        } else {
+                            tmpl.description.trim().to_string()
+                        };
+                        let mut roster_parts = vec!["@coord".to_string()];
+                        for r in &tmpl.roles {
+                            roster_parts.push(format!("@{} ({}/{})", r.name, r.role, r.driver));
+                        }
+                        let tip_footer = format!("阵容：{}", roster_parts.join(" · "));
+                        let role_badge = format!("+{} 角色", tmpl.roles.len());
+
+                        tmpl_pills = tmpl_pills.child(
                             div()
                                 .id(("ns-tmpl", ti))
-                                .w(px(236.0))
-                                .p_2()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2p5()
+                                .py_1p5()
                                 .rounded(px(6.0))
                                 .cursor(CursorStyle::PointingHand)
                                 .bg(if is_sel { p.accent_bg } else { p.bg_sidebar })
                                 .border_1()
                                 .border_color(if is_sel { p.accent } else { p.border })
+                                .hover(move |s| s.bg(if is_sel { p.accent_bg } else { p.bg_hover }))
+                                .tooltip(ui_rich_tooltip(
+                                    display_name.clone(),
+                                    tip_badge,
+                                    tip_body,
+                                    tip_footer,
+                                    p,
+                                ))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |app, _, _, cx| {
@@ -3588,112 +3720,46 @@ impl WorkspaceApp {
                                 )
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(crate::theme::ui_px(11.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if is_sel {
-                                                    p.accent
-                                                } else {
-                                                    p.text_primary
-                                                })
-                                                .truncate()
-                                                .child(tlabel),
-                                        )
-                                        .when(!tmpl.mode.trim().is_empty(), |r| {
-                                            r.child(
-                                                div()
-                                                    .px_1()
-                                                    .rounded(px(3.0))
-                                                    .bg(p.bg_elevated)
-                                                    .font_family(SharedString::from("Menlo"))
-                                                    .text_size(crate::theme::ui_px(9.0))
-                                                    .text_color(p.text_muted)
-                                                    .child(tmpl.mode.clone()),
-                                            )
-                                        }),
+                                        .text_size(crate::theme::ui_px(11.0))
+                                        .font_weight(if is_sel {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if is_sel { p.accent } else { p.text_primary })
+                                        .child(display_name),
                                 )
                                 .child(
                                     div()
-                                        .mt_0p5()
+                                        .px_1()
+                                        .rounded(px(3.0))
+                                        .bg(p.bg_elevated)
                                         .text_size(crate::theme::ui_px(9.5))
                                         .text_color(p.text_muted)
-                                        .child(tdesc),
+                                        .child(role_badge),
                                 ),
                         );
                     }
 
-                    let gov_choices = [
-                        ("cooperative", "协同分治 cooperative (默认)", "并行分治无强制对抗，互不重叠目录并发修改"),
-                        ("adversarial", "红蓝对抗 adversarial", "严格单写锁串行移交 + REVIEW/PASS 门控"),
-                        ("open", "自由研讨 open", "无写锁移交与洁净树阻断，适合调研与脑暴"),
-                    ];
-                    let gov_row = div().flex().gap_1p5().flex_shrink_0().children(
-                        gov_choices.into_iter().enumerate().map(|(gi, (gval, gtitle, gdesc))| {
-                            let act = cur_governance == gval;
-                            let g_set = gval.to_string();
-                            div()
-                                .id(("ns-gov", gi))
-                                .flex_1()
-                                .min_w_0()
-                                .p_1p5()
-                                .rounded(px(6.0))
-                                .cursor(CursorStyle::PointingHand)
-                                .bg(if act { p.accent_bg } else { p.bg_sidebar })
-                                .border_1()
-                                .border_color(if act { p.accent } else { p.border })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |app, _, _, cx| {
-                                        if let Some(ModalState::NewSession { governance, .. }) =
-                                            &mut app.modal
-                                        {
-                                            *governance = g_set.clone();
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(crate::theme::ui_px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if act { p.accent } else { p.text_primary })
-                                        .truncate()
-                                        .child(gtitle),
-                                )
-                                .child(
-                                    div()
-                                        .mt_0p5()
-                                        .text_size(crate::theme::ui_px(9.0))
-                                        .text_color(p.text_muted)
-                                        .child(gdesc),
-                                )
-                        }),
-                    );
-
                     body = body
-                        .child(field_label("协作治理机制 (Governance)", p))
+                        .child(field_label_with_help(
+                            "ns-help-gov",
+                            "协作治理机制",
+                            "协作治理机制对照",
+                            "· 协同分治 (cooperative)：默认推荐，并行分治无强制交锁对抗\n· 红蓝对抗 (adversarial)：@coord 只读裁判 + 强制交审交锁 + @verifier 门控\n· 自由研讨 (open)：零写锁与洁净树门控，适合调研与方案脑暴",
+                            p,
+                        ))
                         .child(gov_row)
-                        .child(field_label("团队预设模板", p))
-                        .child(tmpl_cards)
-                        .child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(5.0))
-                                .bg(p.bg_sidebar)
-                                .border_1()
-                                .border_color(p.border)
-                                .text_size(crate::theme::ui_px(10.0))
-                                .text_color(p.text_secondary)
-                                .child(roles_preview),
-                        );
+                        .child(active_selection_hint(active_gov_hint, p))
+                        .child(field_label_with_help(
+                            "ns-help-tmpl",
+                            "团队预设模板",
+                            "团队预设模板说明",
+                            "仅展示适配当前会话模式的预设阵容。选择预设将自动创建角色并初始化 .hive/roles/*.md 灵魂文件；支持在 ~/.hive/templates/*.toml 自定义扩展。",
+                            p,
+                        ))
+                        .child(tmpl_pills)
+                        .child(active_selection_hint(tmpl_active_hint, p));
                 }
 
                 body = body
@@ -4239,7 +4305,7 @@ impl WorkspaceApp {
 
                 modal_shell(
                     "新建会话",
-                    540.0,
+                    ns_modal_w,
                     p,
                     cx,
                     body,
@@ -6100,6 +6166,50 @@ fn field_label(text: &'static str, p: crate::theme::ThemePalette) -> gpui::Div {
         .font_weight(FontWeight::MEDIUM)
         .text_color(p.text_secondary)
         .child(text)
+}
+
+fn field_label_with_help(
+    id: &'static str,
+    text: &'static str,
+    help_title: &'static str,
+    help_body: &'static str,
+    p: crate::theme::ThemePalette,
+) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .flex_shrink_0()
+        .child(field_label(text, p))
+        .child(
+            div()
+                .id(id)
+                .w(px(16.0))
+                .h(px(16.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .cursor(CursorStyle::PointingHand)
+                .hover(move |s| s.bg(p.bg_hover))
+                .tooltip(ui_rich_tooltip(help_title, "", help_body, "", p))
+                .child(ui_icon(UiIcon::MessageCircleQuestion, 12.0, p.text_muted)),
+        )
+}
+
+fn active_selection_hint(text: impl Into<SharedString>, p: crate::theme::ThemePalette) -> gpui::Div {
+    div()
+        .flex()
+        .items_start()
+        .gap_1()
+        .flex_shrink_0()
+        .px_1p5()
+        .py(px(2.0))
+        .text_size(crate::theme::ui_px(10.0))
+        .line_height(px(14.5))
+        .text_color(p.text_muted)
+        .child(div().flex_shrink_0().text_color(p.accent).child("ⓘ"))
+        .child(div().flex_1().min_w_0().child(text.into()))
 }
 
 fn swatch(color: gpui::Hsla, border: gpui::Hsla) -> gpui::Div {
