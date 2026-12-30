@@ -1608,33 +1608,84 @@ impl Element for TerminalCanvasElement {
         let marked_text = view_ref.marked_text.clone();
         let focused = view_ref.focus_handle.is_focused(window);
         let font_family = view_ref.font_family.clone();
-        let font_size_f = view_ref.font_size.clamp(10.0, 24.0);
+        let base_font_size_f = view_ref.font_size.clamp(10.0, 24.0);
         let base_weight = resolve_term_font_weight(view_ref.font_weight);
-        let line_height_f = compute_term_line_height(font_size_f, view_ref.line_height_ratio);
+        let base_line_height_f =
+            compute_term_line_height(base_font_size_f, view_ref.line_height_ratio);
         let search_query = view_ref.search_query.trim().to_lowercase();
         let active_search_match = view_ref.active_search_match.clone();
         let hovered_link_id = view_ref.hovered_link_id;
 
-        let font_size = px(font_size_f);
-        let line_height = px(line_height_f);
-
         // Verify true fixed-pitch advance width via CoreText glyph metrics (guards against
         // uninstalled/private names like "SF Mono" falling back to proportional Helvetica).
-        let (effective_family, base_font, cell_width_f) = resolve_verified_monospace_font(
-            window,
-            &font_family,
-            font_size,
-            base_weight,
-            palette.term_fg,
-        );
+        let (mut effective_family, mut base_font, base_cell_width_f) =
+            resolve_verified_monospace_font(
+                window,
+                &font_family,
+                px(base_font_size_f),
+                base_weight,
+                palette.term_fg,
+            );
+
+        let inner_w =
+            (f32::from(bounds.size.width) - TERM_PADDING_X * 2.0).max(base_cell_width_f * 20.0);
+        let inner_h =
+            (f32::from(bounds.size.height) - TERM_PADDING_Y * 2.0).max(base_line_height_f * 6.0);
+        let native_cols = ((inner_w / base_cell_width_f).floor() as usize).clamp(20, 360);
+
+        // When an active Terminal client (`tmux`) is simultaneously viewing this shared PTY,
+        // keep the PTY column count locked to Terminal's full width and smoothly auto-scale
+        // Desktop's CoreText vector font so BOTH screens fill 100% width with identical columns
+        // and zero soft-wrap mismatch.
+        let mut font_size_f = base_font_size_f;
+        let mut cell_width_f = base_cell_width_f;
+        let mut line_height_f = base_line_height_f;
+        if let Some(peer_tc) = session.target_terminal_peer_cols() {
+            let tc = peer_tc.clamp(20, 360);
+            if tc != native_cols {
+                let desired_cw = inner_w / (tc as f32);
+                let ratio = (desired_cw / base_cell_width_f).clamp(0.45, 1.22);
+                let mut scaled_fs = (base_font_size_f * ratio).clamp(5.5, 26.0);
+                let (fam1, f1, mut measured_cw) = resolve_verified_monospace_font(
+                    window,
+                    &font_family,
+                    px(scaled_fs),
+                    base_weight,
+                    palette.term_fg,
+                );
+                effective_family = fam1;
+                base_font = f1;
+                if measured_cw * (tc as f32) > inner_w {
+                    let fix = (inner_w / (measured_cw * (tc as f32))) * 0.996;
+                    scaled_fs = (scaled_fs * fix).max(5.5);
+                    let (fam2, f2, cw2) = resolve_verified_monospace_font(
+                        window,
+                        &font_family,
+                        px(scaled_fs),
+                        base_weight,
+                        palette.term_fg,
+                    );
+                    effective_family = fam2;
+                    base_font = f2;
+                    measured_cw = cw2;
+                }
+                font_size_f = scaled_fs;
+                cell_width_f = if desired_cw >= measured_cw && desired_cw <= measured_cw * 1.06 {
+                    desired_cw
+                } else {
+                    measured_cw
+                };
+                line_height_f =
+                    compute_term_line_height(font_size_f, view_ref.line_height_ratio);
+            }
+        }
+
+        let font_size = px(font_size_f);
         let cell_width = px(cell_width_f);
+        let line_height = px(line_height_f);
+        let avail_rows = ((inner_h / line_height_f).floor() as usize).clamp(6, 160);
 
-        let inner_w = (f32::from(bounds.size.width) - TERM_PADDING_X * 2.0).max(cell_width_f * 20.0);
-        let inner_h = (f32::from(bounds.size.height) - TERM_PADDING_Y * 2.0).max(line_height_f * 6.0);
-        let phys_cols = ((inner_w / cell_width_f).floor() as usize).clamp(20, 360);
-        let phys_rows = ((inner_h / line_height_f).floor() as usize).clamp(6, 160);
-
-        let (cols, rows_count) = session.resize_with_focus(phys_cols, phys_rows, focused);
+        let (cols, rows_count) = session.resize_with_focus(native_cols, avail_rows, focused);
 
         let mut bg_quads: Vec<PaintQuad> = Vec::with_capacity(rows_count * 2);
         let mut row_texts: Vec<String> = vec![String::with_capacity(cols); rows_count];

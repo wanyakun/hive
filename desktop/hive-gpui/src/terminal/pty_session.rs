@@ -577,7 +577,8 @@ pub struct TerminalSession {
     last_focus_notify_ms: AtomicU64,
     local_canvas_size: Mutex<(usize, usize)>,
     local_focused: AtomicBool,
-    peer_min_size: Mutex<Option<(usize, usize)>>,
+    terminal_peer_cols: Mutex<Option<usize>>,
+    peer_min_rows: Mutex<Option<usize>>,
     suppress_pty_replies: Arc<AtomicBool>,
     hosted_ctrl: Mutex<Option<UnixStream>>,
     term: Arc<Mutex<Term<TermEventProxy>>>,
@@ -707,6 +708,13 @@ impl TerminalSession {
 
     pub fn child_pid(&self) -> u32 {
         self.child_pid
+    }
+
+    /// Returns the active visible Terminal peer's authoritative column count when a Terminal
+    /// client (`tmux`) is simultaneously viewing this shared PTY, allowing Desktop's GPUI canvas
+    /// to smoothly auto-scale its vector font so both screens fill 100% width with identical columns.
+    pub fn target_terminal_peer_cols(&self) -> Option<usize> {
+        *self.terminal_peer_cols.lock()
     }
 
     /// Evaluates the real-time interactive Agent CLI turn state (`Idle` / `Working` /
@@ -1052,6 +1060,15 @@ impl TerminalSession {
             std::process::id(),
             NEXT_VIEWPORT_CLIENT_SEQ.fetch_add(1, Ordering::Relaxed)
         );
+        let init_vp_snap = pty_host::inspect_client_viewport(
+            &hive_home,
+            &conn.pty_id,
+            &viewport_client_id,
+            cols,
+            rows,
+        );
+        let init_term_peer_cols = init_vp_snap.terminal_peer_cols.map(|c| c as usize);
+        let init_peer_min_rows = init_vp_snap.peer_min_rows.map(|r| r as usize);
 
         let sess = Arc::new(Self {
             title: title_arc,
@@ -1068,7 +1085,8 @@ impl TerminalSession {
             last_focus_notify_ms: AtomicU64::new(0),
             local_canvas_size: Mutex::new((cols, rows)),
             local_focused: AtomicBool::new(false),
-            peer_min_size: Mutex::new(None),
+            terminal_peer_cols: Mutex::new(init_term_peer_cols),
+            peer_min_rows: Mutex::new(init_peer_min_rows),
             suppress_pty_replies,
             hosted_ctrl: Mutex::new(Some(ctrl_stream)),
             term: term.clone(),
@@ -1340,7 +1358,8 @@ impl TerminalSession {
             last_focus_notify_ms: AtomicU64::new(0),
             local_canvas_size: Mutex::new((cols, rows)),
             local_focused: AtomicBool::new(true),
-            peer_min_size: Mutex::new(None),
+            terminal_peer_cols: Mutex::new(None),
+            peer_min_rows: Mutex::new(None),
             suppress_pty_replies,
             hosted_ctrl: Mutex::new(None),
             term: term.clone(),
@@ -1720,11 +1739,10 @@ impl TerminalSession {
                 canvas_cols,
                 canvas_rows,
                 Some(true),
+                false,
             );
-            *self.peer_min_size.lock() = snap
-                .peer_min_cols
-                .zip(snap.peer_min_rows)
-                .map(|(c, r)| (c as usize, r as usize));
+            *self.terminal_peer_cols.lock() = snap.terminal_peer_cols.map(|c| c as usize);
+            *self.peer_min_rows.lock() = snap.peer_min_rows.map(|r| r as usize);
             (snap.eff_cols as usize, snap.eff_rows as usize)
         } else {
             *self.last_size.lock()
@@ -1797,19 +1815,21 @@ impl TerminalSession {
                     canvas_cols,
                     canvas_rows,
                     Some(is_focused),
+                    false,
                 );
-                *self.peer_min_size.lock() = snap
-                    .peer_min_cols
-                    .zip(snap.peer_min_rows)
-                    .map(|(c, r)| (c as usize, r as usize));
+                *self.terminal_peer_cols.lock() = snap.terminal_peer_cols.map(|c| c as usize);
+                *self.peer_min_rows.lock() = snap.peer_min_rows.map(|r| r as usize);
                 self.suppress_pty_replies
                     .store(snap.peer_count > 0 && !is_focused, Ordering::Release);
             }
         }
 
-        let (eff_cols, eff_rows) = match *self.peer_min_size.lock() {
-            Some((pc, pr)) => (canvas_cols.min(pc).max(20), canvas_rows.min(pr).max(6)),
-            None => (canvas_cols, canvas_rows),
+        let eff_cols = (*self.terminal_peer_cols.lock())
+            .unwrap_or(canvas_cols)
+            .clamp(20, 400);
+        let eff_rows = match *self.peer_min_rows.lock() {
+            Some(pr) => canvas_rows.min(pr).max(6),
+            None => canvas_rows,
         };
         let eff_changed = {
             let mut prev = self.last_size.lock();
@@ -1867,16 +1887,17 @@ impl TerminalSession {
             canvas_cols,
             canvas_rows,
         );
-        *self.peer_min_size.lock() = snap
-            .peer_min_cols
-            .zip(snap.peer_min_rows)
-            .map(|(c, r)| (c as usize, r as usize));
+        let next_term_cols = snap.terminal_peer_cols.map(|c| c as usize);
+        let prev_term_cols = *self.terminal_peer_cols.lock();
+        *self.terminal_peer_cols.lock() = next_term_cols;
+        *self.peer_min_rows.lock() = snap.peer_min_rows.map(|r| r as usize);
         self.suppress_pty_replies
             .store(snap.peer_count > 0 && !is_focused, Ordering::Release);
 
-        let (eff_cols, eff_rows) = match *self.peer_min_size.lock() {
-            Some((pc, pr)) => (canvas_cols.min(pc).max(20), canvas_rows.min(pr).max(6)),
-            None => (canvas_cols, canvas_rows),
+        let eff_cols = next_term_cols.unwrap_or(canvas_cols).clamp(20, 400);
+        let eff_rows = match *self.peer_min_rows.lock() {
+            Some(pr) => canvas_rows.min(pr).max(6),
+            None => canvas_rows,
         };
         let eff_changed = {
             let mut prev = self.last_size.lock();
@@ -1887,17 +1908,19 @@ impl TerminalSession {
                 true
             }
         };
-        if !eff_changed {
+        if !eff_changed && prev_term_cols == next_term_cols {
             return false;
         }
-        if let Some(ctrl) = self.hosted_ctrl.lock().as_mut() {
-            let _ = pty_host::send_resize_frame(ctrl, eff_cols as u16, eff_rows as u16);
-            self.initial_remote_sized.store(true, Ordering::Release);
+        if eff_changed {
+            if let Some(ctrl) = self.hosted_ctrl.lock().as_mut() {
+                let _ = pty_host::send_resize_frame(ctrl, eff_cols as u16, eff_rows as u16);
+                self.initial_remote_sized.store(true, Ordering::Release);
+            }
+            self.term.lock().resize(GridDimensions {
+                columns: eff_cols,
+                screen_lines: eff_rows,
+            });
         }
-        self.term.lock().resize(GridDimensions {
-            columns: eff_cols,
-            screen_lines: eff_rows,
-        });
         self.mark_dirty();
         true
     }

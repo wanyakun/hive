@@ -276,29 +276,35 @@ func TestSharedViewportMinGeometryAndUnregisterRestore(t *testing.T) {
 	home := t.TempDir()
 	pid := uint32(os.Getpid())
 
-	// Desktop registers 109x37 first
-	ec, er := SyncSharedViewportClient(home, "pty_vp_1", "desktop:1", pid, 109, 37, nil)
-	if ec != 109 || er != 37 {
-		t.Fatalf("expected 109x37 for single desktop client, got %dx%d", ec, er)
+	// Desktop scaled down (76x39) registers first
+	ec, er := SyncSharedViewportClient(home, "pty_vp_1", "desktop:1", pid, 76, 39, nil, false)
+	if ec != 76 || er != 39 {
+		t.Fatalf("expected 76x39 for single desktop client, got %dx%d", ec, er)
 	}
 
-	// Wider Terminal (129x59) attaches and claims focus -> must stay clamped to 109x37!
+	// Active Terminal (129x59) joins -> Terminal dictates full 129 cols (never shrunk to 76!), rows clamp to 39
 	claimTrue := true
-	ec, er = SyncSharedViewportClient(home, "pty_vp_1", "terminal:2", pid, 129, 59, &claimTrue)
-	if ec != 109 || er != 37 {
-		t.Fatalf("expected min envelope 109x37 when terminal 129x59 joins desktop 109x37, got %dx%d", ec, er)
+	ec, er = SyncSharedViewportClient(home, "pty_vp_1", "terminal:2", pid, 129, 59, &claimTrue, false)
+	if ec != 129 || er != 39 {
+		t.Fatalf("expected terminal-authoritative 129x39 when terminal 129x59 joins desktop 76x39, got %dx%d", ec, er)
 	}
 
-	// Stale dead PID client (40x12) must be pruned automatically
-	_, _ = SyncSharedViewportClient(home, "pty_vp_1", "dead:999", 999999, 40, 12, nil)
-	ec, er = SyncSharedViewportClient(home, "pty_vp_1", "terminal:2", pid, 129, 59, nil)
-	if ec != 109 || er != 37 {
-		t.Fatalf("dead PID should be pruned and leave 109x37, got %dx%d", ec, er)
+	// Stale dead PID terminal (40x12) must be pruned automatically
+	_, _ = SyncSharedViewportClient(home, "pty_vp_1", "terminal:dead", 999999, 40, 12, nil, false)
+	ec, er = SyncSharedViewportClient(home, "pty_vp_1", "terminal:2", pid, 129, 59, nil, false)
+	if ec != 129 || er != 39 {
+		t.Fatalf("dead PID should be pruned and leave 129x39, got %dx%d", ec, er)
 	}
 
-	// Desktop detaches -> Terminal immediately restores its full 129x59!
+	// Terminal becomes inactive (switched pane / detached tmux) -> Desktop immediately gets back 76x39
+	ec, er = SyncSharedViewportClient(home, "pty_vp_1", "terminal:2", pid, 129, 59, nil, true)
+	if ec != 76 || er != 39 {
+		t.Fatalf("expected desktop native 76x39 when terminal is inactive, got %dx%d", ec, er)
+	}
+
+	// Terminal becomes active again and Desktop detaches -> Terminal gets full 129x59!
 	UnregisterSharedViewportClient(home, "pty_vp_1", "desktop:1")
-	ec, er = SyncSharedViewportClient(home, "pty_vp_1", "terminal:2", pid, 129, 59, nil)
+	ec, er = SyncSharedViewportClient(home, "pty_vp_1", "terminal:2", pid, 129, 59, nil, false)
 	if ec != 129 || er != 59 {
 		t.Fatalf("expected full 129x59 after desktop detaches, got %dx%d", ec, er)
 	}
