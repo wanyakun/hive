@@ -3,6 +3,7 @@ package daemon
 import (
 	"encoding/json"
 
+	"github.com/wanyakun/hive/internal/config"
 	"github.com/wanyakun/hive/internal/store"
 )
 
@@ -55,16 +56,18 @@ type PingResult struct {
 }
 
 type CreateSessionParams struct {
-	Name        string              `json:"name"`
-	RepoRoot    string              `json:"repo_root"`
-	Mode        string              `json:"mode,omitempty"`
-	Governance  string              `json:"governance,omitempty"`
-	Template    string              `json:"template,omitempty"`
-	SubRepos    []store.SubRepoSpec `json:"sub_repos,omitempty"`
-	CoordDriver string              `json:"coord_driver"`
-	CoordModel  string              `json:"coord_model"`
-	Phase       string              `json:"phase"`
-	Empty       bool                `json:"empty"`
+	Name        string                  `json:"name"`
+	RepoRoot    string                  `json:"repo_root"`
+	Mode        string                  `json:"mode,omitempty"`
+	Governance  string                  `json:"governance,omitempty"`
+	Template    string                  `json:"template,omitempty"`
+	Members     []config.MemberTemplate `json:"members,omitempty"`
+	HasRoster   bool                    `json:"has_roster,omitempty"`
+	SubRepos    []store.SubRepoSpec     `json:"sub_repos,omitempty"`
+	CoordDriver string                  `json:"coord_driver"`
+	CoordModel  string                  `json:"coord_model"`
+	Phase       string                  `json:"phase"`
+	Empty       bool                    `json:"empty"`
 }
 
 type ScanChildrenParams struct {

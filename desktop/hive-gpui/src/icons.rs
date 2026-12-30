@@ -2,6 +2,7 @@ use gpui::{
     AnyElement, AnyView, App, FontWeight, Hsla, SharedString, Svg, Window, div, img, prelude::*,
     px, svg,
 };
+use unicode_width::UnicodeWidthChar;
 
 use crate::brand_logos::agent_color_brand_image;
 use crate::theme::{ThemePalette, hex};
@@ -212,6 +213,72 @@ pub fn ui_tooltip(
     }
 }
 
+/// Soft-wraps multi-line tooltip copy by terminal display column width (CJK = 2 cols, ASCII = 1 col)
+/// so text inside GPUI tooltip overlays never overflows its bubble width at any font size.
+pub fn wrap_tooltip_lines(raw: &str, max_cols: usize) -> Vec<String> {
+    let limit = max_cols.max(12);
+    let mut out = Vec::new();
+    for para in raw.split('\n') {
+        let trimmed = para.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cont_indent = if trimmed.starts_with("· ") || trimmed.starts_with("- ") {
+            "  "
+        } else {
+            ""
+        };
+        let mut cur = String::new();
+        let mut cur_w = 0usize;
+        let mut last_break_byte: Option<usize> = None;
+        let mut last_break_w = 0usize;
+        for ch in trimmed.chars() {
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+            if cur_w + cw > limit && !cur.is_empty() {
+                if let Some(b_idx) = last_break_byte {
+                    let head = cur[..b_idx].trim_end().to_string();
+                    let tail = cur[b_idx..].trim_start().to_string();
+                    if !head.is_empty() {
+                        out.push(head);
+                    }
+                    cur = format!("{cont_indent}{tail}");
+                    cur_w = cur
+                        .chars()
+                        .map(|c| UnicodeWidthChar::width(c).unwrap_or(1).max(1))
+                        .sum();
+                    last_break_byte = None;
+                    last_break_w = 0;
+                    if cur_w + cw > limit && !cur.trim().is_empty() {
+                        out.push(cur.trim_end().to_string());
+                        cur = cont_indent.to_string();
+                        cur_w = cont_indent.len();
+                    }
+                } else {
+                    out.push(cur.trim_end().to_string());
+                    cur = cont_indent.to_string();
+                    cur_w = cont_indent.len();
+                    last_break_byte = None;
+                    last_break_w = 0;
+                }
+            }
+            if cur.trim().is_empty() && ch == ' ' {
+                continue;
+            }
+            cur.push(ch);
+            cur_w += cw;
+            if ch == ' ' || matches!(ch, '，' | '。' | '；' | '：' | '、' | ',' | ';' | ')' | '）') {
+                last_break_byte = Some(cur.len());
+                last_break_w = cur_w;
+            }
+            let _ = last_break_w;
+        }
+        if !cur.trim().is_empty() {
+            out.push(cur.trim_end().to_string());
+        }
+    }
+    out
+}
+
 struct UiRichTooltipView {
     title: SharedString,
     badge: SharedString,
@@ -223,17 +290,12 @@ struct UiRichTooltipView {
 impl gpui::Render for UiRichTooltipView {
     fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let lines: Vec<String> = self
-            .body
-            .as_ref()
-            .split('\n')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect();
+        let body_lines = wrap_tooltip_lines(self.body.as_ref(), 44);
+        let footer_lines = wrap_tooltip_lines(self.footer.as_ref(), 44);
 
         div()
-            .max_w(px(360.0))
+            .w(crate::theme::ui_px(356.0))
+            .overflow_hidden()
             .px_2p5()
             .py_2()
             .rounded(px(7.0))
@@ -246,12 +308,17 @@ impl gpui::Render for UiRichTooltipView {
             .gap_1()
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(crate::theme::ui_px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
@@ -274,31 +341,45 @@ impl gpui::Render for UiRichTooltipView {
                         )
                     }),
             )
-            .when(!lines.is_empty(), |this| {
+            .when(!body_lines.is_empty(), |this| {
                 this.child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_0p5()
-                        .children(lines.into_iter().map(|line| {
+                        .children(body_lines.into_iter().map(|line| {
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_size(crate::theme::ui_px(10.5))
-                                .line_height(px(15.5))
+                                .line_height(crate::theme::ui_px(15.5))
                                 .text_color(p.text_secondary)
                                 .child(line)
                         })),
                 )
             })
-            .when(!self.footer.is_empty(), |this| {
+            .when(!footer_lines.is_empty(), |this| {
                 this.child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .pt_1()
                         .border_t_1()
                         .border_color(p.border)
-                        .text_size(crate::theme::ui_px(10.0))
-                        .line_height(px(14.5))
-                        .text_color(p.accent)
-                        .child(self.footer.clone()),
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .children(footer_lines.into_iter().map(|line| {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(crate::theme::ui_px(10.0))
+                                .line_height(crate::theme::ui_px(14.5))
+                                .text_color(p.accent)
+                                .child(line)
+                        })),
                 )
             })
     }
@@ -795,5 +876,25 @@ mod tests {
                 "icon {icon:?} must be monochrome stroke or fill SVG"
             );
         }
+    }
+
+    #[test]
+    fn test_wrap_tooltip_lines_cjk_and_ascii_bounds() {
+        let sample = "· 协同分治 (cooperative)：默认推荐，并行分治无强制交锁对抗，互不重叠的子仓库或非 Git 普通子文件夹 (scoped_dir) 可 100% 并发修改。\n· 红蓝对抗 (adversarial)：@coord 只读裁判 + 强制交审交锁 + @verifier 门控。";
+        let lines = wrap_tooltip_lines(sample, 44);
+        assert!(lines.len() >= 4, "expected wrapped lines, got {lines:?}");
+        for line in &lines {
+            let cols: usize = line
+                .chars()
+                .map(|c| UnicodeWidthChar::width(c).unwrap_or(1).max(1))
+                .sum();
+            assert!(
+                cols <= 44,
+                "line exceeded 44 cols ({cols}): {line:?}"
+            );
+        }
+        let joined: String = lines.iter().map(|l| l.trim()).collect::<Vec<_>>().join("");
+        assert!(joined.contains("scoped_dir"));
+        assert!(joined.contains("@verifier"));
     }
 }

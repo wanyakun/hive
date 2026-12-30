@@ -9,6 +9,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/wanyakun/hive/internal/config"
 	"github.com/wanyakun/hive/internal/memory"
 	"github.com/wanyakun/hive/internal/store"
 )
@@ -320,5 +321,94 @@ func TestSoulListReadWriteAndPathTraversalGuard(t *testing.T) {
 	}
 	if !strings.Contains(memAfter.Content, "采用统一 SOUL 读写 RPC") {
 		t.Fatalf("expected auto-summarized milestone in MEMORY.md, got:\n%s", memAfter.Content)
+	}
+}
+
+func TestSessionCreateWithCustomRosterAndTemplateOverrides(t *testing.T) {
+	ctx := context.Background()
+	_, _, cli := startTestDaemon(t)
+	repo := initGitRepoForDaemon(t)
+
+	// 1. Preset template with overridden drivers/models on scout & builder (still seeds SOUL files).
+	var resPreset store.CreateSessionResult
+	if err := cli.Call(ctx, "session.create", CreateSessionParams{
+		Name:        "preset-override",
+		RepoRoot:    repo,
+		Mode:        "team",
+		Governance:  "cooperative",
+		Template:    "multirepo-cooperative",
+		CoordDriver: "claude",
+		CoordModel:  "claude-opus-4-6",
+		HasRoster:   true,
+		Members: []config.MemberTemplate{
+			{Name: "scout", Role: "worker", Driver: "gemini", Model: "gemini-2.5-pro"},
+			{Name: "builder", Role: "worker", Driver: "codex", Model: "gpt-5.4"},
+		},
+	}, &resPreset); err != nil {
+		t.Fatalf("session.create preset override failed: %v", err)
+	}
+	byName := map[string]store.Member{}
+	for _, m := range resPreset.Members {
+		byName[m.Name] = m
+	}
+	if byName["coord"].Driver != "claude" || byName["coord"].Model != "claude-opus-4-6" {
+		t.Fatalf("unexpected @coord: %+v", byName["coord"])
+	}
+	if byName["scout"].Driver != "gemini" || byName["scout"].Model != "gemini-2.5-pro" || byName["scout"].WorkspaceMode != "readonly" {
+		t.Fatalf("unexpected @scout override (workspace should inherit template readonly): %+v", byName["scout"])
+	}
+	if byName["builder"].Driver != "codex" || byName["builder"].Model != "gpt-5.4" {
+		t.Fatalf("unexpected @builder override: %+v", byName["builder"])
+	}
+	if memory.LoadMemberSoul(repo, "scout", "") == "" {
+		t.Fatalf("expected template SOUL seeded for @scout")
+	}
+
+	// 2. Custom team roster with multiple custom roles (worker, verifier, monitor).
+	var resCustom store.CreateSessionResult
+	if err := cli.Call(ctx, "session.create", CreateSessionParams{
+		Name:        "custom-squad",
+		RepoRoot:    repo,
+		Mode:        "team",
+		Governance:  "cooperative",
+		CoordDriver: "agy",
+		HasRoster:   true,
+		Members: []config.MemberTemplate{
+			{Name: "backend", Role: "worker", Driver: "codex", Model: "gpt-5.4"},
+			{Name: "qa-lead", Role: "verifier", Driver: "claude", Model: "claude-sonnet-4-6"},
+			{Name: "watch", Role: "monitor", Driver: "agy"},
+		},
+	}, &resCustom); err != nil {
+		t.Fatalf("session.create custom roster failed: %v", err)
+	}
+	if len(resCustom.Members) != 4 {
+		t.Fatalf("expected 4 members (@coord + 3 custom), got %d", len(resCustom.Members))
+	}
+	customMap := map[string]store.Member{}
+	for _, m := range resCustom.Members {
+		customMap[m.Name] = m
+	}
+	if customMap["qa-lead"].Role != "verifier" || customMap["qa-lead"].Model != "claude-sonnet-4-6" {
+		t.Fatalf("unexpected custom @qa-lead: %+v", customMap["qa-lead"])
+	}
+	if customMap["watch"].Role != "monitor" || customMap["watch"].WorkspaceMode != "readonly" {
+		t.Fatalf("expected monitor default readonly workspace: %+v", customMap["watch"])
+	}
+
+	// 3. Coord-only explicit empty roster (HasRoster=true, Members=nil).
+	var resCoordOnly store.CreateSessionResult
+	if err := cli.Call(ctx, "session.create", CreateSessionParams{
+		Name:        "coord-only",
+		RepoRoot:    repo,
+		Mode:        "team",
+		Governance:  "cooperative",
+		CoordDriver: "agy",
+		HasRoster:   true,
+		Members:     []config.MemberTemplate{},
+	}, &resCoordOnly); err != nil {
+		t.Fatalf("session.create coord-only failed: %v", err)
+	}
+	if len(resCoordOnly.Members) != 1 || resCoordOnly.Members[0].Name != "coord" {
+		t.Fatalf("expected only @coord, got %+v", resCoordOnly.Members)
 	}
 }

@@ -844,6 +844,16 @@ pub fn load_attachment_thumbnail_bgra(path: &str) -> Option<(Arc<RenderImage>, u
     Some((render_img, orig_w, orig_h))
 }
 
+#[derive(Clone)]
+pub struct NewSessionRoleRow {
+    pub name_input: Entity<TextField>,
+    pub fixed_name: String,
+    pub role: String,
+    pub workspace: String,
+    pub driver: String,
+    pub model_input: Entity<TextField>,
+}
+
 pub enum ModalState {
     CommandPalette {
         query: Entity<TextField>,
@@ -867,9 +877,12 @@ pub enum ModalState {
         mode: String,
         governance: String,
         template_id: String,
+        custom_team: bool,
         templates: Vec<TeamTemplateDto>,
         driver: String,
         model_input: Entity<TextField>,
+        role_rows: Vec<NewSessionRoleRow>,
+        editing_role_picker: Option<usize>,
         sub_repos: Vec<SubRepoSelection>,
         enable_isolation: bool,
         isolation_kind: String,
@@ -11138,6 +11151,52 @@ impl WorkspaceApp {
         );
     }
 
+    pub fn build_new_session_role_row(
+        &self,
+        name: &str,
+        role: &str,
+        workspace: &str,
+        driver: &str,
+        model: &str,
+        cx: &mut Context<Self>,
+    ) -> NewSessionRoleRow {
+        let p = self.palette;
+        let clean_name = name.trim().trim_start_matches('@').to_string();
+        let name_val = clean_name.clone();
+        let model_val = model.trim().to_string();
+        let drv = if driver.trim().is_empty() {
+            self.preferred_installed_driver()
+        } else {
+            driver.trim().to_string()
+        };
+        let norm_role = match role.trim().to_ascii_lowercase().as_str() {
+            "verifier" => "verifier".to_string(),
+            "monitor" => "monitor".to_string(),
+            _ => "worker".to_string(),
+        };
+        let norm_ws = if workspace.trim().is_empty() {
+            if norm_role == "monitor" {
+                "readonly".to_string()
+            } else {
+                "inherit".to_string()
+            }
+        } else {
+            workspace.trim().to_string()
+        };
+        let name_input =
+            cx.new(|cx| TextField::new("角色名", p, cx).with_initial_value(name_val));
+        let model_input =
+            cx.new(|cx| TextField::new("自定义模型名（留空默认）", p, cx).with_initial_value(model_val));
+        NewSessionRoleRow {
+            name_input,
+            fixed_name: clean_name,
+            role: norm_role,
+            workspace: norm_ws,
+            driver: drv,
+            model_input,
+        }
+    }
+
     pub fn open_new_session_modal(
         &mut self,
         repo_root: String,
@@ -11244,9 +11303,12 @@ impl WorkspaceApp {
                 mode: "solo".to_string(),
                 governance: "cooperative".to_string(),
                 template_id: String::new(),
+                custom_team: false,
                 templates,
                 driver: default_driver,
                 model_input,
+                role_rows: Vec::new(),
+                editing_role_picker: None,
                 sub_repos,
                 enable_isolation: false,
                 isolation_kind: "branch".to_string(),

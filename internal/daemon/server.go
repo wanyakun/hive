@@ -512,6 +512,81 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 				return memoryErrResp(req.ID, terr)
 			}
 		}
+		if p.HasRoster && !strings.EqualFold(strings.TrimSpace(createIn.Mode), "solo") {
+			if len(p.Members) == 0 {
+				createIn.Templates = nil
+				createIn.Empty = true
+			} else {
+				presetByName := make(map[string]config.MemberTemplate, len(createIn.Templates))
+				for _, pt := range createIn.Templates {
+					presetByName[strings.ToLower(strings.TrimSpace(pt.Name))] = pt
+				}
+				seenNames := map[string]bool{"coord": true, "human": true, "system": true}
+				roster := make([]config.MemberTemplate, 0, len(p.Members))
+				for _, rm := range p.Members {
+					name := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rm.Name), "@"))
+					if name == "" {
+						return badParams(req.ID, fmt.Errorf("自定义团队角色名称不能为空"))
+					}
+					lower := strings.ToLower(name)
+					if seenNames[lower] {
+						return badParams(req.ID, fmt.Errorf("角色名称 %q 重复或为系统保留名", name))
+					}
+					seenNames[lower] = true
+
+					base := presetByName[lower]
+					role := strings.ToLower(strings.TrimSpace(rm.Role))
+					if role == "" {
+						role = strings.ToLower(strings.TrimSpace(base.Role))
+					}
+					if role == "" {
+						role = "worker"
+					}
+					drv := strings.ToLower(strings.TrimSpace(rm.Driver))
+					if drv == "" {
+						drv = strings.ToLower(strings.TrimSpace(base.Driver))
+					}
+					if drv == "" {
+						drv = coordDriver
+					}
+					ws := strings.ToLower(strings.TrimSpace(rm.Workspace))
+					if ws == "" {
+						ws = strings.ToLower(strings.TrimSpace(base.Workspace))
+					}
+					if ws == "" {
+						if role == "monitor" {
+							ws = "readonly"
+						} else {
+							ws = "inherit"
+						}
+					}
+					priRepo := strings.TrimSpace(rm.PrimaryRepo)
+					if priRepo == "" {
+						priRepo = strings.TrimSpace(base.PrimaryRepo)
+					}
+					scopePath := strings.TrimSpace(rm.ScopePath)
+					if scopePath == "" {
+						scopePath = strings.TrimSpace(base.ScopePath)
+					}
+					lifecycle := strings.ToLower(strings.TrimSpace(rm.Lifecycle))
+					if lifecycle == "" {
+						lifecycle = strings.ToLower(strings.TrimSpace(base.Lifecycle))
+					}
+					roster = append(roster, config.MemberTemplate{
+						Name:        name,
+						Role:        role,
+						Driver:      drv,
+						Model:       strings.TrimSpace(rm.Model),
+						Workspace:   ws,
+						PrimaryRepo: priRepo,
+						ScopePath:   scopePath,
+						Lifecycle:   lifecycle,
+					})
+				}
+				createIn.Templates = roster
+				createIn.Empty = false
+			}
+		}
 		res, err := s.store.CreateSession(ctx, createIn)
 		if err != nil {
 			return errResp(req.ID, err)

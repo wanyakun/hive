@@ -8,8 +8,8 @@ use gpui::{
 
 use crate::icons::{UiIcon, agent_brand_icon, ui_icon, ui_rich_tooltip, ui_tooltip};
 use crate::models::{
-    CreateProjectTabMode, Member, QuickCommand, SettingsCategory, SubRepoSpec, WorktreeBranchMatch,
-    WorktreeBranchMode, WorktreeRepoRow, aggregate_candidate_branches,
+    CreateProjectTabMode, Member, QuickCommand, SettingsCategory, SubRepoSpec, TemplateRoleDto,
+    WorktreeBranchMatch, WorktreeBranchMode, WorktreeRepoRow, aggregate_candidate_branches,
 };
 use crate::text_input::{TextField, TextFieldEvent};
 use crate::theme::ThemeId;
@@ -3373,9 +3373,12 @@ impl WorkspaceApp {
                 mode,
                 governance,
                 template_id,
+                custom_team,
                 templates,
                 driver,
                 model_input,
+                role_rows,
+                editing_role_picker,
                 sub_repos,
                 enable_isolation,
                 isolation_kind,
@@ -3391,9 +3394,16 @@ impl WorkspaceApp {
                 let cur_governance = governance.clone();
                 let is_solo = cur_mode == "solo";
                 let cur_template_id = template_id.clone();
+                let is_custom_team = *custom_team;
                 let tmpl_list = templates.clone();
                 let cur_driver = driver.clone();
                 let cur_model = model_in.read(cx).text().trim().to_string();
+                let cur_role_rows = role_rows.clone();
+                for rr in &cur_role_rows {
+                    ensure_notify_on_field_change(&rr.name_input, cx);
+                    ensure_notify_on_field_change(&rr.model_input, cx);
+                }
+                let cur_picker_slot = *editing_role_picker;
                 let cur_iso_enabled = *enable_isolation;
                 let cur_iso_kind = isolation_kind.clone();
                 let sub_list: Vec<SubRepoSelection> = sub_repos.clone();
@@ -3402,7 +3412,7 @@ impl WorkspaceApp {
 
                 let selected_sub_count = sub_list.iter().filter(|s| s.selected).count();
                 let has_selected_git_sub = sub_list.iter().any(|s| s.selected && s.spec.is_git);
-                let ns_modal_w = (win_w - 64.0).clamp(560.0, 680.0);
+                let ns_modal_w = (win_w - 64.0).clamp(580.0, 680.0);
 
                 let mode_choices: [(&'static str, &'static str, &'static str, &'static str, &'static str); 4] = [
                     (
@@ -3468,14 +3478,20 @@ impl WorkspaceApp {
                                         if let Some(ModalState::NewSession {
                                             mode,
                                             template_id,
+                                            custom_team,
                                             templates,
+                                            role_rows,
+                                            editing_role_picker,
                                             ..
                                         }) = &mut app.modal
                                         {
                                             *mode = val.to_string();
+                                            *editing_role_picker = None;
                                             if val == "solo" {
                                                 template_id.clear();
-                                            } else if !template_id.is_empty() {
+                                                *custom_team = false;
+                                                role_rows.clear();
+                                            } else if !*custom_team && !template_id.is_empty() {
                                                 let matches_mode = templates
                                                     .iter()
                                                     .find(|t| t.id == *template_id)
@@ -3486,6 +3502,7 @@ impl WorkspaceApp {
                                                     .unwrap_or(false);
                                                 if !matches_mode {
                                                     template_id.clear();
+                                                    role_rows.clear();
                                                 }
                                             }
                                         }
@@ -3515,7 +3532,7 @@ impl WorkspaceApp {
                     .p_3()
                     .max_h(px(modal_body_max_h))
                     .overflow_y_scroll()
-                    // 1. Session Mode Switcher: single-row 4-way compact capsules + 1-line active summary
+                    // 1. Session Mode Switcher: single-row 4-way compact capsules + 1-line pure text summary
                     .child(field_label_with_help(
                         "ns-help-mode",
                         "会话模式",
@@ -3526,7 +3543,7 @@ impl WorkspaceApp {
                     .child(mode_row)
                     .child(active_selection_hint(active_mode_hint, p));
 
-                // 2. Governance policy & mode-filtered preset templates when mode != solo
+                // 2. Governance policy & unified "团队设置" (Team Setup: presets with free model selection + custom team)
                 if !is_solo {
                     let gov_choices: [(&'static str, &'static str, &'static str, &'static str); 3] = [
                         (
@@ -3606,7 +3623,7 @@ impl WorkspaceApp {
                             }),
                     );
 
-                    // Filter templates strictly by active session mode
+                    // Filter preset templates strictly by active session mode
                     let filtered_tmpls: Vec<&crate::models::TeamTemplateDto> = tmpl_list
                         .iter()
                         .filter(|t| {
@@ -3615,9 +3632,10 @@ impl WorkspaceApp {
                         })
                         .collect();
 
-                    let is_blank = cur_template_id.is_empty()
-                        || !filtered_tmpls.iter().any(|t| t.id == cur_template_id);
-                    let selected_tmpl = if is_blank {
+                    let is_blank = !is_custom_team
+                        && (cur_template_id.is_empty()
+                            || !filtered_tmpls.iter().any(|t| t.id == cur_template_id));
+                    let selected_tmpl = if is_blank || is_custom_team {
                         None
                     } else {
                         filtered_tmpls
@@ -3626,21 +3644,17 @@ impl WorkspaceApp {
                             .find(|t| t.id == cur_template_id)
                     };
 
-                    let tmpl_active_hint = match selected_tmpl {
-                        Some(t) => {
-                            let mut parts = vec!["@coord".to_string()];
-                            for r in &t.roles {
-                                parts.push(format!("@{} ({})", r.name, r.driver));
-                            }
-                            let desc = t.description.trim();
-                            if desc.is_empty() {
-                                format!("阵容：{}", parts.join(" · "))
-                            } else {
-                                format!("阵容：{} — {}", parts.join(" · "), desc)
-                            }
+                    let team_active_hint = if is_custom_team {
+                        "自定义团队：自由增删角色并指定职责、智能体 CLI 与模型，@coord 固定负责统筹协调".to_string()
+                    } else if let Some(t) = selected_tmpl {
+                        let desc = t.description.trim();
+                        if desc.is_empty() {
+                            "预设固定角色职责，可在下方为每个角色自由切换智能体与模型".to_string()
+                        } else {
+                            desc.to_string()
                         }
-                        None => "阵容：仅初始化 @coord (coordinator)，可随时按需动态孵化角色"
-                            .to_string(),
+                    } else {
+                        "仅初始化 @coord 协调官，可在下方选择其智能体与模型，后续随时按需孵化角色".to_string()
                     };
 
                     let mut tmpl_pills = div().flex().flex_wrap().flex_shrink_0().gap_1p5().child(
@@ -3648,7 +3662,7 @@ impl WorkspaceApp {
                             .id("ns-tmpl-blank")
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap_1()
                             .px_2p5()
                             .py_1p5()
                             .rounded(px(6.0))
@@ -3658,19 +3672,27 @@ impl WorkspaceApp {
                             .border_color(if is_blank { p.accent } else { p.border })
                             .hover(move |s| s.bg(if is_blank { p.accent_bg } else { p.bg_hover }))
                             .tooltip(ui_rich_tooltip(
-                                "空白团队",
+                                "仅协调官",
                                 "blank",
-                                "不预设额外常驻成员，由 @coord 协调官按任务需要随时动态孵化临时或常驻角色。",
-                                "初始阵容：@coord (coordinator)",
+                                "不预设额外常驻成员，仅启动 @coord 协调官并按任务需要随时动态孵化临时或常驻角色。",
+                                "初始阵容：@coord (协调官)",
                                 p,
                             ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|app, _, _, cx| {
-                                    if let Some(ModalState::NewSession { template_id, .. }) =
-                                        &mut app.modal
+                                    if let Some(ModalState::NewSession {
+                                        template_id,
+                                        custom_team,
+                                        role_rows,
+                                        editing_role_picker,
+                                        ..
+                                    }) = &mut app.modal
                                     {
                                         template_id.clear();
+                                        *custom_team = false;
+                                        role_rows.clear();
+                                        *editing_role_picker = None;
                                     }
                                     cx.notify();
                                 }),
@@ -3684,24 +3706,16 @@ impl WorkspaceApp {
                                         FontWeight::MEDIUM
                                     })
                                     .text_color(if is_blank { p.accent } else { p.text_primary })
-                                    .child("空白团队"),
-                            )
-                            .child(
-                                div()
-                                    .px_1()
-                                    .rounded(px(3.0))
-                                    .bg(p.bg_elevated)
-                                    .text_size(crate::theme::ui_px(9.5))
-                                    .text_color(p.text_muted)
-                                    .child("仅 @coord"),
+                                    .child("仅协调官"),
                             ),
                     );
 
                     for (ti, tmpl) in filtered_tmpls.iter().enumerate() {
-                        let is_sel = !is_blank && cur_template_id == tmpl.id;
+                        let is_sel = !is_blank && !is_custom_team && cur_template_id == tmpl.id;
                         let tid = tmpl.id.clone();
                         let tmode = tmpl.mode.clone();
                         let tgov = tmpl.governance.clone();
+                        let troles = tmpl.roles.clone();
                         let display_name = if tmpl.name.trim().is_empty() {
                             tmpl.id.clone()
                         } else {
@@ -3715,7 +3729,7 @@ impl WorkspaceApp {
                             tmpl.id.clone()
                         };
                         let tip_body = if tmpl.description.trim().is_empty() {
-                            format!("预设 {} 个协作角色。", tmpl.roles.len())
+                            format!("预设 {} 个固定角色，可在下方自由更改各角色使用的驱动与模型。", tmpl.roles.len())
                         } else {
                             tmpl.description.trim().to_string()
                         };
@@ -3723,15 +3737,15 @@ impl WorkspaceApp {
                         for r in &tmpl.roles {
                             roster_parts.push(format!("@{} ({}/{})", r.name, r.role, r.driver));
                         }
-                        let tip_footer = format!("阵容：{}", roster_parts.join(" · "));
-                        let role_badge = format!("+{} 角色", tmpl.roles.len());
+                        let tip_footer = format!("默认阵容：{}", roster_parts.join(" · "));
+                        let role_badge = format!("+{}", tmpl.roles.len());
 
                         tmpl_pills = tmpl_pills.child(
                             div()
                                 .id(("ns-tmpl", ti))
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_1()
                                 .px_2p5()
                                 .py_1p5()
                                 .rounded(px(6.0))
@@ -3750,14 +3764,33 @@ impl WorkspaceApp {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |app, _, _, cx| {
+                                        let built_rows: Vec<_> = troles
+                                            .iter()
+                                            .map(|r| {
+                                                app.build_new_session_role_row(
+                                                    &r.name,
+                                                    &r.role,
+                                                    &r.workspace,
+                                                    &r.driver,
+                                                    &r.model,
+                                                    cx,
+                                                )
+                                            })
+                                            .collect();
                                         if let Some(ModalState::NewSession {
                                             mode,
                                             governance,
                                             template_id,
+                                            custom_team,
+                                            role_rows,
+                                            editing_role_picker,
                                             ..
                                         }) = &mut app.modal
                                         {
                                             *template_id = tid.clone();
+                                            *custom_team = false;
+                                            *role_rows = built_rows;
+                                            *editing_role_picker = None;
                                             if !tmode.trim().is_empty() {
                                                 *mode = tmode.clone();
                                             }
@@ -3784,12 +3817,807 @@ impl WorkspaceApp {
                                         .px_1()
                                         .rounded(px(3.0))
                                         .bg(p.bg_elevated)
+                                        .font_family(SharedString::from("Menlo"))
                                         .text_size(crate::theme::ui_px(9.5))
                                         .text_color(p.text_muted)
                                         .child(role_badge),
                                 ),
                         );
                     }
+
+                    // Custom Team pill
+                    tmpl_pills = tmpl_pills.child(
+                        div()
+                            .id("ns-tmpl-custom")
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if is_custom_team { p.accent_bg } else { p.bg_sidebar })
+                            .border_1()
+                            .border_color(if is_custom_team { p.accent } else { p.border })
+                            .hover(move |s| {
+                                s.bg(if is_custom_team {
+                                    p.accent_bg
+                                } else {
+                                    p.bg_hover
+                                })
+                            })
+                            .tooltip(ui_rich_tooltip(
+                                "自定义团队",
+                                "custom",
+                                "创建会话时自由增删多个自定义角色，独立配置每个角色的职责（开发/评审/巡检）、底层智能体与模型。",
+                                "点击下方「+ 添加角色」扩展团队阵容",
+                                p,
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|app, _, _, cx| {
+                                    let need_seed = matches!(
+                                        &app.modal,
+                                        Some(ModalState::NewSession { role_rows, .. }) if role_rows.is_empty()
+                                    );
+                                    let seed_row = if need_seed {
+                                        let pref = app.preferred_installed_driver();
+                                        Some(app.build_new_session_role_row(
+                                            "coder", "worker", "inherit", &pref, "", cx,
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(ModalState::NewSession {
+                                        template_id,
+                                        custom_team,
+                                        role_rows,
+                                        editing_role_picker,
+                                        ..
+                                    }) = &mut app.modal
+                                    {
+                                        template_id.clear();
+                                        *custom_team = true;
+                                        *editing_role_picker = None;
+                                        if let Some(r) = seed_row {
+                                            role_rows.push(r);
+                                        }
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(crate::theme::ui_px(11.0))
+                                    .font_weight(if is_custom_team {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_custom_team {
+                                        p.accent
+                                    } else {
+                                        p.text_primary
+                                    })
+                                    .child("自定义团队"),
+                            ),
+                    );
+
+                    // Helper closure to render the inline compact Driver + Model picker for a role slot
+                    // slot == 0 => @coord, slot == idx + 1 => role_rows[idx]
+                    let render_inline_picker =
+                        |slot: usize,
+                         slot_drv: &str,
+                         slot_model_in: &Entity<TextField>,
+                         cx: &mut Context<Self>| {
+                            let slot_cur_model = slot_model_in.read(cx).text().trim().to_string();
+                            let slot_presets = model_presets_for_driver(slot_drv);
+                            let minp = slot_model_in.clone();
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .p_2()
+                                .mt_1()
+                                .rounded(px(5.0))
+                                .bg(p.bg_canvas)
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_1()
+                                                .children(discovered.iter().enumerate().map(
+                                                    |(di, cli)| {
+                                                        let act = slot_drv == cli.name;
+                                                        let d_str = cli.name.to_string();
+                                                        let installed = cli.installed;
+                                                        div()
+                                                            .id(("ns-rp-drv", slot * 16 + di))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .px_2()
+                                                            .py(px(2.5))
+                                                            .rounded(px(4.0))
+                                                            .cursor(CursorStyle::PointingHand)
+                                                            .bg(if act {
+                                                                p.accent_bg
+                                                            } else {
+                                                                p.bg_sidebar
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if act {
+                                                                p.accent
+                                                            } else {
+                                                                p.border
+                                                            })
+                                                            .text_size(crate::theme::ui_px(10.5))
+                                                            .text_color(if act {
+                                                                p.accent
+                                                            } else if installed {
+                                                                p.text_primary
+                                                            } else {
+                                                                p.text_muted
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |app, _, _, cx| {
+                                                                        if let Some(
+                                                                            ModalState::NewSession {
+                                                                                driver,
+                                                                                model_input,
+                                                                                role_rows,
+                                                                                ..
+                                                                            },
+                                                                        ) = &mut app.modal
+                                                                        {
+                                                                            if slot == 0 {
+                                                                                if *driver != d_str {
+                                                                                    *driver =
+                                                                                        d_str.clone();
+                                                                                    model_input
+                                                                                        .update(
+                                                                                            cx,
+                                                                                            |f, cx| {
+                                                                                                f.clear(cx);
+                                                                                            },
+                                                                                        );
+                                                                                }
+                                                                            } else if let Some(rr) =
+                                                                                role_rows
+                                                                                    .get_mut(slot - 1)
+                                                                            {
+                                                                                if rr.driver != d_str
+                                                                                {
+                                                                                    rr.driver =
+                                                                                        d_str.clone();
+                                                                                    rr.model_input
+                                                                                        .update(
+                                                                                            cx,
+                                                                                            |f, cx| {
+                                                                                                f.clear(cx);
+                                                                                            },
+                                                                                        );
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .child(agent_brand_icon(
+                                                                cli.name,
+                                                                12.0,
+                                                                if act {
+                                                                    p.accent
+                                                                } else {
+                                                                    p.text_secondary
+                                                                },
+                                                            ))
+                                                            .child(cli.name)
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("ns-rp-done", slot))
+                                                .flex_shrink_0()
+                                                .px_2()
+                                                .py(px(2.5))
+                                                .rounded(px(4.0))
+                                                .cursor(CursorStyle::PointingHand)
+                                                .bg(p.bg_sidebar)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .text_size(crate::theme::ui_px(10.0))
+                                                .text_color(p.text_secondary)
+                                                .hover(move |s| s.bg(p.bg_hover))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|app, _, _, cx| {
+                                                        if let Some(ModalState::NewSession {
+                                                            editing_role_picker,
+                                                            ..
+                                                        }) = &mut app.modal
+                                                        {
+                                                            *editing_role_picker = None;
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("收起"),
+                                        ),
+                                )
+                                .child(
+                                    div().flex().flex_wrap().gap_1().children(
+                                        slot_presets.into_iter().enumerate().map(
+                                            |(mi, (val, label))| {
+                                                let is_sel = slot_cur_model == val;
+                                                let val_set = val.clone();
+                                                let m_field = minp.clone();
+                                                div()
+                                                    .id(("ns-rp-mp", slot * 32 + mi))
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .bg(if is_sel {
+                                                        p.accent_bg
+                                                    } else {
+                                                        p.bg_sidebar
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if is_sel {
+                                                        p.accent
+                                                    } else {
+                                                        p.border
+                                                    })
+                                                    .text_size(crate::theme::ui_px(10.0))
+                                                    .text_color(if is_sel {
+                                                        p.accent
+                                                    } else {
+                                                        p.text_secondary
+                                                    })
+                                                    .hover(move |s| s.bg(p.bg_hover))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |app, _, _, cx| {
+                                                            m_field.update(cx, |f, cx| {
+                                                                f.set_text(val_set.clone(), cx);
+                                                            });
+                                                            if let Some(ModalState::NewSession {
+                                                                editing_role_picker,
+                                                                ..
+                                                            }) = &mut app.modal
+                                                            {
+                                                                *editing_role_picker = None;
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(label)
+                                            },
+                                        ),
+                                    ),
+                                )
+                                .child(minp)
+                        };
+
+                    // Compact Role & Model Table (Row 0 = @coord, Rows 1..=N = preset or custom roles)
+                    let coord_picker_open = cur_picker_slot == Some(0);
+                    let coord_model_label = if cur_model.is_empty() {
+                        "默认模型".to_string()
+                    } else {
+                        cur_model.clone()
+                    };
+
+                    let mut roster_box = div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .p_2()
+                        .rounded(px(7.0))
+                        .bg(p.bg_sidebar)
+                        .border_1()
+                        .border_color(p.border)
+                        // Fixed Row 0: @coord (coordinator)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(5.0))
+                                .bg(p.bg_elevated)
+                                .border_1()
+                                .border_color(if coord_picker_open {
+                                    p.accent
+                                } else {
+                                    p.border
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .font_family(SharedString::from("Menlo"))
+                                                        .text_size(crate::theme::ui_px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.text_primary)
+                                                        .child("@coord"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(p.accent_bg)
+                                                        .text_size(crate::theme::ui_px(9.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.accent)
+                                                        .child("协调官"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .flex_shrink_0()
+                                                .child(
+                                                    div()
+                                                        .id("ns-coord-picker-btn")
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .px_2()
+                                                        .py(px(3.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor(CursorStyle::PointingHand)
+                                                        .bg(if coord_picker_open {
+                                                            p.accent_bg
+                                                        } else {
+                                                            p.bg_sidebar
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if coord_picker_open {
+                                                            p.accent
+                                                        } else {
+                                                            p.border
+                                                        })
+                                                        .hover(move |s| s.bg(p.bg_hover))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|app, _, _, cx| {
+                                                                if let Some(
+                                                                    ModalState::NewSession {
+                                                                        editing_role_picker,
+                                                                        ..
+                                                                    },
+                                                                ) = &mut app.modal
+                                                                {
+                                                                    *editing_role_picker =
+                                                                        if *editing_role_picker
+                                                                            == Some(0)
+                                                                        {
+                                                                            None
+                                                                        } else {
+                                                                            Some(0)
+                                                                        };
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(agent_brand_icon(
+                                                            &cur_driver,
+                                                            12.5,
+                                                            p.text_secondary,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(crate::theme::ui_px(10.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(p.text_primary)
+                                                                .child(cur_driver.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(crate::theme::ui_px(10.0))
+                                                                .text_color(p.text_muted)
+                                                                .child("·"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .max_w(px(170.0))
+                                                                .truncate()
+                                                                .font_family(SharedString::from(
+                                                                    "Menlo",
+                                                                ))
+                                                                .text_size(crate::theme::ui_px(10.0))
+                                                                .text_color(if cur_model.is_empty() {
+                                                                    p.text_muted
+                                                                } else {
+                                                                    p.accent
+                                                                })
+                                                                .child(coord_model_label),
+                                                        )
+                                                        .child(ui_icon(
+                                                            UiIcon::ChevronDown,
+                                                            11.0,
+                                                            p.text_muted,
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .when(coord_picker_open, |el| {
+                                    el.child(render_inline_picker(0, &cur_driver, &model_in, cx))
+                                }),
+                        );
+
+                    // Member rows (preset fixed-role rows OR editable custom team rows)
+                    for (ri, rr) in cur_role_rows.iter().enumerate() {
+                        let slot = ri + 1;
+                        let picker_open = cur_picker_slot == Some(slot);
+                        let r_model = rr.model_input.read(cx).text().trim().to_string();
+                        let r_model_label = if r_model.is_empty() {
+                            "默认模型".to_string()
+                        } else {
+                            r_model.clone()
+                        };
+                        let role_cn = match rr.role.as_str() {
+                            "verifier" => "评审",
+                            "monitor" => "巡检",
+                            _ => "开发",
+                        };
+
+                        let left_identity = if is_custom_team {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .w(px(116.0))
+                                        .flex_shrink_0()
+                                        .child(rr.name_input.clone()),
+                                )
+                                .child(
+                                    div().flex().items_center().gap_0p5().flex_shrink_0().children(
+                                        [
+                                            ("worker", "开发"),
+                                            ("verifier", "评审"),
+                                            ("monitor", "巡检"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(di, (rval, rlbl))| {
+                                            let act = rr.role == rval;
+                                            let rv = rval.to_string();
+                                            div()
+                                                .id(("ns-cr-role", ri * 8 + di))
+                                                .px_1p5()
+                                                .py(px(2.5))
+                                                .rounded(px(4.0))
+                                                .cursor(CursorStyle::PointingHand)
+                                                .bg(if act {
+                                                    p.accent_bg
+                                                } else {
+                                                    p.bg_sidebar
+                                                })
+                                                .border_1()
+                                                .border_color(if act {
+                                                    p.accent
+                                                } else {
+                                                    p.border
+                                                })
+                                                .text_size(crate::theme::ui_px(9.5))
+                                                .text_color(if act {
+                                                    p.accent
+                                                } else {
+                                                    p.text_muted
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |app, _, _, cx| {
+                                                        if let Some(ModalState::NewSession {
+                                                            role_rows,
+                                                            ..
+                                                        }) = &mut app.modal
+                                                        {
+                                                            if let Some(row) = role_rows.get_mut(ri)
+                                                            {
+                                                                row.role = rv.clone();
+                                                                row.workspace = if rv == "monitor" {
+                                                                    "readonly".to_string()
+                                                                } else {
+                                                                    "inherit".to_string()
+                                                                };
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(rlbl)
+                                        }),
+                                    ),
+                                )
+                        } else {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .font_family(SharedString::from("Menlo"))
+                                        .text_size(crate::theme::ui_px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .truncate()
+                                        .child(format!("@{}", rr.fixed_name)),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(p.bg_sidebar)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .text_size(crate::theme::ui_px(9.5))
+                                        .text_color(p.text_secondary)
+                                        .child(role_cn),
+                                )
+                        };
+
+                        roster_box = roster_box.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(5.0))
+                                .bg(p.bg_elevated)
+                                .border_1()
+                                .border_color(if picker_open { p.accent } else { p.border })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(left_identity)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .flex_shrink_0()
+                                                .child(
+                                                    div()
+                                                        .id(("ns-role-picker-btn", slot))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .px_2()
+                                                        .py(px(3.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor(CursorStyle::PointingHand)
+                                                        .bg(if picker_open {
+                                                            p.accent_bg
+                                                        } else {
+                                                            p.bg_sidebar
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if picker_open {
+                                                            p.accent
+                                                        } else {
+                                                            p.border
+                                                        })
+                                                        .hover(move |s| s.bg(p.bg_hover))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |app, _, _, cx| {
+                                                                if let Some(
+                                                                    ModalState::NewSession {
+                                                                        editing_role_picker,
+                                                                        ..
+                                                                    },
+                                                                ) = &mut app.modal
+                                                                {
+                                                                    *editing_role_picker =
+                                                                        if *editing_role_picker
+                                                                            == Some(slot)
+                                                                        {
+                                                                            None
+                                                                        } else {
+                                                                            Some(slot)
+                                                                        };
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(agent_brand_icon(
+                                                            &rr.driver,
+                                                            12.5,
+                                                            p.text_secondary,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(crate::theme::ui_px(10.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(p.text_primary)
+                                                                .child(rr.driver.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(crate::theme::ui_px(10.0))
+                                                                .text_color(p.text_muted)
+                                                                .child("·"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .max_w(px(150.0))
+                                                                .truncate()
+                                                                .font_family(SharedString::from(
+                                                                    "Menlo",
+                                                                ))
+                                                                .text_size(crate::theme::ui_px(10.0))
+                                                                .text_color(if r_model.is_empty() {
+                                                                    p.text_muted
+                                                                } else {
+                                                                    p.accent
+                                                                })
+                                                                .child(r_model_label),
+                                                        )
+                                                        .child(ui_icon(
+                                                            UiIcon::ChevronDown,
+                                                            11.0,
+                                                            p.text_muted,
+                                                        )),
+                                                )
+                                                .when(is_custom_team, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id(("ns-cr-del", ri))
+                                                            .w(px(20.0))
+                                                            .h(px(20.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .rounded(px(4.0))
+                                                            .cursor(CursorStyle::PointingHand)
+                                                            .text_color(p.text_muted)
+                                                            .hover(move |s| {
+                                                                s.bg(p.danger_bg)
+                                                                    .text_color(p.danger)
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |app, _, _, cx| {
+                                                                    if let Some(
+                                                                        ModalState::NewSession {
+                                                                            role_rows,
+                                                                            editing_role_picker,
+                                                                            ..
+                                                                        },
+                                                                    ) = &mut app.modal
+                                                                    {
+                                                                        if ri < role_rows.len() {
+                                                                            role_rows.remove(ri);
+                                                                        }
+                                                                        *editing_role_picker = None;
+                                                                    }
+                                                                    cx.notify();
+                                                                }),
+                                                            )
+                                                            .child("×"),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .when(picker_open, |el| {
+                                    el.child(render_inline_picker(
+                                        slot,
+                                        &rr.driver,
+                                        &rr.model_input,
+                                        cx,
+                                    ))
+                                }),
+                        );
+                    }
+
+                    let team_header = div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .child(field_label_with_help(
+                            "ns-help-tmpl",
+                            "团队设置",
+                            "团队设置说明",
+                            "· 仅协调官：仅初始化 @coord，后续随时动态孵化角色\n· 预设方案：角色职责固定，点击每行右侧可自由切换智能体 CLI 与模型\n· 自定义团队：支持添加多个自定义角色、职责与模型配置",
+                            p,
+                        ))
+                        .when(is_custom_team, |el| {
+                            el.child(
+                                div()
+                                    .id("ns-add-custom-role")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py(px(2.5))
+                                    .rounded(px(5.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(p.accent_bg)
+                                    .border_1()
+                                    .border_color(p.accent)
+                                    .text_size(crate::theme::ui_px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.accent)
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|app, _, _, cx| {
+                                            let next_idx = match &app.modal {
+                                                Some(ModalState::NewSession {
+                                                    role_rows, ..
+                                                }) => role_rows.len() + 1,
+                                                _ => 1,
+                                            };
+                                            let default_name = if next_idx == 1 {
+                                                "coder".to_string()
+                                            } else {
+                                                format!("worker-{next_idx}")
+                                            };
+                                            let pref = app.preferred_installed_driver();
+                                            let new_row = app.build_new_session_role_row(
+                                                &default_name,
+                                                "worker",
+                                                "inherit",
+                                                &pref,
+                                                "",
+                                                cx,
+                                            );
+                                            if let Some(ModalState::NewSession {
+                                                role_rows,
+                                                editing_role_picker,
+                                                ..
+                                            }) = &mut app.modal
+                                            {
+                                                role_rows.push(new_row);
+                                                *editing_role_picker = None;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("+ 添加角色"),
+                            )
+                        });
 
                     body = body
                         .child(field_label_with_help(
@@ -3801,15 +4629,10 @@ impl WorkspaceApp {
                         ))
                         .child(gov_row)
                         .child(active_selection_hint(active_gov_hint, p))
-                        .child(field_label_with_help(
-                            "ns-help-tmpl",
-                            "团队预设模板",
-                            "团队预设模板说明",
-                            "仅展示适配当前会话模式的预设阵容。选择预设将自动创建角色并初始化 .hive/roles/*.md 灵魂文件；支持在 ~/.hive/templates/*.toml 自定义扩展。",
-                            p,
-                        ))
+                        .child(team_header)
                         .child(tmpl_pills)
-                        .child(active_selection_hint(tmpl_active_hint, p));
+                        .child(active_selection_hint(team_active_hint, p))
+                        .child(roster_box);
                 }
 
                 body = body
@@ -3843,104 +4666,108 @@ impl WorkspaceApp {
                             ),
                     )
                     .child(field_label("会话名称", p))
-                    .child(name_in.clone())
-                    .child(field_label(
-                        if is_solo { "智能体" } else { "协调官智能体" },
-                        p,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .flex_shrink_0()
-                            .gap_1p5()
-                            .children(discovered.iter().enumerate().map(|(i, cli)| {
-                                let act = cur_driver == cli.name;
-                                let d_str = cli.name.to_string();
-                                let installed = cli.installed;
-                                div()
-                                    .id(("ns-drv", i))
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded(px(5.0))
-                                    .cursor(CursorStyle::PointingHand)
-                                    .bg(if act { p.accent_bg } else { p.bg_sidebar })
-                                    .border_1()
-                                    .border_color(if act { p.accent } else { p.border })
-                                    .text_color(if act {
-                                        p.accent
-                                    } else if installed {
-                                        p.text_primary
-                                    } else {
-                                        p.text_muted
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |app, _, _, cx| {
-                                            if let Some(ModalState::NewSession { driver, .. }) =
-                                                &mut app.modal
-                                            {
-                                                *driver = d_str.clone();
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(agent_brand_icon(
-                                        cli.name,
-                                        13.0,
-                                        if act { p.accent } else { p.text_secondary },
-                                    ))
-                                    .child(cli.name)
-                                    .when(installed, |this| {
-                                        this.child(
-                                            div()
-                                                .text_size(crate::theme::ui_px(10.0))
-                                                .text_color(p.success)
-                                                .child("✓"),
+                    .child(name_in.clone());
+
+                // Standalone Agent + Model pickers are ONLY shown in Solo mode;
+                // in non-Solo modes @coord is already configured in Row 1 of「团队设置」above!
+                if is_solo {
+                    body = body
+                        .child(field_label("智能体", p))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .flex_shrink_0()
+                                .gap_1p5()
+                                .children(discovered.iter().enumerate().map(|(i, cli)| {
+                                    let act = cur_driver == cli.name;
+                                    let d_str = cli.name.to_string();
+                                    let installed = cli.installed;
+                                    div()
+                                        .id(("ns-drv", i))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(5.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .bg(if act { p.accent_bg } else { p.bg_sidebar })
+                                        .border_1()
+                                        .border_color(if act { p.accent } else { p.border })
+                                        .text_color(if act {
+                                            p.accent
+                                        } else if installed {
+                                            p.text_primary
+                                        } else {
+                                            p.text_muted
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |app, _, _, cx| {
+                                                if let Some(ModalState::NewSession {
+                                                    driver, ..
+                                                }) = &mut app.modal
+                                                {
+                                                    *driver = d_str.clone();
+                                                }
+                                                cx.notify();
+                                            }),
                                         )
-                                    })
-                            })),
-                    )
-                    .child(field_label("模型", p))
-                    .child(
-                        div().flex().flex_wrap().flex_shrink_0().gap_1().children(
-                            presets.into_iter().enumerate().map(|(i, (val, label))| {
-                                let is_sel = cur_model == val;
-                                let val_set = val.clone();
-                                let minp = model_in.clone();
-                                div()
-                                    .id(("ns-mp", i))
-                                    .px_2()
-                                    .py(px(2.5))
-                                    .rounded(px(5.0))
-                                    .cursor(CursorStyle::PointingHand)
-                                    .bg(if is_sel { p.accent_bg } else { p.bg_sidebar })
-                                    .border_1()
-                                    .border_color(if is_sel { p.accent } else { p.border })
-                                    .text_size(crate::theme::ui_px(10.5))
-                                    .text_color(if is_sel {
-                                        p.accent
-                                    } else {
-                                        p.text_secondary
-                                    })
-                                    .hover(move |s| s.bg(p.bg_hover))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |_, _, _, cx| {
-                                            minp.update(cx, |f, cx| {
-                                                f.set_text(val_set.clone(), cx);
-                                            });
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(label)
-                            }),
-                        ),
-                    )
-                    .child(model_in.clone());
+                                        .child(agent_brand_icon(
+                                            cli.name,
+                                            13.0,
+                                            if act { p.accent } else { p.text_secondary },
+                                        ))
+                                        .child(cli.name)
+                                        .when(installed, |this| {
+                                            this.child(
+                                                div()
+                                                    .text_size(crate::theme::ui_px(10.0))
+                                                    .text_color(p.success)
+                                                    .child("✓"),
+                                            )
+                                        })
+                                })),
+                        )
+                        .child(field_label("模型", p))
+                        .child(
+                            div().flex().flex_wrap().flex_shrink_0().gap_1().children(
+                                presets.into_iter().enumerate().map(|(i, (val, label))| {
+                                    let is_sel = cur_model == val;
+                                    let val_set = val.clone();
+                                    let minp = model_in.clone();
+                                    div()
+                                        .id(("ns-mp", i))
+                                        .px_2()
+                                        .py(px(2.5))
+                                        .rounded(px(5.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .bg(if is_sel { p.accent_bg } else { p.bg_sidebar })
+                                        .border_1()
+                                        .border_color(if is_sel { p.accent } else { p.border })
+                                        .text_size(crate::theme::ui_px(10.5))
+                                        .text_color(if is_sel {
+                                            p.accent
+                                        } else {
+                                            p.text_secondary
+                                        })
+                                        .hover(move |s| s.bg(p.bg_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |_, _, _, cx| {
+                                                minp.update(cx, |f, cx| {
+                                                    f.set_text(val_set.clone(), cx);
+                                                });
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(label)
+                                }),
+                            ),
+                        )
+                        .child(model_in.clone());
+                }
 
                 // Multi-repo child folder / Git repo selector & optional batch branch/worktree isolation
                 if !sub_list.is_empty() {
@@ -4374,52 +5201,123 @@ impl WorkspaceApp {
                                 let name = name_in.read(cx).text().trim().to_string();
                                 let model = model_in.read(cx).text().trim().to_string();
                                 let target_branch = branch_in.read(cx).text().trim().to_string();
-                                let (drv, sess_mode, chosen_gov, chosen_tmpl, chosen_subs) =
-                                    match &app.modal {
-                                        Some(ModalState::NewSession {
-                                            driver,
-                                            mode,
-                                            governance,
-                                            template_id,
-                                            sub_repos,
-                                            enable_isolation,
-                                            isolation_kind,
-                                            ..
-                                        }) => {
-                                            let subs: Vec<SubRepoSpec> = sub_repos
-                                                .iter()
-                                                .filter(|s| s.selected)
-                                                .map(|s| {
-                                                    let mut sp = s.spec.clone();
-                                                    if *enable_isolation
-                                                        && s.isolate_write
-                                                        && sp.is_git
-                                                    {
-                                                        sp.isolation_mode = isolation_kind.clone();
-                                                        sp.target_branch = target_branch.clone();
-                                                    } else {
-                                                        sp.isolation_mode = "none".to_string();
-                                                        sp.target_branch.clear();
-                                                    }
-                                                    sp
-                                                })
-                                                .collect();
-                                            let (gov, tmpl) = if mode == "solo" {
-                                                ("autonomous".to_string(), String::new())
-                                            } else {
-                                                (governance.clone(), template_id.clone())
-                                            };
-                                            (driver.clone(), mode.clone(), gov, tmpl, subs)
+                                let (
+                                    drv,
+                                    sess_mode,
+                                    chosen_gov,
+                                    chosen_tmpl,
+                                    chosen_subs,
+                                    has_roster,
+                                    roster_rows,
+                                    is_custom,
+                                ) = match &app.modal {
+                                    Some(ModalState::NewSession {
+                                        driver,
+                                        mode,
+                                        governance,
+                                        template_id,
+                                        custom_team,
+                                        role_rows,
+                                        sub_repos,
+                                        enable_isolation,
+                                        isolation_kind,
+                                        ..
+                                    }) => {
+                                        let subs: Vec<SubRepoSpec> = sub_repos
+                                            .iter()
+                                            .filter(|s| s.selected)
+                                            .map(|s| {
+                                                let mut sp = s.spec.clone();
+                                                if *enable_isolation
+                                                    && s.isolate_write
+                                                    && sp.is_git
+                                                {
+                                                    sp.isolation_mode = isolation_kind.clone();
+                                                    sp.target_branch = target_branch.clone();
+                                                } else {
+                                                    sp.isolation_mode = "none".to_string();
+                                                    sp.target_branch.clear();
+                                                }
+                                                sp
+                                            })
+                                            .collect();
+                                        let (gov, tmpl, use_roster) = if mode == "solo" {
+                                            ("autonomous".to_string(), String::new(), false)
+                                        } else if *custom_team {
+                                            (governance.clone(), String::new(), true)
+                                        } else {
+                                            (governance.clone(), template_id.clone(), true)
+                                        };
+                                        (
+                                            driver.clone(),
+                                            mode.clone(),
+                                            gov,
+                                            tmpl,
+                                            subs,
+                                            use_roster,
+                                            role_rows.clone(),
+                                            *custom_team,
+                                        )
+                                    }
+                                    _ => (
+                                        "agy".to_string(),
+                                        "solo".to_string(),
+                                        "autonomous".to_string(),
+                                        String::new(),
+                                        Vec::new(),
+                                        false,
+                                        Vec::new(),
+                                        false,
+                                    ),
+                                };
+                                let mut roster_members: Vec<TemplateRoleDto> = Vec::new();
+                                if has_roster {
+                                    let mut seen: HashSet<String> = HashSet::new();
+                                    seen.insert("coord".to_string());
+                                    seen.insert("human".to_string());
+                                    seen.insert("system".to_string());
+                                    for rr in &roster_rows {
+                                        let raw_n = if is_custom {
+                                            rr.name_input.read(cx).text().trim().to_string()
+                                        } else {
+                                            rr.fixed_name.clone()
+                                        };
+                                        let clean_n = raw_n.trim_start_matches('@').trim().to_string();
+                                        if clean_n.is_empty()
+                                            || !clean_n.chars().all(|c| {
+                                                c.is_ascii_alphanumeric()
+                                                    || matches!(c, '-' | '_' | '.')
+                                            })
+                                        {
+                                            app.set_toast(
+                                                "自定义角色名称仅支持字母、数字、-、_、. 且不能为空",
+                                                true,
+                                                cx,
+                                            );
+                                            return;
                                         }
-                                        _ => (
-                                            "agy".to_string(),
-                                            "solo".to_string(),
-                                            "autonomous".to_string(),
-                                            String::new(),
-                                            Vec::new(),
-                                        ),
-                                    };
-                                match app.daemon.create_session_full(
+                                        let lower_n = clean_n.to_ascii_lowercase();
+                                        if !seen.insert(lower_n) {
+                                            app.set_toast(
+                                                format!("角色名 @{clean_n} 重复或为保留名称"),
+                                                true,
+                                                cx,
+                                            );
+                                            return;
+                                        }
+                                        let r_model =
+                                            rr.model_input.read(cx).text().trim().to_string();
+                                        roster_members.push(TemplateRoleDto {
+                                            name: clean_n,
+                                            role: rr.role.clone(),
+                                            driver: rr.driver.clone(),
+                                            model: r_model,
+                                            workspace: rr.workspace.clone(),
+                                            ..Default::default()
+                                        });
+                                    }
+                                }
+                                match app.daemon.create_session_with_roster(
                                     &name,
                                     &root,
                                     &drv,
@@ -4427,6 +5325,8 @@ impl WorkspaceApp {
                                     &sess_mode,
                                     &chosen_gov,
                                     &chosen_tmpl,
+                                    &roster_members,
+                                    has_roster,
                                     &chosen_subs,
                                 ) {
                                     Ok(res) => {
@@ -6249,17 +7149,12 @@ fn field_label_with_help(
 
 fn active_selection_hint(text: impl Into<SharedString>, p: crate::theme::ThemePalette) -> gpui::Div {
     div()
-        .flex()
-        .items_start()
-        .gap_1()
         .flex_shrink_0()
-        .px_1p5()
-        .py(px(2.0))
+        .px_0p5()
         .text_size(crate::theme::ui_px(10.0))
         .line_height(px(14.5))
         .text_color(p.text_muted)
-        .child(div().flex_shrink_0().text_color(p.accent).child("ⓘ"))
-        .child(div().flex_1().min_w_0().child(text.into()))
+        .child(text.into())
 }
 
 fn swatch(color: gpui::Hsla, border: gpui::Hsla) -> gpui::Div {

@@ -18,8 +18,8 @@ use crate::models::{
     DecisionOption, GitCommitSummary, GitContext, GitFileStatus, Member, MemoryDocDto, PeerDto,
     PlanThread, RepoBranchInfo, RoleSoulItemDto, RoleSoulReadDto, RoleSoulWriteDto, Session,
     SessionStatus,
-    StreamEvent, SubRepoSpec, TeamTemplateDto, TerminalWakeEvent, TriggerDto, TurnEvent,
-    WorktreeProgressEvent, WriteLease,
+    StreamEvent, SubRepoSpec, TeamTemplateDto, TemplateRoleDto, TerminalWakeEvent, TriggerDto,
+    TurnEvent, WorktreeProgressEvent, WriteLease,
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -273,21 +273,53 @@ impl DaemonClient {
         template: &str,
         sub_repos: &[SubRepoSpec],
     ) -> Result<CreateSessionResult> {
-        self.call(
-            "session.create",
-            Some(json!({
-                "name": name,
-                "repo_root": repo_root,
-                "mode": mode,
-                "governance": governance.trim(),
-                "template": template.trim(),
-                "sub_repos": sub_repos,
-                "coord_driver": coord_driver,
-                "coord_model": coord_model,
-                "phase": "PLANNING",
-                "empty": false
-            })),
+        self.create_session_with_roster(
+            name,
+            repo_root,
+            coord_driver,
+            coord_model,
+            mode,
+            governance,
+            template,
+            &[],
+            false,
+            sub_repos,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_with_roster(
+        &self,
+        name: &str,
+        repo_root: &str,
+        coord_driver: &str,
+        coord_model: &str,
+        mode: &str,
+        governance: &str,
+        template: &str,
+        members: &[TemplateRoleDto],
+        has_roster: bool,
+        sub_repos: &[SubRepoSpec],
+    ) -> Result<CreateSessionResult> {
+        let mut params = json!({
+            "name": name,
+            "repo_root": repo_root,
+            "mode": mode,
+            "governance": governance.trim(),
+            "template": template.trim(),
+            "sub_repos": sub_repos,
+            "coord_driver": coord_driver,
+            "coord_model": coord_model,
+            "phase": "PLANNING",
+            "empty": false
+        });
+        if has_roster {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("has_roster".to_string(), json!(true));
+                obj.insert("members".to_string(), json!(members));
+            }
+        }
+        self.call("session.create", Some(params))
     }
 
     pub fn list_templates(&self) -> Result<Vec<TeamTemplateDto>> {
