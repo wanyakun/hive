@@ -12991,6 +12991,38 @@ end run"#;
         }
     }
 
+    fn enqueue_un_notification(center: &UNUserNotificationCenter, payload: NotifPayload) {
+        let content = UNMutableNotificationContent::new();
+        content.setTitle(&NSString::from_str(&payload.title));
+        if !payload.subtitle.is_empty() {
+            content.setSubtitle(&NSString::from_str(&payload.subtitle));
+        }
+        content.setBody(&NSString::from_str(&payload.body));
+        if payload.play_sound {
+            content.setSound(Some(&UNNotificationSound::defaultSound()));
+        }
+        let seq = NOTIF_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ident = format!(
+            "hive-notif-{}-{}",
+            chrono::Utc::now().timestamp_millis(),
+            seq
+        );
+        let req = UNNotificationRequest::requestWithIdentifier_content_trigger(
+            &NSString::from_str(&ident),
+            &content,
+            None,
+        );
+        let fallback_payload = Mutex::new(Some(payload));
+        let add_handler = RcBlock::new(move |err: *mut NSError| {
+            if !err.is_null() {
+                if let Some(p) = fallback_payload.lock().ok().and_then(|mut g| g.take()) {
+                    deliver_via_osascript_fallback(p);
+                }
+            }
+        });
+        center.addNotificationRequest_withCompletionHandler(&req, Some(&add_handler));
+    }
+
     unsafe extern "C" fn deliver_notif_work(ctx: *mut c_void) {
         if ctx.is_null() {
             return;
@@ -13014,43 +13046,26 @@ end run"#;
                 if status == UNAuthorizationStatus::Authorized
                     || status == UNAuthorizationStatus::Provisional
                 {
-                    let content = UNMutableNotificationContent::new();
-                    content.setTitle(&NSString::from_str(&payload.title));
-                    if !payload.subtitle.is_empty() {
-                        content.setSubtitle(&NSString::from_str(&payload.subtitle));
-                    }
-                    content.setBody(&NSString::from_str(&payload.body));
-                    if payload.play_sound {
-                        content.setSound(Some(&UNNotificationSound::defaultSound()));
-                    }
-                    let seq = NOTIF_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let ident = format!(
-                        "hive-notif-{}-{}",
-                        chrono::Utc::now().timestamp_millis(),
-                        seq
-                    );
-                    let req = UNNotificationRequest::requestWithIdentifier_content_trigger(
-                        &NSString::from_str(&ident),
-                        &content,
-                        None,
-                    );
-                    let fallback_payload = Mutex::new(Some(payload));
-                    let add_handler = RcBlock::new(move |err: *mut NSError| {
-                        if !err.is_null() {
-                            if let Some(p) = fallback_payload.lock().ok().and_then(|mut g| g.take())
-                            {
-                                deliver_via_osascript_fallback(p);
-                            }
+                    enqueue_un_notification(&center_for_cb, payload);
+                } else if status == UNAuthorizationStatus::NotDetermined {
+                    let opts = UNAuthorizationOptions::Alert
+                        | UNAuthorizationOptions::Sound
+                        | UNAuthorizationOptions::Badge;
+                    let pending_payload = Mutex::new(Some(payload));
+                    let center_after_grant = center_for_cb.clone();
+                    let grant_handler = RcBlock::new(move |granted: Bool, err: *mut NSError| {
+                        let Some(p) = pending_payload.lock().ok().and_then(|mut g| g.take()) else {
+                            return;
+                        };
+                        if granted.as_bool() && err.is_null() {
+                            enqueue_un_notification(&center_after_grant, p);
+                        } else {
+                            deliver_via_osascript_fallback(p);
                         }
                     });
-                    center_for_cb.addNotificationRequest_withCompletionHandler(
-                        &req,
-                        Some(&add_handler),
-                    );
+                    center_for_cb
+                        .requestAuthorizationWithOptions_completionHandler(opts, &grant_handler);
                 } else {
-                    if status == UNAuthorizationStatus::NotDetermined {
-                        request_authorization(&center_for_cb);
-                    }
                     deliver_via_osascript_fallback(payload);
                 }
             });

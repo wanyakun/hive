@@ -35,7 +35,7 @@ impl WorkspaceApp {
             .py_1p5()
             .bg(p.bg_shell)
             .border_r_1()
-            .border_color(p.border)
+            .border_color(p.border_panel)
             // Top section: Workspace & Activity Inbox
             .child(
                 div()

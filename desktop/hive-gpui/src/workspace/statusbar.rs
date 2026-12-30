@@ -180,7 +180,7 @@ impl WorkspaceApp {
             .px_2p5()
             .bg(p.bg_shell)
             .border_t_1()
-            .border_color(p.border)
+            .border_color(p.border_panel)
             .text_size(crate::theme::ui_px(11.0))
             .text_color(p.text_muted)
             // Left: daemon connection + active members + run status + write lock

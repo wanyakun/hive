@@ -7,9 +7,12 @@ set -euo pipefail
 #
 # Priority:
 #   1. Explicit env var `HIVE_CODESIGN_IDENTITY` (e.g. "Developer ID Application: ...")
-#   2. Existing local certificate "Hive Local Code Signing" in login keychain
-#   3. Auto-generate & import a 10-year self-signed code-signing certificate into login keychain
-#   4. Graceful fallback to "-" (ad-hoc) if keychain is locked or non-interactive import fails
+#   2. Valid Apple-rooted "Developer ID Application:" or "Apple Development:" identity in login keychain
+#      (passes macOS usernoted SecKeyVerifySignature / SecTrustEvaluateIfNecessary so native
+#      UNUserNotificationCenter banners display Hive.app's own AppIcon.icns)
+#   3. Existing local certificate "Hive Local Code Signing" in login keychain
+#   4. Auto-generate & import a 10-year self-signed code-signing certificate into login keychain
+#   5. Graceful fallback to "-" (ad-hoc) if keychain is locked or non-interactive import fails
 
 CERT_CN="${HIVE_LOCAL_SIGNING_CN:-Hive Local Code Signing}"
 KEYCHAIN="${HOME}/Library/Keychains/login.keychain-db"
@@ -21,6 +24,28 @@ fi
 
 if ! command -v security >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
   echo "-"
+  exit 0
+fi
+
+find_trusted_apple_identity() {
+  local prefix
+  for prefix in "Developer ID Application:" "Apple Development:"; do
+    local found
+    found="$(security find-identity -v -p codesigning "${KEYCHAIN}" 2>/dev/null \
+      | grep -F "\"${prefix}" \
+      | head -n 1 \
+      | sed -n 's/.*"\(.*\)".*/\1/p' || true)"
+    if [[ -n "${found}" ]]; then
+      echo "${found}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+APPLE_ID="$(find_trusted_apple_identity || true)"
+if [[ -n "${APPLE_ID}" ]]; then
+  echo "${APPLE_ID}"
   exit 0
 fi
 

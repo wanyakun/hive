@@ -623,11 +623,12 @@ impl WorkspaceApp {
                         .min_w(px(200.0))
                         .h_full()
                         .min_h_0()
+                        .bg(p.bg_shell)
                         .border_r_1()
                         .border_color(if self.dragging_splitter == Some(DragSplitter::CenterSplit) {
                             p.accent
                         } else {
-                            p.border_strong
+                            p.border_panel
                         })
                         .overflow_hidden()
                         .on_mouse_down(

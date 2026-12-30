@@ -115,8 +115,11 @@ pub struct ThemePalette {
     pub bg_hover: Hsla,
     /// Active selection row / button on `bg_sidebar` / `bg_elevated` / `bg_canvas`
     pub bg_active: Hsla,
-    /// 1px hairline border (Hive Light #e5e5e5, Hive Dark #ffffff14)
+    /// 1px hairline border for internal cards & rows (Hive Light #e5e5e5, Hive Dark #ffffff14)
     pub border: Hsla,
+    /// Opaque 1px structural divider between outer shell columns, headers, statusbar, and split panes
+    /// (Hive Light #e5e5e5, Hive Dark #3e3e42 matching Orca terminal/panel seam dividers)
+    pub border_panel: Hsla,
     /// Stronger border for focused inputs / active panels
     pub border_strong: Hsla,
     /// Primary text
@@ -189,6 +192,7 @@ impl ThemePalette {
                 bg_hover: hex(0xf0f0f0),
                 bg_active: hex(0xeaeaea),
                 border: hex(0xe5e5e5),
+                border_panel: hex(0xe5e5e5),
                 border_strong: hex(0xd4d4d8),
                 text_primary: hex(0x0a0a0a),
                 text_secondary: hex(0x525252),
@@ -247,6 +251,7 @@ impl ThemePalette {
                 bg_hover: hex(0x262626),
                 bg_active: hex(0x353535),
                 border: hex_a(0xffffff14),
+                border_panel: hex(0x3e3e42),
                 border_strong: hex_a(0xffffff26),
                 text_primary: hex(0xf0f0f0),
                 text_secondary: hex(0xc5c8c6),
@@ -305,6 +310,7 @@ impl ThemePalette {
                 bg_hover: hex(0x292e42),
                 bg_active: hex(0x33467c),
                 border: hex(0x292e42),
+                border_panel: hex(0x292e42),
                 border_strong: hex(0x3b4261),
                 text_primary: hex(0xc0caf5),
                 text_secondary: hex(0x9aa5ce),
@@ -363,6 +369,7 @@ impl ThemePalette {
                 bg_hover: hex(0x313244),
                 bg_active: hex(0x45475a),
                 border: hex(0x313244),
+                border_panel: hex(0x313244),
                 border_strong: hex(0x585b70),
                 text_primary: hex(0xcdd6f4),
                 text_secondary: hex(0xa6adc8),
@@ -421,6 +428,7 @@ impl ThemePalette {
                 bg_hover: hex(0xdce0e8),
                 bg_active: hex(0xccd0da),
                 border: hex(0xccd0da),
+                border_panel: hex(0xccd0da),
                 border_strong: hex(0xbcc0cc),
                 text_primary: hex(0x4c4f69),
                 text_secondary: hex(0x5c5f77),
@@ -479,6 +487,7 @@ impl ThemePalette {
                 bg_hover: hex(0x434c5e),
                 bg_active: hex(0x4c566a),
                 border: hex(0x3b4252),
+                border_panel: hex(0x3b4252),
                 border_strong: hex(0x4c566a),
                 text_primary: hex(0xeceff4),
                 text_secondary: hex(0xd8dee9),
@@ -537,6 +546,7 @@ impl ThemePalette {
                 bg_hover: hex(0x3c3836),
                 bg_active: hex(0x504945),
                 border: hex(0x3c3836),
+                border_panel: hex(0x3c3836),
                 border_strong: hex(0x665c54),
                 text_primary: hex(0xebdbb2),
                 text_secondary: hex(0xd5c4a1),
@@ -595,6 +605,7 @@ impl ThemePalette {
                 bg_hover: hex(0xebdbb2),
                 bg_active: hex(0xd5c4a1),
                 border: hex(0xd5c4a1),
+                border_panel: hex(0xd5c4a1),
                 border_strong: hex(0xbdae93),
                 text_primary: hex(0x3c3836),
                 text_secondary: hex(0x504945),
@@ -1025,6 +1036,7 @@ mod tests {
         assert_eq!(light.bg_editor, hex(0xffffff));
         assert_eq!(light.bg_sidebar, hex(0xf5f5f5));
         assert_eq!(light.border, hex(0xe5e5e5));
+        assert_eq!(light.border_panel, hex(0xe5e5e5));
         assert_eq!(light.term_bg, hex(0xffffff));
 
         let dark = ThemeId::System.resolve(WindowAppearance::Dark);
@@ -1037,6 +1049,7 @@ mod tests {
         assert_eq!(dark.bg_canvas, hex(0x121212));
         assert_eq!(dark.bg_editor, hex(0x1e1e1e));
         assert_eq!(dark.bg_sidebar, hex(0x171717));
+        assert_eq!(dark.border_panel, hex(0x3e3e42));
         assert_eq!(dark.term_bg, hex(0x282c34));
         assert_eq!(dark.term_fg, hex(0xffffff));
 

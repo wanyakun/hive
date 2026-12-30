@@ -43,7 +43,7 @@ Every form control and interactive row scales proportionally via `theme.rs` sizi
 | **Toolbar / Segmented Pill Button** | `h(24–26 px)` | `24–26 px` | `px_2`, `rounded(4–5px)` | Active: `bg(bg_active)` or `accent_bg` + `border(accent)` |
 | **Compact Icon Button** | `20×20` / `24×24 px` | `20–24 px` | `rounded(4px)` | Transparent → `bg_hover` on hover, mandatory hover `ui_tooltip` |
 | **Top Tab & Column Header** | `TITLEBAR_HEIGHT` | `36.0 px` | `px_2p5` | Full-height `y = 0` column borders with zero black gaps |
-| **Bottom Status Bar** | `STATUSBAR_HEIGHT` | `24.0 px` | `px_2p5` | `bg_shell`, top `1px` `border` |
+| **Bottom Status Bar** | `STATUSBAR_HEIGHT` | `24.0 px` | `px_2p5` | `bg_shell`, top `1px` `border_panel` |
 
 ---
 
@@ -72,8 +72,9 @@ All surfaces read strictly from `ThemePalette` (`System`, `Hive Light`, `Hive Da
 | `text_primary` | Primary labels, active items, input text | `#f0f0f0` (`term_fg: #ffffff`) | `#0a0a0a` |
 | `text_secondary` | Secondary labels, inactive tabs, descriptions | `#c5c8c6` | `#525252` |
 | `text_muted` | Placeholders, timestamps, metadata, subtle icons | `#acacac` | `#696969` |
-| `border` | 1px structural dividers & resting subtle borders | `#ffffff14` | `#e5e5e5` |
-| `border_strong` | Input resting borders, popover frames, active splitters | `#ffffff26` | `#d4d4d8` |
+| `border` | Internal 1px hairlines for cards & rows inside a surface | `#ffffff14` | `#e5e5e5` |
+| `border_panel` | Opaque 1px structural dividers between outer columns, headers, statusbar, and split panes | `#3e3e42` (Orca terminal/panel seam) | `#e5e5e5` |
+| `border_strong` | Input resting borders, popover frames, active pills | `#ffffff26` | `#d4d4d8` |
 
 ### Accent & Semantic States
 | Token | Paired Fill | Semantic Usage |
