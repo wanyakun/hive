@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wanyakun/hive/internal/driver"
@@ -13,6 +14,31 @@ import (
 	"github.com/wanyakun/hive/internal/store"
 	"github.com/wanyakun/hive/internal/sysproc"
 )
+
+var codexNoDaemonCache sync.Map
+
+// codexSupportsNoDaemon probes (and caches per binary path) whether the installed `codex` CLI
+// supports `--no-daemon`, allowing interactive Hive attach commands to bypass any wedged global
+// `~/.codex/app-server-control/app-server-control.sock` daemon.
+func codexSupportsNoDaemon(bin string) bool {
+	trimmed := strings.TrimSpace(bin)
+	if trimmed == "" {
+		return false
+	}
+	resolved, err := exec.LookPath(trimmed)
+	if err != nil {
+		return false
+	}
+	if cached, ok := codexNoDaemonCache.Load(resolved); ok {
+		return cached.(bool)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, resolved, "--help").CombinedOutput()
+	supported := strings.Contains(string(out), "--no-daemon")
+	codexNoDaemonCache.Store(resolved, supported)
+	return supported
+}
 
 // BuildCoordCommand constructs the native CLI argv and working directory to launch or resume @coord.
 func BuildCoordCommand(sess store.Session, coord store.Member) ([]string, string, error) {
@@ -43,9 +69,12 @@ func BuildCoordCommand(sess store.Session, coord store.Member) ([]string, string
 
 	case "codex":
 		bin := driver.ResolveDriverBinary("codex", "HIVE_CODEX_BIN")
-		var args []string
+		args := []string{bin}
+		if codexSupportsNoDaemon(bin) {
+			args = append(args, "--no-daemon")
+		}
 		if nativeID != "" {
-			args = []string{bin, "resume", "--include-non-interactive"}
+			args = append(args, "resume", "--include-non-interactive")
 			if workDir != "" {
 				args = append(args, "-C", workDir)
 			}
@@ -57,7 +86,6 @@ func BuildCoordCommand(sess store.Session, coord store.Member) ([]string, string
 			}
 			args = append(args, nativeID)
 		} else {
-			args = []string{bin}
 			if workDir != "" {
 				args = append(args, "-C", workDir)
 			}
@@ -119,9 +147,12 @@ func BuildAttachCommand(sess store.Session, m store.Member) ([]string, string, e
 
 	case "codex":
 		bin := driver.ResolveDriverBinary("codex", "HIVE_CODEX_BIN")
-		var args []string
+		args := []string{bin}
+		if codexSupportsNoDaemon(bin) {
+			args = append(args, "--no-daemon")
+		}
 		if nativeID != "" {
-			args = []string{bin, "resume", "--include-non-interactive"}
+			args = append(args, "resume", "--include-non-interactive")
 			if workDir != "" {
 				args = append(args, "-C", workDir)
 			}
@@ -133,7 +164,6 @@ func BuildAttachCommand(sess store.Session, m store.Member) ([]string, string, e
 			}
 			args = append(args, nativeID)
 		} else {
-			args = []string{bin}
 			if workDir != "" {
 				args = append(args, "-C", workDir)
 			}

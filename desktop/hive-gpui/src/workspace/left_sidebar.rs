@@ -126,12 +126,18 @@ impl WorkspaceApp {
                     }),
             );
 
-        // `项目` header row with ONLY a single `+` popover menu button on the right
+        // `项目` header row with Android Studio-style hover toolbar (`+ | ⌖  ↕  ><`):
+        // right-side action buttons reveal when hovering `项目` row (or while `+` dropdown is open)
+        // and hide cleanly when the pointer leaves.
         let projects_header = div()
+            .id("projects-header-row")
+            .group("projects-header-row")
             .relative()
             .flex()
             .items_center()
             .justify_between()
+            .w_full()
+            .min_h(px(26.0))
             .px_2p5()
             .py_1()
             .child(
@@ -159,59 +165,137 @@ impl WorkspaceApp {
                     }),
             )
             .child(
+                // IMPORTANT: Use `.flex().invisible().group_hover(..., |s| s.visible())` instead of
+                // `.hidden().group_hover(..., |s| s.flex())` so GPUI always prepaints children cleanly.
                 div()
-                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .when(!project_add_menu_open, |this| {
+                        this.invisible()
+                            .group_hover("projects-header-row", |s| s.visible())
+                    })
                     .child(
                         div()
-                            .id("btn-projects-plus")
+                            .relative()
+                            .child(
+                                div()
+                                    .id("btn-projects-plus")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .tooltip(ui_tooltip("添加项目或新建项目组", "⌘O", p))
+                                    .bg(if project_add_menu_open {
+                                        p.bg_shell_active
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(move |s| s.bg(p.bg_shell_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|app, _, _, cx| {
+                                            app.project_add_menu_open = !app.project_add_menu_open;
+                                            app.new_tab_menu_open = false;
+                                            app.context_menu = None;
+                                            if app.project_add_menu_open {
+                                                app.webview_host.borrow_mut().hide();
+                                            }
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(ui_icon(
+                                        UiIcon::Plus,
+                                        13.0,
+                                        if project_add_menu_open {
+                                            p.text_primary
+                                        } else {
+                                            p.text_muted
+                                        },
+                                    )),
+                            )
+                            .when(project_add_menu_open, |this| {
+                                this.child(
+                                    deferred(
+                                        anchored()
+                                            .snap_to_window()
+                                            .offset(point(px(-140.0), px(22.0)))
+                                            .child(
+                                                self.render_project_add_dropdown(hidden_count, cx),
+                                            ),
+                                    )
+                                    .with_priority(25),
+                                )
+                            }),
+                    )
+                    .child(div().w(px(1.0)).h(px(12.0)).mx_0p5().bg(p.border_strong))
+                    .child(
+                        div()
+                            .id("btn-projects-locate")
                             .flex()
                             .items_center()
                             .justify_center()
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(5.0))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
                             .cursor(CursorStyle::PointingHand)
-                            .tooltip(ui_tooltip("添加项目或新建项目组", "⌘O", p))
-                            .bg(if project_add_menu_open {
-                                p.bg_shell_active
-                            } else {
-                                gpui::transparent_black()
-                            })
+                            .tooltip(ui_tooltip("定位当前打开的智能体会话", "", p))
                             .hover(move |s| s.bg(p.bg_shell_hover))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|app, _, _, cx| {
-                                    app.project_add_menu_open = !app.project_add_menu_open;
-                                    app.new_tab_menu_open = false;
-                                    app.context_menu = None;
-                                    if app.project_add_menu_open {
-                                        app.webview_host.borrow_mut().hide();
-                                    }
-                                    cx.notify();
+                                    app.locate_active_agent_in_sidebar(cx);
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child(ui_icon(
-                                UiIcon::Plus,
-                                13.5,
-                                if project_add_menu_open {
-                                    p.text_primary
-                                } else {
-                                    p.text_muted
-                                },
-                            )),
+                            .child(ui_icon(UiIcon::LocateTarget, 13.0, p.text_muted)),
                     )
-                    .when(project_add_menu_open, |this| {
-                        this.child(
-                            deferred(
-                                anchored()
-                                    .snap_to_window()
-                                    .offset(point(px(-175.0), px(24.0)))
-                                    .child(self.render_project_add_dropdown(hidden_count, cx)),
+                    .child(
+                        div()
+                            .id("btn-projects-expand-all")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .tooltip(ui_tooltip("展开全部项目与内部层级", "", p))
+                            .hover(move |s| s.bg(p.bg_shell_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|app, _, _, cx| {
+                                    app.expand_all_sidebar_tree(cx);
+                                    cx.stop_propagation();
+                                }),
                             )
-                            .with_priority(25),
-                        )
-                    }),
+                            .child(ui_icon(UiIcon::ChevronsUpDown, 13.0, p.text_muted)),
+                    )
+                    .child(
+                        div()
+                            .id("btn-projects-collapse-all")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .tooltip(ui_tooltip("折叠全部项目与内部层级", "", p))
+                            .hover(move |s| s.bg(p.bg_shell_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|app, _, _, cx| {
+                                    app.collapse_all_sidebar_tree(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(ui_icon(UiIcon::ChevronsDownUp, 13.0, p.text_muted)),
+                    ),
             );
 
         // Optional inline "Create Project Group" box
@@ -313,19 +397,19 @@ impl WorkspaceApp {
             .filter(|(root, sessions)| self.project_matches_filter(root, sessions, &query))
             .collect();
 
-        let mut tree_list = div()
-            .id("left-tree-scroll")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px_1p5()
-            .pb_3()
-            .gap_1();
+        let mut tree_rows: Vec<gpui::AnyElement> = Vec::new();
+        let mut best_locate: Option<(u8, usize)> = None;
+        let mut push_row = |priority: u8, el: gpui::AnyElement| {
+            let ix = tree_rows.len();
+            if priority > 0 && best_locate.is_none_or(|(best_p, _)| priority > best_p) {
+                best_locate = Some((priority, ix));
+            }
+            tree_rows.push(el);
+        };
 
         if visible_projects.is_empty() && self.prefs.project_groups.is_empty() {
-            tree_list = tree_list.child(
+            push_row(
+                0,
                 div()
                     .mx_1()
                     .p_3()
@@ -339,7 +423,8 @@ impl WorkspaceApp {
                         "尚未添加项目。\n点击上方「+」新建项目或添加项目目录。"
                     } else {
                         "无匹配的项目、会话或成员。"
-                    }),
+                    })
+                    .into_any_element(),
             );
         }
 
@@ -367,13 +452,15 @@ impl WorkspaceApp {
             let is_collapsed = grp.collapsed && query.is_empty();
             let count = members_in_group.len();
 
-            tree_list = tree_list.child(
+            push_row(
+                0,
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .px_1p5()
                     .py_1()
+                    .mt_0p5()
                     .rounded(px(6.0))
                     .hover(move |s| s.bg(p.bg_shell_hover))
                     .on_mouse_down(
@@ -457,26 +544,29 @@ impl WorkspaceApp {
                                 }),
                             )
                             .child(ui_icon(UiIcon::MoreHorizontal, 12.5, p.text_muted)),
-                    ),
+                    )
+                    .into_any_element(),
             );
 
             if !is_collapsed {
                 if members_in_group.is_empty() {
-                    tree_list = tree_list.child(
+                    push_row(
+                        0,
                         div()
                             .ml_5()
                             .px_2()
                             .py_0p5()
                             .text_size(crate::theme::ui_px(10.5))
                             .text_color(p.text_muted)
-                            .child("右键项目可归入此组"),
+                            .child("右键项目可归入此组")
+                            .into_any_element(),
                     );
                 } else {
                     for (root_path, proj_sessions) in members_in_group {
                         let idx = proj_seq;
                         proj_seq += 1;
                         let is_hidden_item = hidden_set.contains(&root_path);
-                        tree_list = tree_list.child(self.render_project_block(
+                        for (prio, el) in self.render_project_block_rows(
                             idx,
                             root_path,
                             proj_sessions,
@@ -486,7 +576,9 @@ impl WorkspaceApp {
                             &query,
                             now_ts,
                             cx,
-                        ));
+                        ) {
+                            push_row(prio, el);
+                        }
                     }
                 }
             }
@@ -500,7 +592,8 @@ impl WorkspaceApp {
         if !ungrouped.is_empty() {
             let home_collapsed = self.collapsed_home_group && query.is_empty();
             let home_count = ungrouped.len();
-            tree_list = tree_list.child(
+            push_row(
+                0,
                 div()
                     .id("home-group-hdr")
                     .flex()
@@ -508,6 +601,7 @@ impl WorkspaceApp {
                     .gap_1p5()
                     .px_1p5()
                     .py_1()
+                    .mt_0p5()
                     .rounded(px(6.0))
                     .cursor(CursorStyle::PointingHand)
                     .tooltip(ui_tooltip("展开或折叠主目录项目", "", p))
@@ -541,14 +635,15 @@ impl WorkspaceApp {
                             .text_size(crate::theme::ui_px(10.0))
                             .text_color(p.text_muted)
                             .child(format!("{home_count}")),
-                    ),
+                    )
+                    .into_any_element(),
             );
             if !home_collapsed {
                 for (root_path, proj_sessions) in ungrouped {
                     let idx = proj_seq;
                     proj_seq += 1;
                     let is_hidden_item = hidden_set.contains(&root_path);
-                    tree_list = tree_list.child(self.render_project_block(
+                    for (prio, el) in self.render_project_block_rows(
                         idx,
                         root_path,
                         proj_sessions,
@@ -558,10 +653,32 @@ impl WorkspaceApp {
                         &query,
                         now_ts,
                         cx,
-                    ));
+                    ) {
+                        push_row(prio, el);
+                    }
                 }
             }
         }
+
+        if self.pending_locate_sidebar_target {
+            self.pending_locate_sidebar_target = false;
+            if let Some((_, target_ix)) = best_locate {
+                self.left_tree_scroll_handle.scroll_to_item(target_ix);
+            }
+        }
+
+        let tree_list = div()
+            .id("left-tree-scroll")
+            .track_scroll(&self.left_tree_scroll_handle)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_1p5()
+            .pb_3()
+            .gap_0p5()
+            .children(tree_rows);
 
         div()
             .flex()
@@ -574,7 +691,7 @@ impl WorkspaceApp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_project_block(
+    fn render_project_block_rows(
         &self,
         proj_idx: usize,
         root_path: String,
@@ -585,7 +702,7 @@ impl WorkspaceApp {
         query: &str,
         now_ts: i64,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> Vec<(u8, gpui::AnyElement)> {
         let p = self.palette;
         let folder_name = self.project_display_name(&root_path);
         let is_selected_project =
@@ -619,196 +736,208 @@ impl WorkspaceApp {
         let root_for_ctx_r = root_path.clone();
         let root_for_ctx_btn = root_path.clone();
 
-        let mut block = div()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .when(indented, |this| this.pl_2p5())
-            .when(is_hidden_item, |this| this.opacity(0.55));
+        let mut rows: Vec<(u8, gpui::AnyElement)> = Vec::new();
+        let wrap_row = |el: gpui::AnyElement| -> gpui::AnyElement {
+            if !indented && !is_hidden_item {
+                el
+            } else {
+                div()
+                    .w_full()
+                    .when(indented, |d| d.pl_2p5())
+                    .when(is_hidden_item, |d| d.opacity(0.55))
+                    .child(el)
+                    .into_any_element()
+            }
+        };
 
         // L1 Project Row (monochrome 2-letter badge + name + unified `···` menu + right-click menu)
-        block = block.child(
-            div()
-                .id(("proj-row", proj_idx))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_1()
-                .px_1p5()
-                .py_1()
-                .rounded(px(6.0))
-                .bg(if is_project_focused {
-                    p.bg_shell_active
-                } else if is_selected_project {
-                    p.bg_shell_input
-                } else {
-                    gpui::transparent_black()
-                })
-                .hover(move |s| s.bg(p.bg_shell_hover))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
-                        app.open_context_menu(
-                            ContextMenuKind::Project {
-                                repo_root: root_for_ctx_r.clone(),
-                            },
-                            f32::from(ev.position.x),
-                            f32::from(ev.position.y),
-                            cx,
-                        );
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(
-                    div()
-                        .id(("proj-chevron", proj_idx))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(16.0))
-                        .h(px(18.0))
-                        .rounded(px(4.0))
-                        .flex_shrink_0()
-                        .cursor(CursorStyle::PointingHand)
-                        .tooltip(ui_tooltip(
-                            if is_collapsed { "展开项目" } else { "折叠项目" },
-                            "",
-                            p,
-                        ))
-                        .hover(move |s| s.bg(p.bg_shell_active))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |app, _, _, cx| {
-                                app.toggle_project_collapsed(&root_for_chevron, cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(ui_icon(
-                            if is_collapsed {
-                                UiIcon::ChevronRight
-                            } else {
-                                UiIcon::ChevronDown
-                            },
-                            11.0,
-                            p.text_muted,
-                        )),
-                )
-                .child(
-                    div()
-                        .id(("proj-toggle", proj_idx))
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .flex_1()
-                        .min_w_0()
-                        .cursor(CursorStyle::PointingHand)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |app, _, _, cx| {
-                                app.select_project_root(root_for_toggle.clone(), cx);
-                            }),
-                        )
-                        // Orca-style colorful 2-letter rounded monogram badge (WCAG >= 6.0:1 contrast)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .rounded(px(5.0))
-                                .flex_shrink_0()
-                                .bg(badge_bg)
-                                .border_1()
-                                .border_color(badge_border)
-                                .text_color(badge_fg)
-                                .text_size(crate::theme::ui_px(9.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(badge_letters),
-                        )
-                        .child(
-                            div()
-                                .text_size(crate::theme::ui_px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .truncate()
-                                .child(folder_name),
-                        )
-                        .when(is_linked_wt, |this| {
-                            this.child(
-                                div()
-                                    .px_1()
-                                    .rounded(px(3.0))
-                                    .bg(p.accent_bg)
-                                    .text_color(p.accent)
-                                    .text_size(crate::theme::ui_px(9.0))
-                                    .flex_shrink_0()
-                                    .child("WT"),
-                            )
-                        })
-                        .when_some(creating_opt.as_ref(), |this, cp| {
-                            let done_cnt = cp
-                                .items
-                                .iter()
-                                .filter(|i| matches!(i.stage, RepoProvisionStage::Done))
-                                .count();
-                            let has_err = cp.error.is_some();
-                            this.child(
-                                div()
-                                    .px_1()
-                                    .rounded(px(3.0))
-                                    .bg(if has_err { p.danger_bg } else { p.accent_bg })
-                                    .text_color(if has_err { p.danger } else { p.accent })
-                                    .text_size(crate::theme::ui_px(9.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .flex_shrink_0()
-                                    .child(if has_err {
-                                        "失败".to_string()
-                                    } else {
-                                        format!("创建中 {done_cnt}/{}", cp.items.len())
-                                    }),
-                            )
+        rows.push((
+            if is_selected_project { 1 } else { 0 },
+            wrap_row(
+                div()
+                    .id(("proj-row", proj_idx))
+                    .mt_0p5()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .px_1p5()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .bg(if is_project_focused {
+                        p.bg_shell_active
+                    } else if is_selected_project {
+                        p.bg_shell_input
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(move |s| s.bg(p.bg_shell_hover))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
+                            app.open_context_menu(
+                                ContextMenuKind::Project {
+                                    repo_root: root_for_ctx_r.clone(),
+                                },
+                                f32::from(ev.position.x),
+                                f32::from(ev.position.y),
+                                cx,
+                            );
+                            cx.stop_propagation();
                         }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_0p5()
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .id(("proj-more", proj_idx))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .w(px(18.0))
-                                .h(px(18.0))
-                                .rounded(px(4.0))
-                                .cursor(CursorStyle::PointingHand)
-                                .tooltip(ui_tooltip("项目操作菜单", "", p))
-                                .hover(move |s| s.bg(p.bg_shell_active))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
-                                        app.open_context_menu(
-                                            ContextMenuKind::Project {
-                                                repo_root: root_for_ctx_btn.clone(),
-                                            },
-                                            f32::from(ev.position.x),
-                                            f32::from(ev.position.y),
-                                            cx,
-                                        );
-                                        cx.stop_propagation();
-                                    }),
+                    )
+                    .child(
+                        div()
+                            .id(("proj-chevron", proj_idx))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(16.0))
+                            .h(px(18.0))
+                            .rounded(px(4.0))
+                            .flex_shrink_0()
+                            .cursor(CursorStyle::PointingHand)
+                            .tooltip(ui_tooltip(
+                                if is_collapsed { "展开项目" } else { "折叠项目" },
+                                "",
+                                p,
+                            ))
+                            .hover(move |s| s.bg(p.bg_shell_active))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |app, _, _, cx| {
+                                    app.toggle_project_collapsed(&root_for_chevron, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(ui_icon(
+                                if is_collapsed {
+                                    UiIcon::ChevronRight
+                                } else {
+                                    UiIcon::ChevronDown
+                                },
+                                11.0,
+                                p.text_muted,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(("proj-toggle", proj_idx))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_1()
+                            .min_w_0()
+                            .cursor(CursorStyle::PointingHand)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |app, _, _, cx| {
+                                    app.select_project_root(root_for_toggle.clone(), cx);
+                                }),
+                            )
+                            // Orca-style colorful 2-letter rounded monogram badge (WCAG >= 6.0:1 contrast)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(5.0))
+                                    .flex_shrink_0()
+                                    .bg(badge_bg)
+                                    .border_1()
+                                    .border_color(badge_border)
+                                    .text_color(badge_fg)
+                                    .text_size(crate::theme::ui_px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(badge_letters),
+                            )
+                            .child(
+                                div()
+                                    .text_size(crate::theme::ui_px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .truncate()
+                                    .child(folder_name),
+                            )
+                            .when(is_linked_wt, |this| {
+                                this.child(
+                                    div()
+                                        .px_1()
+                                        .rounded(px(3.0))
+                                        .bg(p.accent_bg)
+                                        .text_color(p.accent)
+                                        .text_size(crate::theme::ui_px(9.0))
+                                        .flex_shrink_0()
+                                        .child("WT"),
                                 )
-                                .child(ui_icon(UiIcon::MoreHorizontal, 12.5, p.text_muted)),
-                        ),
-                ),
-        );
+                            })
+                            .when_some(creating_opt.as_ref(), |this, cp| {
+                                let done_cnt = cp
+                                    .items
+                                    .iter()
+                                    .filter(|i| matches!(i.stage, RepoProvisionStage::Done))
+                                    .count();
+                                let has_err = cp.error.is_some();
+                                this.child(
+                                    div()
+                                        .px_1()
+                                        .rounded(px(3.0))
+                                        .bg(if has_err { p.danger_bg } else { p.accent_bg })
+                                        .text_color(if has_err { p.danger } else { p.accent })
+                                        .text_size(crate::theme::ui_px(9.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .flex_shrink_0()
+                                        .child(if has_err {
+                                            "失败".to_string()
+                                        } else {
+                                            format!("创建中 {done_cnt}/{}", cp.items.len())
+                                        }),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id(("proj-more", proj_idx))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(4.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .tooltip(ui_tooltip("项目操作菜单", "", p))
+                                    .hover(move |s| s.bg(p.bg_shell_active))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
+                                            app.open_context_menu(
+                                                ContextMenuKind::Project {
+                                                    repo_root: root_for_ctx_btn.clone(),
+                                                },
+                                                f32::from(ev.position.x),
+                                                f32::from(ev.position.y),
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(ui_icon(UiIcon::MoreHorizontal, 12.5, p.text_muted)),
+                            ),
+                    )
+                    .into_any_element(),
+            ),
+        ));
 
         if is_collapsed {
-            return block;
+            return rows;
         }
 
         if proj_sessions.is_empty() {
@@ -820,57 +949,65 @@ impl WorkspaceApp {
                     .filter(|i| matches!(i.stage, RepoProvisionStage::Done))
                     .count();
                 let has_err = cp.error.is_some();
-                block = block.child(
+                rows.push((
+                    0,
+                    wrap_row(
+                        div()
+                            .id(("creating-proj-node", proj_idx))
+                            .ml_5()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if is_selected_project {
+                                p.bg_shell_active
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .text_size(crate::theme::ui_px(11.0))
+                            .text_color(if has_err { p.danger } else { p.accent })
+                            .hover(move |s| s.bg(p.bg_shell_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |app, _, _, cx| {
+                                    app.select_project_root(root_prov.clone(), cx);
+                                }),
+                            )
+                            .child(if has_err {
+                                "✕ 创建失败 · 点击查看详情".to_string()
+                            } else {
+                                format!("⟳ 正在初始化 Worktree ({done_cnt}/{})…", cp.items.len())
+                            })
+                            .into_any_element(),
+                    ),
+                ));
+                return rows;
+            }
+            let root_empty = root_path.clone();
+            rows.push((
+                0,
+                wrap_row(
                     div()
-                        .id(("creating-proj-node", proj_idx))
+                        .id(("empty-proj-new", proj_idx))
                         .ml_5()
                         .px_2()
                         .py_1()
                         .rounded(px(5.0))
                         .cursor(CursorStyle::PointingHand)
-                        .bg(if is_selected_project {
-                            p.bg_shell_active
-                        } else {
-                            gpui::transparent_black()
-                        })
                         .text_size(crate::theme::ui_px(11.0))
-                        .text_color(if has_err { p.danger } else { p.accent })
-                        .hover(move |s| s.bg(p.bg_shell_hover))
+                        .text_color(p.text_muted)
+                        .hover(move |s| s.bg(p.bg_shell_hover).text_color(p.accent))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |app, _, _, cx| {
-                                app.select_project_root(root_prov.clone(), cx);
+                            cx.listener(move |app, _, window, cx| {
+                                app.open_new_session_modal(root_empty.clone(), window, cx);
                             }),
                         )
-                        .child(if has_err {
-                            "✕ 创建失败 · 点击查看详情".to_string()
-                        } else {
-                            format!("⟳ 正在初始化 Worktree ({done_cnt}/{})…", cp.items.len())
-                        }),
-                );
-                return block;
-            }
-            let root_empty = root_path.clone();
-            block = block.child(
-                div()
-                    .id(("empty-proj-new", proj_idx))
-                    .ml_5()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(5.0))
-                    .cursor(CursorStyle::PointingHand)
-                    .text_size(crate::theme::ui_px(11.0))
-                    .text_color(p.text_muted)
-                    .hover(move |s| s.bg(p.bg_shell_hover).text_color(p.accent))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |app, _, window, cx| {
-                            app.open_new_session_modal(root_empty.clone(), window, cx);
-                        }),
-                    )
-                    .child("+ 新建 Session"),
-            );
-            return block;
+                        .child("+ 新建 Session")
+                        .into_any_element(),
+                ),
+            ));
+            return rows;
         }
 
         // L2: Session cards under this project
@@ -923,9 +1060,11 @@ impl WorkspaceApp {
             let sid_ctx_btn = sess.id.clone();
             let sname_ctx_btn = sess_label.clone();
 
-            block = block.child(
-                div()
-                    .id(("sess-card", elem_key))
+            rows.push((
+                if is_active_sess { 2 } else { 0 },
+                wrap_row(
+                    div()
+                        .id(("sess-card", elem_key))
                     .relative()
                     .ml_2()
                     .px_2()
@@ -1197,8 +1336,10 @@ impl WorkspaceApp {
                                     .child(label),
                             )
                         },
-                    ),
-            );
+                    )
+                    .into_any_element(),
+                ),
+            ));
 
             // Collect standalone Agent CLI tabs mounted under this Hive Session (both live & persisted)
             struct MountedAgentRow {
@@ -1332,16 +1473,23 @@ impl WorkspaceApp {
                         if !filter_member(member) {
                             continue;
                         }
-                        block = block.child(self.render_member_card(
-                            elem_key * 1000 + m_idx,
-                            &sess,
-                            member,
-                            is_active_sess
-                                && !plan_focused
-                                && active_standalone_tab_id.is_none()
-                                && member.name == active_member,
-                            now_ts,
-                            cx,
+                        let is_sel_m = is_active_sess
+                            && !plan_focused
+                            && active_standalone_tab_id.is_none()
+                            && member.name == active_member;
+                        rows.push((
+                            if is_sel_m { 3 } else { 0 },
+                            wrap_row(
+                                self.render_member_card(
+                                    elem_key * 1000 + m_idx,
+                                    &sess,
+                                    member,
+                                    is_sel_m,
+                                    now_ts,
+                                    cx,
+                                )
+                                .into_any_element(),
+                            ),
                         ));
                     }
 
@@ -1358,19 +1506,25 @@ impl WorkspaceApp {
                         let is_sel_ma = is_active_sess
                             && ma.tab_id.is_some()
                             && ma.tab_id == active_standalone_tab_id;
-                        block = block.child(self.render_mounted_agent_card(
-                            elem_key * 1000 + 200 + ma_idx,
-                            &sess.id,
-                            ma.tab_id,
-                            ma.saved_idx,
-                            &ma.title,
-                            &ma.driver,
-                            &ma.work_dir,
-                            ma.is_alive,
-                            ma.started_at,
-                            now_ts,
-                            is_sel_ma,
-                            cx,
+                        rows.push((
+                            if is_sel_ma { 3 } else { 0 },
+                            wrap_row(
+                                self.render_mounted_agent_card(
+                                    elem_key * 1000 + 200 + ma_idx,
+                                    &sess.id,
+                                    ma.tab_id,
+                                    ma.saved_idx,
+                                    &ma.title,
+                                    &ma.driver,
+                                    &ma.work_dir,
+                                    ma.is_alive,
+                                    ma.started_at,
+                                    now_ts,
+                                    is_sel_ma,
+                                    cx,
+                                )
+                                .into_any_element(),
+                            ),
                         ));
                     }
 
@@ -1383,60 +1537,72 @@ impl WorkspaceApp {
                         let sid_abn = sess.id.clone();
                         let abn_count = abn_filtered.len();
 
-                        block = block.child(
-                            div()
-                                .id(("mgrp-abn", elem_key))
-                                .ml_4()
-                                .mt_0p5()
-                                .px_2()
-                                .py(px(2.5))
-                                .rounded(px(5.0))
-                                .cursor(CursorStyle::PointingHand)
-                                .bg(p.warning_bg)
-                                .hover(move |s| s.bg(p.bg_shell_hover))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |app, _, _, cx| {
-                                        if !app.collapsed_abnormal_groups.remove(&sid_abn) {
-                                            app.collapsed_abnormal_groups.insert(sid_abn.clone());
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .text_size(crate::theme::ui_px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.warning)
-                                        .child(ui_icon(
-                                            if abn_collapsed {
-                                                UiIcon::ChevronRight
-                                            } else {
-                                                UiIcon::ChevronDown
-                                            },
-                                            11.0,
-                                            p.warning,
-                                        ))
-                                        .child(ui_icon(UiIcon::AlertTriangle, 12.0, p.warning))
-                                        .child(format!("异常角色 ({abn_count})")),
-                                ),
-                        );
+                        rows.push((
+                            0,
+                            wrap_row(
+                                div()
+                                    .id(("mgrp-abn", elem_key))
+                                    .ml_4()
+                                    .mt_0p5()
+                                    .px_2()
+                                    .py(px(2.5))
+                                    .rounded(px(5.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(p.warning_bg)
+                                    .hover(move |s| s.bg(p.bg_shell_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            if !app.collapsed_abnormal_groups.remove(&sid_abn) {
+                                                app.collapsed_abnormal_groups
+                                                    .insert(sid_abn.clone());
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(crate::theme::ui_px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.warning)
+                                            .child(ui_icon(
+                                                if abn_collapsed {
+                                                    UiIcon::ChevronRight
+                                                } else {
+                                                    UiIcon::ChevronDown
+                                                },
+                                                11.0,
+                                                p.warning,
+                                            ))
+                                            .child(ui_icon(UiIcon::AlertTriangle, 12.0, p.warning))
+                                            .child(format!("异常角色 ({abn_count})")),
+                                    )
+                                    .into_any_element(),
+                            ),
+                        ));
 
                         if !abn_collapsed {
                             for (m_idx, member) in abn_filtered.into_iter().enumerate() {
-                                block = block.child(self.render_member_card(
-                                    elem_key * 1000 + 300 + m_idx,
-                                    &sess,
-                                    member,
-                                    is_active_sess
-                                        && !plan_focused
-                                        && active_standalone_tab_id.is_none()
-                                        && member.name == active_member,
-                                    now_ts,
-                                    cx,
+                                let is_sel_m = is_active_sess
+                                    && !plan_focused
+                                    && active_standalone_tab_id.is_none()
+                                    && member.name == active_member;
+                                rows.push((
+                                    if is_sel_m { 3 } else { 0 },
+                                    wrap_row(
+                                        self.render_member_card(
+                                            elem_key * 1000 + 300 + m_idx,
+                                            &sess,
+                                            member,
+                                            is_sel_m,
+                                            now_ts,
+                                            cx,
+                                        )
+                                        .into_any_element(),
+                                    ),
                                 ));
                             }
                         }
@@ -1451,58 +1617,69 @@ impl WorkspaceApp {
                         let sid_ret = sess.id.clone();
                         let ret_count = ret_filtered.len();
 
-                        block = block.child(
-                            div()
-                                .id(("mgrp-ret", elem_key))
-                                .ml_4()
-                                .mt_0p5()
-                                .px_2()
-                                .py(px(2.5))
-                                .rounded(px(5.0))
-                                .cursor(CursorStyle::PointingHand)
-                                .hover(move |s| s.bg(p.bg_shell_hover))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |app, _, _, cx| {
-                                        if !app.expanded_retired_groups.remove(&sid_ret) {
-                                            app.expanded_retired_groups.insert(sid_ret.clone());
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .text_size(crate::theme::ui_px(11.0))
-                                        .text_color(p.text_muted)
-                                        .child(ui_icon(
-                                            if ret_expanded {
-                                                UiIcon::ChevronDown
-                                            } else {
-                                                UiIcon::ChevronRight
-                                            },
-                                            11.0,
-                                            p.text_muted,
-                                        ))
-                                        .child(ui_icon(UiIcon::Archive, 12.0, p.text_muted))
-                                        .child(format!("已退役 ({ret_count})")),
-                                ),
-                        );
+                        rows.push((
+                            0,
+                            wrap_row(
+                                div()
+                                    .id(("mgrp-ret", elem_key))
+                                    .ml_4()
+                                    .mt_0p5()
+                                    .px_2()
+                                    .py(px(2.5))
+                                    .rounded(px(5.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(p.bg_shell_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            if !app.expanded_retired_groups.remove(&sid_ret) {
+                                                app.expanded_retired_groups.insert(sid_ret.clone());
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(crate::theme::ui_px(11.0))
+                                            .text_color(p.text_muted)
+                                            .child(ui_icon(
+                                                if ret_expanded {
+                                                    UiIcon::ChevronDown
+                                                } else {
+                                                    UiIcon::ChevronRight
+                                                },
+                                                11.0,
+                                                p.text_muted,
+                                            ))
+                                            .child(ui_icon(UiIcon::Archive, 12.0, p.text_muted))
+                                            .child(format!("已退役 ({ret_count})")),
+                                    )
+                                    .into_any_element(),
+                            ),
+                        ));
 
                         if ret_expanded {
                             for (m_idx, member) in ret_filtered.into_iter().enumerate() {
-                                block = block.child(self.render_member_card(
-                                    elem_key * 1000 + 600 + m_idx,
-                                    &sess,
-                                    member,
-                                    is_active_sess
-                                        && !plan_focused
-                                        && active_standalone_tab_id.is_none()
-                                        && member.name == active_member,
-                                    now_ts,
-                                    cx,
+                                let is_sel_m = is_active_sess
+                                    && !plan_focused
+                                    && active_standalone_tab_id.is_none()
+                                    && member.name == active_member;
+                                rows.push((
+                                    if is_sel_m { 3 } else { 0 },
+                                    wrap_row(
+                                        self.render_member_card(
+                                            elem_key * 1000 + 600 + m_idx,
+                                            &sess,
+                                            member,
+                                            is_sel_m,
+                                            now_ts,
+                                            cx,
+                                        )
+                                        .into_any_element(),
+                                    ),
                                 ));
                             }
                         }
@@ -1527,56 +1704,64 @@ impl WorkspaceApp {
                         } else {
                             plan.goal_title
                         };
-                        block = block.child(
-                            div()
-                                .id(("plan-node", elem_key))
-                                .relative()
-                                .ml_4()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(5.0))
-                                .cursor(CursorStyle::PointingHand)
-                                .bg(if is_sess_plan_focused {
-                                    p.bg_shell_active
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .hover(move |s| s.bg(p.bg_shell_hover))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |app, _, _, cx| {
-                                        app.select_plan_node(sid_plan.clone(), cx);
-                                    }),
-                                )
-                                .when(is_sess_plan_focused, |this| {
-                                    this.child(
-                                        div()
-                                            .absolute()
-                                            .left_0()
-                                            .top(px(4.0))
-                                            .bottom(px(4.0))
-                                            .w(px(2.0))
-                                            .rounded_r(px(2.0))
-                                            .bg(p.accent),
+                        rows.push((
+                            if is_sess_plan_focused { 2 } else { 0 },
+                            wrap_row(
+                                div()
+                                    .id(("plan-node", elem_key))
+                                    .relative()
+                                    .ml_4()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(5.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(if is_sess_plan_focused {
+                                        p.bg_shell_active
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(move |s| s.bg(p.bg_shell_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.select_plan_node(sid_plan.clone(), cx);
+                                        }),
                                     )
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .min_w_0()
-                                        .text_size(crate::theme::ui_px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text_secondary)
-                                        .child(ui_icon(UiIcon::ClipboardList, 12.5, p.text_muted))
-                                        .child(div().truncate().child(plan_sub)),
-                                ),
-                        );
+                                    .when(is_sess_plan_focused, |this| {
+                                        this.child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top(px(4.0))
+                                                .bottom(px(4.0))
+                                                .w(px(2.0))
+                                                .rounded_r(px(2.0))
+                                                .bg(p.accent),
+                                        )
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .min_w_0()
+                                            .text_size(crate::theme::ui_px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_secondary)
+                                            .child(ui_icon(
+                                                UiIcon::ClipboardList,
+                                                12.5,
+                                                p.text_muted,
+                                            ))
+                                            .child(div().truncate().child(plan_sub)),
+                                    )
+                                    .into_any_element(),
+                            ),
+                        ));
                     }
                 } else if !mounted_agents.is_empty() {
                     for (ma_idx, ma) in mounted_agents.iter().enumerate() {
@@ -1591,26 +1776,32 @@ impl WorkspaceApp {
                         let is_sel_ma = is_active_sess
                             && ma.tab_id.is_some()
                             && ma.tab_id == active_standalone_tab_id;
-                        block = block.child(self.render_mounted_agent_card(
-                            elem_key * 1000 + 200 + ma_idx,
-                            &sess.id,
-                            ma.tab_id,
-                            ma.saved_idx,
-                            &ma.title,
-                            &ma.driver,
-                            &ma.work_dir,
-                            ma.is_alive,
-                            ma.started_at,
-                            now_ts,
-                            is_sel_ma,
-                            cx,
+                        rows.push((
+                            if is_sel_ma { 3 } else { 0 },
+                            wrap_row(
+                                self.render_mounted_agent_card(
+                                    elem_key * 1000 + 200 + ma_idx,
+                                    &sess.id,
+                                    ma.tab_id,
+                                    ma.saved_idx,
+                                    &ma.title,
+                                    &ma.driver,
+                                    &ma.work_dir,
+                                    ma.is_alive,
+                                    ma.started_at,
+                                    now_ts,
+                                    is_sel_ma,
+                                    cx,
+                                )
+                                .into_any_element(),
+                            ),
                         ));
                     }
                 }
             }
         }
 
-        block
+        rows
     }
 
     #[allow(clippy::too_many_arguments)]

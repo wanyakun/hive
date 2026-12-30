@@ -288,12 +288,14 @@ pub fn collect_all_cli_search_dirs() -> Vec<PathBuf> {
             ".volta/bin",
             ".bun/bin",
             ".cargo/bin",
+            "go/bin",
             ".npm-global/bin",
             ".pnpm-global/bin",
             "Library/pnpm",
             ".fnm/current/bin",
             ".asdf/shims",
             ".mise/shims",
+            ".pyenv/shims",
             "bin",
         ] {
             push_dir(h.join(rel));
@@ -319,8 +321,11 @@ pub fn collect_all_cli_search_dirs() -> Vec<PathBuf> {
         "/opt/homebrew/bin",
         "/opt/homebrew/sbin",
         "/usr/local/bin",
+        "/usr/local/sbin",
         "/usr/bin",
         "/bin",
+        "/usr/sbin",
+        "/sbin",
     ] {
         push_dir(PathBuf::from(fixed));
     }
@@ -332,6 +337,231 @@ pub fn collect_all_cli_search_dirs() -> Vec<PathBuf> {
     }
 
     dirs
+}
+
+const HIVE_PATH_MARKER_START: &str = "__HIVE_PATH_START__";
+const HIVE_PATH_MARKER_END: &str = "__HIVE_PATH_END__";
+
+/// Extracts the `$PATH` payload enclosed between `__HIVE_PATH_START__` and `__HIVE_PATH_END__`,
+/// ignoring any interactive shell banner text printed by `.zshrc`.
+pub fn extract_marked_shell_path(raw: &str) -> Option<String> {
+    let start = raw.find(HIVE_PATH_MARKER_START)?;
+    let rest = &raw[start + HIVE_PATH_MARKER_START.len()..];
+    let end = rest.find(HIVE_PATH_MARKER_END)?;
+    let val = rest[..end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+#[cfg(unix)]
+fn probe_user_login_shell_path() -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let shell = std::env::var("SHELL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && Path::new(s).is_file())
+        .unwrap_or_else(|| {
+            for cand in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
+                if Path::new(cand).is_file() {
+                    return cand.to_string();
+                }
+            }
+            "/bin/sh".to_string()
+        });
+
+    let mut child = Command::new(&shell)
+        .args([
+            "-lic",
+            "printf '__HIVE_PATH_START__%s__HIVE_PATH_END__' \"$PATH\"",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let mut stdout_pipe = child.stdout.take()?;
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stdout_pipe.read_to_string(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(2000);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+
+    let raw = reader_handle.join().unwrap_or_default();
+    extract_marked_shell_path(&raw)
+}
+
+#[cfg(not(unix))]
+fn probe_user_login_shell_path() -> Option<String> {
+    None
+}
+
+/// Resolves (once per process) a complete `PATH` combining the user's login/interactive shell
+/// `$PATH` (so NVM, Homebrew, `~/.local/bin`, Volta, Bun, Cargo, Go are present even when launched
+/// from macOS Finder/Spotlight/Dock) with deterministic fallback directories and existing `PATH`.
+pub fn resolve_enriched_process_path() -> &'static str {
+    static ENRICHED_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ENRICHED_PATH
+        .get_or_init(|| {
+            let mut parts: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut push_entry = |dir: String, must_exist: bool| {
+                let trimmed = dir.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                if must_exist && !Path::new(trimmed).is_dir() {
+                    return;
+                }
+                if seen.insert(trimmed.to_string()) {
+                    parts.push(trimmed.to_string());
+                }
+            };
+
+            if let Some(login_path) = probe_user_login_shell_path() {
+                for dir in std::env::split_paths(&login_path) {
+                    push_entry(dir.to_string_lossy().to_string(), true);
+                }
+            }
+            for dir in collect_all_cli_search_dirs() {
+                push_entry(dir.to_string_lossy().to_string(), true);
+            }
+            if let Ok(existing) = std::env::var("PATH") {
+                for dir in std::env::split_paths(&existing) {
+                    push_entry(dir.to_string_lossy().to_string(), false);
+                }
+            }
+
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            parts.join(sep)
+        })
+        .as_str()
+}
+
+/// Enriches the GUI process's own `PATH` early in `main()` (before worker threads start) so
+/// spawned `hived`, `pty-host`, CLI tools, and `git` inherit the user's full login shell `$PATH`.
+pub fn bootstrap_gui_process_path() {
+    #[cfg(unix)]
+    {
+        let enriched = resolve_enriched_process_path();
+        if !enriched.is_empty() {
+            // SAFETY: Called single-threaded at the very beginning of `main()` before spawning threads.
+            unsafe {
+                std::env::set_var("PATH", enriched);
+            }
+        }
+    }
+}
+
+/// Detects (and caches per binary path) whether the given `codex` CLI binary supports
+/// `--no-daemon` (introduced in Codex 0.17x/0.18x) so Hive interactive TUI tabs can bypass
+/// any wedged global `~/.codex/app-server-control/app-server-control.sock` background daemon.
+pub fn codex_binary_supports_no_daemon(bin_path: &str) -> bool {
+    use std::collections::HashMap;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let trimmed = bin_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let resolved = if trimmed.contains('/') {
+        let p = PathBuf::from(trimmed);
+        if !p.is_file() {
+            return false;
+        }
+        p
+    } else {
+        let Some(p) = find_cli_binary(trimmed) else {
+            return false;
+        };
+        p
+    };
+    let cache_key = resolved.to_string_lossy().to_string();
+
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&supported) = guard.get(&cache_key) {
+            return supported;
+        }
+    }
+
+    let supported = (|| {
+        let mut child = Command::new(&resolved)
+            .arg("--help")
+            .env("PATH", resolve_enriched_process_path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let out_handle = std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(mut p) = stdout_pipe.take() {
+                let _ = p.read_to_string(&mut s);
+            }
+            s
+        });
+        let err_handle = std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(mut p) = stderr_pipe.take() {
+                let _ = p.read_to_string(&mut s);
+            }
+            s
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+        let stdout_txt = out_handle.join().unwrap_or_default();
+        let stderr_txt = err_handle.join().unwrap_or_default();
+        Some(stdout_txt.contains("--no-daemon") || stderr_txt.contains("--no-daemon"))
+    })()
+    .unwrap_or(false);
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key, supported);
+    }
+    supported
 }
 
 /// Locates any executable binary by name across all enriched search directories.
@@ -710,7 +940,14 @@ pub fn build_standalone_agent_argv_and_env(
             .unwrap_or_else(|| id_key.to_string())
     };
 
-    let mut argv = vec![bin];
+    let mut argv = vec![bin.clone()];
+
+    if id_key == "codex"
+        && !user_cfg.extra_args.contains("--no-daemon")
+        && codex_binary_supports_no_daemon(&bin)
+    {
+        argv.push("--no-daemon".to_string());
+    }
 
     let eff_perm = if !user_cfg.permission_mode.trim().is_empty() {
         user_cfg.permission_mode.trim()
@@ -1080,5 +1317,60 @@ mod tests {
         assert_eq!(acp_presets[0].0, "");
         assert!(acp_presets.iter().any(|(v, _)| v == "default"));
         assert_eq!(model_presets_for_agent("acp-agent"), acp_presets);
+    }
+
+    #[test]
+    fn test_extract_marked_shell_path_and_enriched_path() {
+        let noisy = "Oh My Zsh notice\n__HIVE_PATH_START__/Users/test/.nvm/versions/node/v22.21.1/bin:/opt/homebrew/bin:/usr/bin__HIVE_PATH_END__\ndone\n";
+        assert_eq!(
+            extract_marked_shell_path(noisy).as_deref(),
+            Some("/Users/test/.nvm/versions/node/v22.21.1/bin:/opt/homebrew/bin:/usr/bin")
+        );
+        assert_eq!(extract_marked_shell_path("no marker output"), None);
+
+        let enriched = resolve_enriched_process_path();
+        assert!(!enriched.is_empty());
+        #[cfg(unix)]
+        assert!(enriched.contains("/usr/bin"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_codex_binary_supports_no_daemon_injection() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mock_codex = tmp.path().join("mock-codex");
+        std::fs::write(
+            &mock_codex,
+            "#!/bin/sh\necho '      --no-daemon  Run without the shared background server'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mock_path = mock_codex.to_string_lossy().to_string();
+
+        assert!(codex_binary_supports_no_daemon(&mock_path));
+        assert!(!codex_binary_supports_no_daemon("/nonexistent/codex-missing-bin"));
+
+        let mut prefs = DesktopPrefs::default();
+        prefs.agent_configs.insert(
+            "codex".into(),
+            AgentUserConfig {
+                custom_path: mock_path.clone(),
+                ..Default::default()
+            },
+        );
+        let (argv, _) = build_standalone_agent_argv_and_env(
+            "codex",
+            Some("sess-42"),
+            "/tmp/proj",
+            &[],
+            &prefs,
+            tmp.path(),
+        )
+        .unwrap();
+        assert_eq!(argv[0], mock_path);
+        assert_eq!(argv[1], "--no-daemon");
+        assert!(argv.iter().any(|a| a == "resume"));
     }
 }

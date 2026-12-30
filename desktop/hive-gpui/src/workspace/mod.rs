@@ -1170,6 +1170,8 @@ pub struct WorkspaceApp {
     code_scroll_handle: ScrollHandle,
     diff_scroll_handle: ScrollHandle,
     pub md_scroll_handle: ScrollHandle,
+    pub left_tree_scroll_handle: ScrollHandle,
+    pub pending_locate_sidebar_target: bool,
 
     // On-demand local wry Child WebView host (0 instances when no web/PDF tab open!)
     pub webview_host: Rc<RefCell<ChildWebViewHost>>,
@@ -1646,6 +1648,8 @@ impl WorkspaceApp {
             code_scroll_handle: ScrollHandle::new(),
             diff_scroll_handle: ScrollHandle::new(),
             md_scroll_handle: ScrollHandle::new(),
+            left_tree_scroll_handle: ScrollHandle::new(),
+            pending_locate_sidebar_target: false,
             webview_host: Rc::new(RefCell::new(ChildWebViewHost::default())),
             last_web_bounds: Rc::new(RefCell::new(None)),
             modal: None,
@@ -2111,11 +2115,7 @@ impl WorkspaceApp {
             } else {
                 st.session.name.clone()
             };
-            let project_name = Path::new(&st.session.repo_root)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| st.session.repo_root.clone());
+            let project_name = self.project_display_name(&st.session.repo_root);
 
             for m in &st.members {
                 let key = (sid.clone(), m.name.clone());
@@ -2163,9 +2163,16 @@ impl WorkspaceApp {
                         added_any = true;
                     }
                     if self.prefs.enable_os_notifications {
+                        let agent_label = self.resolve_member_agent_session_label(&sid, &m.name);
+                        let notif_title = format_agent_notification_title(
+                            &project_name,
+                            &sname,
+                            &agent_label,
+                            "已完成",
+                        );
                         send_macos_notification(
-                            "Hive · 智能体会话完成",
-                            &format!("@{} · {}", m.name, project_name),
+                            &notif_title,
+                            "",
                             &summary,
                             self.prefs.enable_notification_sound,
                         );
@@ -2209,9 +2216,16 @@ impl WorkspaceApp {
                         added_any = true;
                     }
                     if self.prefs.enable_os_notifications {
+                        let agent_label = self.resolve_member_agent_session_label(&sid, &m.name);
+                        let notif_title = format_agent_notification_title(
+                            &project_name,
+                            &sname,
+                            &agent_label,
+                            "待处理",
+                        );
                         send_macos_notification(
-                            "Hive · 待处理提醒",
-                            &format!("@{} · {}", m.name, project_name),
+                            &notif_title,
+                            "",
                             &reason,
                             self.prefs.enable_notification_sound,
                         );
@@ -2454,9 +2468,16 @@ impl WorkspaceApp {
                     self.unread_members.insert((sid.clone(), m.name.clone()));
                 }
                 if self.prefs.enable_os_notifications {
+                    let agent_label = self.resolve_member_agent_session_label(&sid, &m.name);
+                    let notif_title = format_agent_notification_title(
+                        &project_name,
+                        &sname,
+                        &agent_label,
+                        "已完成",
+                    );
                     send_macos_notification(
-                        "Hive · 智能体会话完成",
-                        &format!("@{} · {}", m.name, project_name),
+                        &notif_title,
+                        "",
                         &summary,
                         self.prefs.enable_notification_sound,
                     );
@@ -2504,9 +2525,16 @@ impl WorkspaceApp {
                     self.unread_members.insert((sid.clone(), m.name.clone()));
                 }
                 if self.prefs.enable_os_notifications {
+                    let agent_label = self.resolve_member_agent_session_label(&sid, &m.name);
+                    let notif_title = format_agent_notification_title(
+                        &project_name,
+                        &sname,
+                        &agent_label,
+                        "待处理",
+                    );
                     send_macos_notification(
-                        "Hive · 待处理提醒",
-                        &format!("@{} · {}", m.name, project_name),
+                        &notif_title,
+                        "",
                         &reason,
                         self.prefs.enable_notification_sound,
                     );
@@ -2530,13 +2558,31 @@ impl WorkspaceApp {
                     let pkey = (tab_sid.clone(), member_name.clone());
                     let was_alive = self.last_pty_alive.insert(pkey, alive).unwrap_or(alive);
                     if was_alive && !alive && !notified_members_this_tick.contains(member_name) {
+                        let (tab_sname, tab_project_name) = self
+                            .sessions
+                            .iter()
+                            .find(|s| &s.id == tab_sid)
+                            .map(|s| {
+                                let sn = if s.name.trim().is_empty() {
+                                    s.id.clone()
+                                } else {
+                                    s.name.clone()
+                                };
+                                (sn, self.project_display_name(&s.repo_root))
+                            })
+                            .unwrap_or_else(|| (sname.clone(), project_name.clone()));
+                        let agent_label = if tab.title.trim().is_empty() {
+                            format!("@{member_name}")
+                        } else {
+                            tab.title.trim().to_string()
+                        };
                         let summary = "交互式原生 CLI 进程已结束，点击可重新唤醒会话".to_string();
                         let item = ActivityItem {
                             id: format!("pty:{tab_sid}:{member_name}:{now_ts}"),
                             category: ActivityCategory::SessionCompleted,
                             session_id: tab_sid.clone(),
-                            session_name: sname.clone(),
-                            project_name: project_name.clone(),
+                            session_name: tab_sname.clone(),
+                            project_name: tab_project_name.clone(),
                             member_name: member_name.clone(),
                             driver: member_driver(member_name),
                             status_badge: "会话完成".to_string(),
@@ -2552,9 +2598,15 @@ impl WorkspaceApp {
                             item,
                         );
                         if self.prefs.enable_os_notifications {
+                            let notif_title = format_agent_notification_title(
+                                &tab_project_name,
+                                &tab_sname,
+                                &agent_label,
+                                "已完成",
+                            );
                             send_macos_notification(
-                                "Hive · 智能体会话完成",
-                                &format!("@{} · {}", member_name, project_name),
+                                &notif_title,
+                                "",
                                 &summary,
                                 self.prefs.enable_notification_sound,
                             );
@@ -2632,14 +2684,21 @@ impl WorkspaceApp {
                     ActivityCategory::NeedsAttention | ActivityCategory::SessionCompleted
                 )
             {
-                let notif_title = if cat == ActivityCategory::NeedsAttention {
-                    "Hive · 待处理提醒"
+                let status_suffix = if cat == ActivityCategory::NeedsAttention {
+                    "待处理"
                 } else {
-                    "Hive · 智能体完成回报"
+                    "已完成"
                 };
+                let agent_label = self.resolve_member_agent_session_label(&sid, &post.author);
+                let notif_title = format_agent_notification_title(
+                    &project_name,
+                    &sname,
+                    &agent_label,
+                    status_suffix,
+                );
                 send_macos_notification(
-                    notif_title,
-                    &format!("@{} · {}", post.author, project_name),
+                    &notif_title,
+                    "",
                     if summary.is_empty() { &title } else { &summary },
                     self.prefs.enable_notification_sound,
                 );
@@ -2753,12 +2812,12 @@ impl WorkspaceApp {
                             })
                             .map(|m| m.driver.clone())
                             .unwrap_or_else(|| "agy".to_string());
-                        (
-                            tv,
-                            Some(member_name.clone()),
-                            drv,
-                            format!("@{member_name}"),
-                        )
+                        let agent_label = if tab.title.trim().is_empty() {
+                            format!("@{member_name}")
+                        } else {
+                            tab.title.trim().to_string()
+                        };
+                        (tv, Some(member_name.clone()), drv, agent_label)
                     }
                     TabKind::Shell {
                         terminal: tv,
@@ -2878,7 +2937,23 @@ impl WorkspaceApp {
                     let pname = self.project_display_name(&s.repo_root);
                     (sname, pname)
                 })
-                .unwrap_or_else(|| (n.session_id.clone(), "Hive".to_string()));
+                .unwrap_or_else(|| {
+                    let fallback_sess = if n.session_id == "__default__" || n.session_id.is_empty() {
+                        if self.git_context.branch.trim().is_empty() {
+                            "default".to_string()
+                        } else {
+                            self.git_context.branch.clone()
+                        }
+                    } else {
+                        n.session_id.clone()
+                    };
+                    let fallback_proj = if self.selected_project_root.trim().is_empty() {
+                        "Hive".to_string()
+                    } else {
+                        self.project_display_name(&self.selected_project_root)
+                    };
+                    (fallback_sess, fallback_proj)
+                });
 
             let summary = if n.summary.trim().is_empty() {
                 if n.is_attention {
@@ -2904,7 +2979,7 @@ impl WorkspaceApp {
                         ActivityCategory::SessionCompleted
                     },
                     session_id: n.session_id.clone(),
-                    session_name,
+                    session_name: session_name.clone(),
                     project_name: project_name.clone(),
                     member_name: n
                         .member_name
@@ -2932,14 +3007,20 @@ impl WorkspaceApp {
             }
 
             if self.prefs.enable_os_notifications {
-                let notif_title = if n.is_attention {
-                    "Hive · 智能体等待确认"
+                let status_suffix = if n.is_attention {
+                    "等待确认"
                 } else {
-                    "Hive · 智能体会话完成"
+                    "已完成"
                 };
+                let notif_title = format_agent_notification_title(
+                    &project_name,
+                    &session_name,
+                    &n.label,
+                    status_suffix,
+                );
                 send_macos_notification(
-                    notif_title,
-                    &format!("{} · {}", n.label, project_name),
+                    &notif_title,
+                    "",
                     &summary,
                     self.prefs.enable_notification_sound,
                 );
@@ -4027,6 +4108,174 @@ impl WorkspaceApp {
         } else {
             self.collapsed_projects.insert(norm);
         }
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub fn resolve_member_agent_session_label(
+        &self,
+        session_id: &str,
+        member_name: &str,
+    ) -> String {
+        if let Some(set) = self.session_tabs.get(session_id) {
+            if let Some(tab) = set.tabs.iter().find(|t| match &t.kind {
+                TabKind::AgentCli {
+                    member_name: m, ..
+                } => m == member_name,
+                _ => false,
+            }) {
+                let title = tab.title.trim();
+                if !title.is_empty() {
+                    return title.to_string();
+                }
+            }
+        }
+        let clean = member_name.trim().trim_start_matches('@');
+        if clean.is_empty() {
+            "Agent".to_string()
+        } else {
+            format!("@{clean}")
+        }
+    }
+
+    /// Expands all project groups, home group, projects, Hive sessions, and inner member groups
+    /// in the left sidebar tree.
+    pub fn expand_all_sidebar_tree(&mut self, cx: &mut Context<Self>) {
+        self.project_add_menu_open = false;
+        for g in &mut self.prefs.project_groups {
+            g.collapsed = false;
+        }
+        self.collapsed_home_group = false;
+        self.collapsed_projects.clear();
+        self.collapsed_sessions.clear();
+        self.collapsed_abnormal_groups.clear();
+        for s in &self.sessions {
+            self.expanded_retired_groups.insert(s.id.clone());
+        }
+        self.save_prefs();
+        cx.notify();
+    }
+
+    /// Collapses all project groups, projects, Hive sessions, and inner member groups
+    /// in the left sidebar tree while keeping ungrouped top-level project rows scannable.
+    pub fn collapse_all_sidebar_tree(&mut self, cx: &mut Context<Self>) {
+        self.project_add_menu_open = false;
+        for g in &mut self.prefs.project_groups {
+            g.collapsed = true;
+        }
+        for (root, _) in self.project_groups() {
+            let norm = std::fs::canonicalize(&root)
+                .unwrap_or_else(|_| PathBuf::from(&root))
+                .to_string_lossy()
+                .to_string();
+            if !self.is_project_collapsed(&norm) {
+                self.collapsed_projects.insert(norm);
+            }
+        }
+        for s in &self.sessions {
+            self.collapsed_sessions.insert(s.id.clone());
+            self.collapsed_abnormal_groups.insert(s.id.clone());
+        }
+        self.expanded_retired_groups.clear();
+        self.save_prefs();
+        cx.notify();
+    }
+
+    /// Expands all collapsed ancestor groups/projects/sessions of the currently active Agent
+    /// session (or focused split pane) and schedules an immediate scroll-into-view in the left tree.
+    pub fn locate_active_agent_in_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.project_add_menu_open = false;
+        if !self.sidebar_search_input.read(cx).text().trim().is_empty() {
+            self.sidebar_search_input.update(cx, |f, cx| f.clear(cx));
+        }
+
+        let key = self.active_tab_key();
+        if let Some(set) = self.session_tabs.get_mut(&key) {
+            let focused_idx = if set.focused_pane_is_secondary {
+                set.resolved_split_right_index()
+                    .or_else(|| set.resolved_primary_index())
+            } else {
+                set.resolved_primary_index()
+            }
+            .unwrap_or(set.active_index);
+            if let Some(tab) = set.tabs.get(focused_idx) {
+                match &tab.kind {
+                    TabKind::AgentCli { member_name, .. } => {
+                        self.active_member_name = member_name.clone();
+                        self.plan_focused = false;
+                        self.left_focus_is_project = false;
+                    }
+                    TabKind::Shell {
+                        agent_driver: Some(_),
+                        ..
+                    } => {
+                        set.active_index = focused_idx;
+                        self.plan_focused = false;
+                        self.left_focus_is_project = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let target_sid = self.active_session_id.clone();
+        let repo_root = self
+            .sessions
+            .iter()
+            .find(|s| s.id == target_sid)
+            .map(|s| s.repo_root.clone())
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or_else(|| self.selected_project_root.clone());
+
+        if !repo_root.trim().is_empty() {
+            if self
+                .prefs
+                .hidden_projects
+                .iter()
+                .any(|h| paths_refer_same_dir(h, &repo_root))
+            {
+                self.show_hidden_projects = true;
+            }
+            let mut in_custom_group = false;
+            for g in &mut self.prefs.project_groups {
+                if g.projects
+                    .iter()
+                    .any(|p_root| paths_refer_same_dir(p_root, &repo_root))
+                {
+                    g.collapsed = false;
+                    in_custom_group = true;
+                }
+            }
+            if !in_custom_group {
+                self.collapsed_home_group = false;
+            }
+            self.collapsed_projects
+                .retain(|p| !paths_refer_same_dir(p, &repo_root));
+        }
+
+        if !target_sid.is_empty() {
+            self.collapsed_sessions.remove(&target_sid);
+            let target_member = self.active_member_name.clone();
+            if !target_member.is_empty() {
+                let members_opt = self
+                    .session_status
+                    .as_ref()
+                    .filter(|st| st.session.id == target_sid)
+                    .map(|st| st.members.as_slice())
+                    .or_else(|| self.cached_session_members.get(&target_sid).map(Vec::as_slice));
+                if let Some(members) = members_opt {
+                    if let Some(m) = members.iter().find(|m| m.name == target_member) {
+                        if m.is_retired() {
+                            self.expanded_retired_groups.insert(target_sid.clone());
+                        } else if m.is_abnormal() {
+                            self.collapsed_abnormal_groups.remove(&target_sid);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.pending_locate_sidebar_target = true;
         self.save_prefs();
         cx.notify();
     }
@@ -13114,6 +13363,35 @@ pub fn ensure_macos_notification_delegate() {
     macos_native_notif::ensure_delegate();
 }
 
+/// Formats a single-line Orca-style macOS notification title:
+/// `{project_name}/{hive_session_name} - {agent_session_name} {status_suffix}`
+/// (e.g. `skj-polymarket/main - @coord 已完成`, `skj-hive/main - Antigravity 等待确认`).
+pub fn format_agent_notification_title(
+    project_name: &str,
+    hive_session_name: &str,
+    agent_session_name: &str,
+    status_suffix: &str,
+) -> String {
+    let proj = {
+        let t = project_name.trim();
+        if t.is_empty() { "Hive" } else { t }
+    };
+    let sess = {
+        let t = hive_session_name.trim();
+        if t.is_empty() { "default" } else { t }
+    };
+    let agent = {
+        let t = agent_session_name.trim();
+        if t.is_empty() { "Agent" } else { t }
+    };
+    let suffix = status_suffix.trim();
+    if suffix.is_empty() {
+        format!("{proj}/{sess} - {agent}")
+    } else {
+        format!("{proj}/{sess} - {agent} {suffix}")
+    }
+}
+
 /// Dispatches a native macOS desktop notification via `UNUserNotificationCenter` (displaying
 /// `Hive.app`'s own `AppIcon.icns`, showing banners even in the foreground, and activating Hive
 /// on click), with automatic fallback to `osascript` + `afplay` when running outside an `.app`
@@ -15020,5 +15298,25 @@ mod tests {
         // Collapsed left rail frees extra width for wide right panel.
         let (_l3, r3) = compute_effective_panel_widths(1440.0, 280.0, true, 1020.0, false);
         assert_eq!(r3, 1020.0);
+    }
+
+    #[test]
+    fn test_format_agent_notification_title_matches_project_session_agent_layout() {
+        assert_eq!(
+            format_agent_notification_title("skj-polymarket", "V14研发", "@coord", "已完成"),
+            "skj-polymarket/V14研发 - @coord 已完成"
+        );
+        assert_eq!(
+            format_agent_notification_title("skj-hive", "main", "Antigravity", "等待确认"),
+            "skj-hive/main - Antigravity 等待确认"
+        );
+        assert_eq!(
+            format_agent_notification_title("skj-hive", "main", "@gpt", ""),
+            "skj-hive/main - @gpt"
+        );
+        assert_eq!(
+            format_agent_notification_title("", "", "", "待处理"),
+            "Hive/default - Agent 待处理"
+        );
     }
 }

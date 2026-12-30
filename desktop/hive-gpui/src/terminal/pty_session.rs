@@ -2872,7 +2872,10 @@ fn build_agent_argv(session: &Session, member: &Member) -> Result<Vec<String>> {
         }
         "codex" => {
             let bin = resolve_driver_binary("HIVE_CODEX_BIN", "codex");
-            let mut args = vec![bin];
+            let mut args = vec![bin.clone()];
+            if crate::agent_catalog::codex_binary_supports_no_daemon(&bin) {
+                args.push("--no-daemon".to_string());
+            }
             if !native_id.is_empty() {
                 args.push("resume".to_string());
                 args.push("--include-non-interactive".to_string());

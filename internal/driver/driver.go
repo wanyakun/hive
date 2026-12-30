@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/wanyakun/hive/internal/store"
+	"github.com/wanyakun/hive/internal/sysproc"
 )
 
 // NormalizedEvent is the unified structured stream event emitted by all headless drivers.
@@ -80,12 +81,16 @@ func DetectQuotaError(text string) (bool, string) {
 }
 
 func buildIsolatedEnv(req TurnRequest) []string {
+	enrichedPath := sysproc.EnsureEnrichedProcessPath()
 	env := os.Environ()
 	overrides := map[string]string{
 		"HIVE_SESSION_ID": req.SessionID,
 		"HIVE_AGENT_NAME": req.Member.Name,
 		"HIVE_AGENT":      req.Member.Name,
 		"HIVE_TURN_ID":    req.TurnID,
+	}
+	if enrichedPath != "" {
+		overrides["PATH"] = enrichedPath
 	}
 	if req.SocketPath != "" {
 		overrides["HIVE_SOCKET"] = req.SocketPath

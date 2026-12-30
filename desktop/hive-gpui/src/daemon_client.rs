@@ -169,6 +169,7 @@ impl DaemonClient {
         let mut cmd = Command::new(&hive_bin);
         cmd.args(["daemon", "run"])
             .env("HIVE_HOME", &self.hive_home)
+            .env("PATH", crate::agent_catalog::resolve_enriched_process_path())
             .stdin(std::process::Stdio::null())
             .stdout(stdout_cfg)
             .stderr(stderr_cfg);
@@ -356,6 +357,7 @@ impl DaemonClient {
                 let out = Command::new(&hive_bin)
                     .args(["--json", "rename", sid, trimmed])
                     .env("HIVE_HOME", &self.hive_home)
+                    .env("PATH", crate::agent_catalog::resolve_enriched_process_path())
                     .output()
                     .with_context(|| format!("执行 {} rename 失败", hive_bin.display()))?;
                 if !out.status.success() {
@@ -450,7 +452,8 @@ impl DaemonClient {
 
         let hive_bin = locate_hive_binary().unwrap_or_else(|| PathBuf::from("hive"));
         let mut cmd = Command::new(&hive_bin);
-        cmd.args(["project", "inspect-branches", "--json"]);
+        cmd.args(["project", "inspect-branches", "--json"])
+            .env("PATH", crate::agent_catalog::resolve_enriched_process_path());
         if fetch_remote {
             cmd.arg("--fetch");
         }
@@ -510,6 +513,7 @@ impl DaemonClient {
                 "--plan-json",
                 "-",
             ])
+            .env("PATH", crate::agent_catalog::resolve_enriched_process_path())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -557,6 +561,7 @@ impl DaemonClient {
                 "--plan-json",
                 "-",
             ])
+            .env("PATH", crate::agent_catalog::resolve_enriched_process_path())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

@@ -1143,10 +1143,17 @@ fn spawn_hosted_entry(
     cmd.env("LANG", "en_US.UTF-8");
     cmd.env("LC_CTYPE", "UTF-8");
 
-    let mut path_parts: Vec<String> = collect_all_cli_search_dirs()
-        .into_iter()
-        .map(|p| p.to_string_lossy().to_string())
+    let mut path_parts: Vec<String> = crate::agent_catalog::resolve_enriched_process_path()
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
         .collect();
+    for p in collect_all_cli_search_dirs() {
+        let s = p.to_string_lossy().to_string();
+        if !s.is_empty() && !path_parts.iter().any(|existing| existing == &s) {
+            path_parts.push(s);
+        }
+    }
     if let Ok(existing_path) = std::env::var("PATH") {
         for part in existing_path.split(':') {
             if !part.is_empty() && !path_parts.iter().any(|p| p == part) {

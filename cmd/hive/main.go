@@ -33,6 +33,7 @@ var (
 )
 
 func main() {
+	sysproc.EnsureEnrichedProcessPath()
 	rootCmd := newRootCmd()
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "错误: %v\n", err)
@@ -468,6 +469,7 @@ func newDaemonCmd() *cobra.Command {
 		Use:   "run",
 		Short: "在前台运行 hived 守护进程",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			sysproc.EnsureEnrichedProcessPath()
 			paths, err := config.ResolveHomePaths()
 			if err != nil {
 				return err

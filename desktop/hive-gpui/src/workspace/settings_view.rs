@@ -2342,10 +2342,46 @@ impl WorkspaceApp {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|app, _, _, cx| {
+                                        let (proj_name, sess_name, agent_label) = app
+                                            .sessions
+                                            .iter()
+                                            .find(|s| s.id == app.active_session_id)
+                                            .map(|s| {
+                                                let pn = app.project_display_name(&s.repo_root);
+                                                let sn = if s.name.trim().is_empty() {
+                                                    s.id.clone()
+                                                } else {
+                                                    s.name.clone()
+                                                };
+                                                let ag = if !app.active_member_name.trim().is_empty()
+                                                {
+                                                    app.resolve_member_agent_session_label(
+                                                        &s.id,
+                                                        &app.active_member_name,
+                                                    )
+                                                } else {
+                                                    "@coord".to_string()
+                                                };
+                                                (pn, sn, ag)
+                                            })
+                                            .unwrap_or_else(|| {
+                                                (
+                                                    "skj-hive".to_string(),
+                                                    "main".to_string(),
+                                                    "@coord".to_string(),
+                                                )
+                                            });
+                                        let notif_title =
+                                            crate::workspace::format_agent_notification_title(
+                                                &proj_name,
+                                                &sess_name,
+                                                &agent_label,
+                                                "已完成",
+                                            );
                                         send_macos_notification(
-                                            "Hive · 测试系统通知",
-                                            "桌面通知通道正常",
-                                            "智能体完成一轮会话或进入待处理状态时，将自动向您推送系统通知。",
+                                            &notif_title,
+                                            "",
+                                            "桌面通知通道正常：智能体完成一轮会话或进入待处理状态时，将自动向您推送系统通知。",
                                             app.prefs.enable_notification_sound,
                                         );
                                         app.set_toast("已发送 macOS 系统测试通知", false, cx);

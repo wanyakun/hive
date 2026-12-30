@@ -785,6 +785,7 @@ fn register_embedded_fonts(cx: &mut App, hive_home: &std::path::Path) {
 }
 
 fn main() {
+    crate::agent_catalog::bootstrap_gui_process_path();
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Warn);
 

@@ -232,3 +232,30 @@ func TestBuildSoloCommandSkipsPromptAndAddsSubRepoDirs(t *testing.T) {
 		t.Fatalf("expected --add-dir flags for sub repos, got: %v", argv)
 	}
 }
+
+func TestBuildAttachCommandInjectsCodexNoDaemonWhenSupported(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix mock script test")
+	}
+	dir := t.TempDir()
+	mockBin := filepath.Join(dir, "mock-codex")
+	if err := os.WriteFile(mockBin, []byte("#!/bin/sh\necho '      --no-daemon  Run without daemon'\n"), 0o755); err != nil {
+		t.Fatalf("write mock codex: %v", err)
+	}
+	t.Setenv("HIVE_CODEX_BIN", mockBin)
+
+	sess := store.Session{ID: "hs_123", Name: "demo", RepoRoot: "/tmp/repo"}
+	argv, _, err := BuildAttachCommand(sess, store.Member{
+		Name:            "gpt",
+		Role:            "worker",
+		Driver:          "codex",
+		NativeSessionID: "thrd-xyz",
+	})
+	if err != nil {
+		t.Fatalf("BuildAttachCommand failed: %v", err)
+	}
+	joined := strings.Join(argv, " ")
+	if !strings.Contains(joined, mockBin+" --no-daemon resume --include-non-interactive") {
+		t.Fatalf("expected --no-daemon before resume, got: %v", argv)
+	}
+}
