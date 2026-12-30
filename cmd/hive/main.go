@@ -84,6 +84,7 @@ func newRootCmd() *cobra.Command {
 		newImportCollabCmd(),
 		newResumeCmd(),
 		newBoardCmd(),
+		newRenameSessionCmd(),
 		newArchiveSessionCmd(),
 		newStatusCmd(),
 		newPlanCmd(),

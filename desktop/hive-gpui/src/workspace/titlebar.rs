@@ -1837,6 +1837,8 @@ impl WorkspaceApp {
                 let sid_shell = session_id.clone();
                 let sid_add = session_id.clone();
                 let sid_plan = session_id.clone();
+                let sid_rename = session_id.clone();
+                let sname_rename = session_name.clone();
                 let sid_archive = session_id.clone();
                 let sname_archive = session_name.clone();
                 let sid_del = session_id.clone();
@@ -1958,6 +1960,24 @@ impl WorkspaceApp {
                         cx.listener(move |app, _, _, cx| {
                             app.close_context_menu(cx);
                             app.select_plan_node(sid_plan.clone(), cx);
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(popover_menu_row(
+                        "ctx-s-rename",
+                        UiIcon::Edit,
+                        "重命名会话…",
+                        "",
+                        p.text_primary,
+                        p,
+                        cx.listener(move |app, _, window, cx| {
+                            app.close_context_menu(cx);
+                            app.open_rename_session_modal(
+                                sid_rename.clone(),
+                                sname_rename.clone(),
+                                window,
+                                cx,
+                            );
                             cx.stop_propagation();
                         }),
                     ))

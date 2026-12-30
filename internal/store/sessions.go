@@ -610,6 +610,66 @@ func (s *Store) ResolveSession(ctx context.Context, selector, repoRoot string) (
 	}
 }
 
+// RenameSession updates a Hive Session's display name while enforcing uniqueness among active
+// sessions within the same `repo_root`.
+func (s *Store) RenameSession(ctx context.Context, sessionID, newName string) (*Session, error) {
+	sid := strings.TrimSpace(sessionID)
+	cleanName := strings.TrimSpace(newName)
+	if sid == "" {
+		return nil, fmt.Errorf("session_id 不能为空")
+	}
+	if cleanName == "" {
+		return nil, fmt.Errorf("会话名称不能为空")
+	}
+
+	cur, err := s.GetSession(ctx, sid)
+	if err != nil {
+		return nil, err
+	}
+	if cur.Name == cleanName {
+		return cur, nil
+	}
+
+	nowUnix := time.Now().Unix()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if cur.Status == "active" {
+		var conflictID string
+		qerr := tx.QueryRowContext(
+			ctx,
+			`SELECT id FROM hive_sessions WHERE repo_root = ? AND name = ? AND status = 'active' AND id != ? LIMIT 1`,
+			cur.RepoRoot, cleanName, sid,
+		).Scan(&conflictID)
+		if qerr == nil && conflictID != "" {
+			return nil, fmt.Errorf("同项目下已存在名为 %q 的活跃会话", cleanName)
+		}
+	}
+
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE hive_sessions SET name = ?, updated_at = ? WHERE id = ?`,
+		cleanName, nowUnix, sid,
+	)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return nil, fmt.Errorf("同项目下已存在名为 %q 的活跃会话", cleanName)
+		}
+		return nil, fmt.Errorf("rename session %s: %w", sid, err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, ErrSessionNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetSession(ctx, sid)
+}
+
 // ArchiveSession marks a Hive Session as archived and releases its write lease (freeing main tree).
 func (s *Store) ArchiveSession(ctx context.Context, sessionID string) error {
 	nowUnix := time.Now().Unix()

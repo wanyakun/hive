@@ -87,6 +87,11 @@ type SessionIDParams struct {
 	MemoryNote string `json:"memory_note,omitempty"`
 }
 
+type RenameSessionParams struct {
+	SessionID string `json:"session_id"`
+	Name      string `json:"name"`
+}
+
 type AddWorkerParams struct {
 	SessionID     string `json:"session_id"`
 	Name          string `json:"name"`

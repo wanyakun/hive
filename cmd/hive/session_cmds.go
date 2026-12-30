@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/wanyakun/hive/internal/config"
 	"github.com/wanyakun/hive/internal/daemon"
 	"github.com/wanyakun/hive/internal/store"
 )
@@ -245,6 +246,68 @@ func newStatusCmd() *cobra.Command {
 				fmt.Printf("  #%d [%s] @%s -> %s | %s (lock=%s, verdict=%s)%s\n",
 					p.Seq, p.Type, p.Author, mentions, p.Title, emptyDash(p.LockAfter), emptyDash(p.Verdict), extra)
 			}
+			return nil
+		},
+	}
+	return cmd
+}
+
+func newRenameSessionCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "rename <session> <new_name>",
+		Short: "重命名指定的 Hive Session",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			sel := strings.TrimSpace(args[0])
+			newName := strings.TrimSpace(args[1])
+			if newName == "" {
+				return fmt.Errorf("会话名称不能为空")
+			}
+
+			var updated store.Session
+			client, err := ensureClient(ctx)
+			if err == nil {
+				sess, rerr := resolveSession(ctx, client, sel)
+				if rerr != nil {
+					return rerr
+				}
+				callErr := client.Call(ctx, "session.rename", daemon.RenameSessionParams{
+					SessionID: sess.ID,
+					Name:      newName,
+				}, &updated)
+				if callErr == nil {
+					if flagJSON {
+						return printJSON(updated)
+					}
+					fmt.Printf("已重命名 Hive Session：%s -> %s\n", updated.ID, updated.Name)
+					return nil
+				}
+				if !strings.Contains(strings.ToLower(callErr.Error()), "unknown method") {
+					return callErr
+				}
+				// Seamless fallback when an older live hived daemon does not yet expose `session.rename`:
+				// update SQLite directly under WAL busy_timeout without restarting hived.
+				sel = sess.ID
+			}
+
+			paths, perr := config.ResolveHomePaths()
+			if perr != nil {
+				return perr
+			}
+			st, oerr := store.Open(paths.DBPath)
+			if oerr != nil {
+				return oerr
+			}
+			defer st.Close()
+			res, serr := st.RenameSession(ctx, sel, newName)
+			if serr != nil {
+				return serr
+			}
+			if flagJSON {
+				return printJSON(res)
+			}
+			fmt.Printf("已重命名 Hive Session：%s -> %s\n", res.ID, res.Name)
 			return nil
 		},
 	}

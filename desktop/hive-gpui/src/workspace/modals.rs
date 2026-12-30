@@ -2854,6 +2854,56 @@ impl WorkspaceApp {
                 .into_any_element()
             }
 
+            Some(ModalState::RenameSession {
+                session_id,
+                name_input,
+            }) => {
+                let sid = session_id.clone();
+                let inp = name_input.clone();
+                modal_shell(
+                    "重命名会话",
+                    420.0,
+                    p,
+                    cx,
+                    div()
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(field_label("会话名称", p))
+                        .child(inp.clone())
+                        .child(
+                            div()
+                                .text_size(crate::theme::ui_px(11.0))
+                                .text_color(p.text_muted)
+                                .child("修改后将实时同步到桌面端与终端侧的 Hive Session 列表。"),
+                        ),
+                    div()
+                        .id("rs-submit")
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(6.0))
+                        .bg(p.accent)
+                        .text_color(p.bg_canvas)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor(CursorStyle::PointingHand)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, _, cx| {
+                                let new_name = inp.read(cx).text().trim().to_string();
+                                if new_name.is_empty() {
+                                    app.set_toast("请输入会话名称", true, cx);
+                                    return;
+                                }
+                                app.close_modal(cx);
+                                app.rename_session(&sid, new_name, cx);
+                            }),
+                        )
+                        .child("保存"),
+                )
+                .into_any_element()
+            }
+
             Some(ModalState::RenameProject {
                 repo_root,
                 name_input,

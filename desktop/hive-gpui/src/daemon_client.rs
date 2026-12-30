@@ -295,6 +295,56 @@ impl DaemonClient {
         Ok(res.unwrap_or_default())
     }
 
+    pub fn rename_session(&self, session_id: &str, new_name: &str) -> Result<Session> {
+        let sid = session_id.trim();
+        let trimmed = new_name.trim();
+        if sid.is_empty() {
+            return Err(anyhow!("session_id 不能为空"));
+        }
+        if trimmed.is_empty() {
+            return Err(anyhow!("会话名称不能为空"));
+        }
+        match self.call::<Value, Session>(
+            "session.rename",
+            Some(json!({
+                "session_id": sid,
+                "name": trimmed,
+            })),
+        ) {
+            Ok(updated) => Ok(updated),
+            Err(err) => {
+                let msg = format!("{err:#}").to_lowercase();
+                if !msg.contains("unknown method") {
+                    return Err(err);
+                }
+                // Seamless fallback when an older live `hived` daemon is still running:
+                // invoke the updated `hive --json rename` CLI which updates SQLite directly.
+                let hive_bin =
+                    locate_hive_binary().ok_or_else(|| anyhow!("未找到 hive CLI，无法重命名会话"))?;
+                let out = Command::new(&hive_bin)
+                    .args(["--json", "rename", sid, trimmed])
+                    .env("HIVE_HOME", &self.hive_home)
+                    .output()
+                    .with_context(|| format!("执行 {} rename 失败", hive_bin.display()))?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let detail = if !stderr.is_empty() { stderr } else { stdout };
+                    return Err(anyhow!(
+                        "{}",
+                        if detail.is_empty() {
+                            "重命名会话失败".to_string()
+                        } else {
+                            detail
+                        }
+                    ));
+                }
+                serde_json::from_slice::<Session>(&out.stdout)
+                    .context("解析 hive rename 返回结果失败")
+            }
+        }
+    }
+
     pub fn archive_session_with_note(
         &self,
         session_id: &str,

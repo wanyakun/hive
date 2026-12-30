@@ -683,6 +683,23 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 		}
 		return okResp(req.ID, st)
 
+	case "session.rename":
+		var p RenameSessionParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return badParams(req.ID, err)
+		}
+		updated, err := s.store.RenameSession(ctx, p.SessionID, p.Name)
+		if err != nil {
+			return errResp(req.ID, err)
+		}
+		s.hub.Publish(StreamEvent{
+			SessionID: updated.ID,
+			Kind:      "session",
+			TS:        time.Now().Unix(),
+			Summary:   fmt.Sprintf("会话已重命名为 %s", updated.Name),
+		})
+		return okResp(req.ID, updated)
+
 	case "session.archive":
 		var p SessionIDParams
 		if err := json.Unmarshal(req.Params, &p); err != nil {

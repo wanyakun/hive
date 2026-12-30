@@ -129,6 +129,21 @@ func TestMultiSessionIsolationAndMainTreeExclusivity(t *testing.T) {
 		t.Fatalf("Session B posts leaked or wrong: %+v err=%v", postsB, err)
 	}
 
+	// Renaming Session A updates name cleanly and rejects empty or duplicate active names in same repo.
+	if _, err := st.RenameSession(ctx, resA.Session.ID, "   "); err == nil {
+		t.Fatalf("expected error on empty session name")
+	}
+	if _, err := st.RenameSession(ctx, resA.Session.ID, resB.Session.Name); err == nil {
+		t.Fatalf("expected duplicate active session name error")
+	}
+	renamedA, err := st.RenameSession(ctx, resA.Session.ID, "session-a-renamed")
+	if err != nil || renamedA.Name != "session-a-renamed" {
+		t.Fatalf("RenameSession A failed: sess=%+v err=%v", renamedA, err)
+	}
+	if gotA, err := st.GetSession(ctx, resA.Session.ID); err != nil || gotA.Name != "session-a-renamed" {
+		t.Fatalf("expected persisted renamed session A, got %+v err=%v", gotA, err)
+	}
+
 	// Archiving Session A frees main tree & resolves single active Session B cleanly.
 	if err := st.ArchiveSession(ctx, resA.Session.ID); err != nil {
 		t.Fatalf("ArchiveSession A: %v", err)

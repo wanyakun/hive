@@ -875,6 +875,10 @@ pub enum ModalState {
         isolation_kind: String,
         target_branch_input: Entity<TextField>,
     },
+    RenameSession {
+        session_id: String,
+        name_input: Entity<TextField>,
+    },
     RenameProject {
         repo_root: String,
         name_input: Entity<TextField>,
@@ -9151,6 +9155,38 @@ impl WorkspaceApp {
         cx.notify();
     }
 
+    pub fn rename_session(
+        &mut self,
+        session_id: &str,
+        new_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = new_name.trim().to_string();
+        if trimmed.is_empty() {
+            self.set_toast("请输入会话名称", true, cx);
+            return;
+        }
+        match self.daemon.rename_session(session_id, &trimmed) {
+            Ok(updated) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == updated.id) {
+                    s.name = updated.name.clone();
+                    s.updated_at = updated.updated_at;
+                }
+                if let Some(st) = self.session_status.as_mut() {
+                    if st.session.id == updated.id {
+                        st.session.name = updated.name.clone();
+                        st.session.updated_at = updated.updated_at;
+                    }
+                }
+                self.set_toast(format!("已重命名会话为 {}", updated.name), false, cx);
+                self.refresh_active_data(false, cx);
+            }
+            Err(err) => {
+                self.set_toast(format!("重命名会话失败: {err}"), true, cx);
+            }
+        }
+    }
+
     pub fn rename_project(&mut self, repo_root: &str, new_name: String, cx: &mut Context<Self>) {
         let trimmed = new_name.trim().to_string();
         if trimmed.is_empty() {
@@ -10796,6 +10832,33 @@ impl WorkspaceApp {
         cx.notify();
     }
 
+    pub fn open_rename_session_modal(
+        &mut self,
+        session_id: String,
+        current_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let p = self.palette;
+        let cur = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| s.name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(current_name);
+        let name_input = cx.new(|cx| TextField::new("会话名称", p, cx).with_initial_value(cur));
+        let fh = name_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        self.open_modal(
+            ModalState::RenameSession {
+                session_id,
+                name_input,
+            },
+            cx,
+        );
+    }
+
     pub fn open_rename_project_modal(
         &mut self,
         repo_root: String,
@@ -11396,6 +11459,62 @@ impl WorkspaceApp {
             self.close_modal(cx);
             cx.stop_propagation();
             return;
+        } else if self.modal.is_some() && ks.key == "enter" {
+            enum RenameSubmit {
+                Session(String, String),
+                Project(String, String),
+                Group(String, String),
+            }
+            let submit = match &self.modal {
+                Some(ModalState::RenameSession {
+                    session_id,
+                    name_input,
+                }) => Some(RenameSubmit::Session(
+                    session_id.clone(),
+                    name_input.read(cx).text().trim().to_string(),
+                )),
+                Some(ModalState::RenameProject {
+                    repo_root,
+                    name_input,
+                }) => Some(RenameSubmit::Project(
+                    repo_root.clone(),
+                    name_input.read(cx).text().to_string(),
+                )),
+                Some(ModalState::RenameProjectGroup {
+                    group_id,
+                    name_input,
+                }) => Some(RenameSubmit::Group(
+                    group_id.clone(),
+                    name_input.read(cx).text().trim().to_string(),
+                )),
+                _ => None,
+            };
+            if let Some(action) = submit {
+                match action {
+                    RenameSubmit::Session(sid, new_name) => {
+                        if new_name.is_empty() {
+                            self.set_toast("请输入会话名称", true, cx);
+                        } else {
+                            self.close_modal(cx);
+                            self.rename_session(&sid, new_name, cx);
+                        }
+                    }
+                    RenameSubmit::Project(root, new_name) => {
+                        self.close_modal(cx);
+                        self.rename_project(&root, new_name, cx);
+                    }
+                    RenameSubmit::Group(gid, new_name) => {
+                        if new_name.is_empty() {
+                            self.set_toast("请输入项目组名称", true, cx);
+                        } else {
+                            self.close_modal(cx);
+                            self.rename_project_group(&gid, new_name, cx);
+                        }
+                    }
+                }
+                cx.stop_propagation();
+                return;
+            }
         } else if ks.key == "escape"
             && (self.terminal_link_popover.is_some()
                 || self.new_tab_menu_open
