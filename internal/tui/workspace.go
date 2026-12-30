@@ -446,7 +446,9 @@ func (m *BoardModel) onTreeCursorChanged() tea.Cmd {
 			cmds = append(cmds, m.switchActiveSessionInPlace(node.sessionID, ""))
 		}
 		m.selectedMember = len(m.status.Members)
-		m.activeTab = tabLive
+		if !m.hasSimplifiedRightTabs() {
+			m.activeTab = tabLive
+		}
 		m.boardExpanded = false
 		if c := m.publishCockpitFocusCmd(); c != nil {
 			cmds = append(cmds, c)

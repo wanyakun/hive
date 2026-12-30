@@ -315,16 +315,13 @@ func (m *BoardModel) applyExternalFocusTick() tea.Cmd {
 	if st.IsPlan {
 		m.selectedMember = len(m.status.Members) + 1
 		if m.isCockpitRight() {
-			m.activeTab = tabLive
+			m.activeTab = tabBoard
 		}
 		m.planScroll = 0
 		return tea.Batch(cmds...)
 	}
 	if st.IsAddMember {
 		m.selectedMember = len(m.status.Members)
-		if m.isCockpitRight() {
-			m.activeTab = tabLive
-		}
 		return tea.Batch(cmds...)
 	}
 	if st.MemberName != "" {
@@ -521,7 +518,6 @@ func (m *BoardModel) renderMinimalRightTabBarLine(width int) string {
 		{id: "files", tab: tabFiles, label: "文件"},
 		{id: "git", tab: tabGit, label: gitLabel},
 		{id: "board", tab: tabBoard, label: boardLabel},
-		{id: "live", tab: tabLive, label: "动态"},
 	}
 
 	var sb strings.Builder

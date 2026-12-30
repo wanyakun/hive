@@ -320,7 +320,7 @@ func TestRightFourTabsPinnedGitCardFilesAndCenterCodeDiffViewer(t *testing.T) {
 		},
 	}
 
-	// 1. Right inspector renders minimal 1-line clickable tabs (文件 / Git(1) / 看板 / 动态) with ZERO pinned 2-line Git card.
+	// 1. Right inspector renders minimal 1-line clickable tabs (文件 / Git(1) / 看板) with ZERO pinned 2-line Git card and NO redundant 动态 tab.
 	rightM := NewBoardModelWithOptions(fc, BoardOptions{
 		InitialSessionID: "hs_code_1",
 		RepoRoot:         repo,
@@ -334,16 +334,19 @@ func TestRightFourTabsPinnedGitCardFilesAndCenterCodeDiffViewer(t *testing.T) {
 	rightM.Update(rightM.reloadFileTreeCmd()())
 
 	rightView := ansi.Strip(rightM.View())
-	for _, want := range []string{"文件", "Git(1)", "看板", "动态"} {
+	for _, want := range []string{"文件", "Git(1)", "看板"} {
 		if !strings.Contains(rightView, want) {
 			t.Fatalf("expected %q in cockpit right inspector minimal tab bar, got:\n%s", want, rightView)
 		}
 	}
+	if strings.Contains(strings.Split(rightView, "\n")[0], "动态") {
+		t.Fatalf("redundant 动态 tab must be removed from cockpit right tab bar, got:\n%s", rightView)
+	}
 	if strings.Contains(rightView, "[linked-worktree]") {
 		t.Fatalf("pinned 2-line Git card must be removed when viewing non-Git tab:\n%s", rightView)
 	}
-	// Switching to Git tab shows full linked-worktree Git info.
-	rightM.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
+	// Switching to Git tab ('2') shows full linked-worktree Git info.
+	rightM.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
 	gitTabView := ansi.Strip(rightM.View())
 	for _, want := range []string{"feat/linked-demo", "[linked-worktree]", "pkg/hello.go"} {
 		if !strings.Contains(gitTabView, want) {
@@ -351,15 +354,15 @@ func TestRightFourTabsPinnedGitCardFilesAndCenterCodeDiffViewer(t *testing.T) {
 		}
 	}
 
-	// Switch to [4]文件 tab, expand pkg/, verify hello.go appears.
-	rightM.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'4'}})
+	// Switch to [1]文件 tab, expand pkg/, verify hello.go appears.
+	rightM.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
 	if rightM.activeTab != tabFiles {
-		t.Fatalf("expected tabFiles on '4', got %v", rightM.activeTab)
+		t.Fatalf("expected tabFiles on '1', got %v", rightM.activeTab)
 	}
 	rightM.Update(tea.KeyMsg{Type: tea.KeyRight}) // expand pkg/
 	filesView := ansi.Strip(rightM.View())
 	if !strings.Contains(filesView, "pkg") || !strings.Contains(filesView, "hello.go") {
-		t.Fatalf("expected expanded pkg/hello.go in [4]文件 tab:\n%s", filesView)
+		t.Fatalf("expected expanded pkg/hello.go in [1]文件 tab:\n%s", filesView)
 	}
 
 	// 2. Center viewer renders syntax-highlighted source AND red/green Git Diff cleanly with zero broken ANSI.
@@ -1661,7 +1664,7 @@ func TestTerminalV2MinimalHeadersNoDoubleArrowsCLIDetectionAndHelpModal(t *testi
 	}
 	leftM.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
-	// 4. Right pane: minimal 1-line clickable tabs (文件 / Git / 看板(1) / 动态), 0 bottom footer, zero "▸ ▸" in file tree!
+	// 4. Right pane: minimal 1-line clickable tabs (文件 / Git / 看板(1)), NO redundant 动态 tab, 0 bottom footer, zero "▸ ▸" in file tree!
 	rightM := NewBoardModelWithOptions(fc, BoardOptions{
 		InitialSessionID: "hs_v2_1",
 		RepoRoot:         repo,
@@ -1674,8 +1677,8 @@ func TestTerminalV2MinimalHeadersNoDoubleArrowsCLIDetectionAndHelpModal(t *testi
 	rightM.Update(rightM.loadFileTreeForDirCmd(repo)())
 	rightFrame := ansi.Strip(rightM.View())
 	rightLines := strings.Split(rightFrame, "\n")
-	if !strings.Contains(rightLines[0], "文件") || !strings.Contains(rightLines[0], "Git") || !strings.Contains(rightLines[0], "看板(1)") || !strings.Contains(rightLines[0], "动态") {
-		t.Fatalf("row 0 must be minimal 1-line right tab bar, got %q", rightLines[0])
+	if !strings.Contains(rightLines[0], "文件") || !strings.Contains(rightLines[0], "Git") || !strings.Contains(rightLines[0], "看板(1)") || strings.Contains(rightLines[0], "动态") {
+		t.Fatalf("row 0 must be minimal 1-line right tab bar (文件/Git/看板 only), got %q", rightLines[0])
 	}
 	if strings.Contains(rightLines[len(rightLines)-1], "[1-4/Tab]") {
 		t.Fatalf("right cockpit must have 0 permanent bottom shortcut rows, got %q", rightLines[len(rightLines)-1])
@@ -2254,7 +2257,7 @@ func TestMultiRepoGitTabAndInstantDeleteProjectModal(t *testing.T) {
 	rightM.Update(tea.WindowSizeMsg{Width: 68, Height: 30})
 	rightM.Update(rightM.loadSnapshotCmd("hs_multi_1", false)())
 	rightM.Update(rightM.loadGitContextForDirCmd("coord", outer, false)())
-	rightM.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
+	rightM.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
 
 	view := ansi.Strip(rightM.View())
 	if strings.Contains(view, "不是 Git 仓库") {

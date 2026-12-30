@@ -461,6 +461,9 @@ func NewBoardModelWithOptions(client backendClient, opts BoardOptions) *BoardMod
 			m.exeModTime = fi.ModTime()
 		}
 	}
+	if opts.WorkspaceMode || opts.CockpitRole != "" {
+		m.activeTab = tabFiles
+	}
 	m.initWorkspaceDefaults()
 	m.initM4TerminalState()
 	if m.isPopupMode() {
@@ -844,7 +847,11 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.selectedMember = 0
 		m.selectedPost = 0
 		m.focusPane = focusLeft
-		m.activeTab = tabLive
+		if m.hasSimplifiedRightTabs() {
+			m.activeTab = tabFiles
+		} else {
+			m.activeTab = tabLive
+		}
 		m.boardExpanded = false
 		m.setNotice(fmt.Sprintf("已创建 %s — 选中 @coord 按 Enter 激活原生对话", msg.res.Session.Name), false)
 		cmds := []tea.Cmd{
@@ -2039,6 +2046,19 @@ func (m *BoardModel) handleSessionKey(msg tea.KeyMsg) tea.Cmd {
 
 	case "tab":
 		m.boardExpanded = false
+		if m.hasSimplifiedRightTabs() {
+			switch m.activeTab {
+			case tabFiles:
+				m.activeTab = tabGit
+				return m.reloadActiveGitCmd(true)
+			case tabGit:
+				m.activeTab = tabBoard
+				return nil
+			default:
+				m.activeTab = tabFiles
+				return m.reloadFileTreeCmd()
+			}
+		}
 		switch m.activeTab {
 		case tabLive:
 			m.activeTab = tabBoard
@@ -2054,12 +2074,28 @@ func (m *BoardModel) handleSessionKey(msg tea.KeyMsg) tea.Cmd {
 		return nil
 
 	case "1":
+		if m.hasSimplifiedRightTabs() {
+			m.activeTab = tabFiles
+			m.boardExpanded = false
+			m.inlineViewerOpen = false
+			m.focusPane = focusRight
+			return m.reloadFileTreeCmd()
+		}
 		m.activeTab = tabLive
 		m.boardExpanded = false
 		m.inlineViewerOpen = false
 		return nil
 
 	case "2":
+		if m.hasSimplifiedRightTabs() {
+			m.activeTab = tabGit
+			m.boardExpanded = false
+			m.inlineViewerOpen = false
+			m.gitScroll = 0
+			m.gitFileIdx = 0
+			m.focusPane = focusRight
+			return m.reloadActiveGitCmd(true)
+		}
 		m.activeTab = tabBoard
 		m.boardExpanded = false
 		m.inlineViewerOpen = false
@@ -2067,6 +2103,13 @@ func (m *BoardModel) handleSessionKey(msg tea.KeyMsg) tea.Cmd {
 		return nil
 
 	case "3":
+		if m.hasSimplifiedRightTabs() {
+			m.activeTab = tabBoard
+			m.boardExpanded = false
+			m.inlineViewerOpen = false
+			m.focusPane = focusRight
+			return nil
+		}
 		m.activeTab = tabGit
 		m.boardExpanded = false
 		m.inlineViewerOpen = false
@@ -2076,6 +2119,9 @@ func (m *BoardModel) handleSessionKey(msg tea.KeyMsg) tea.Cmd {
 		return m.reloadActiveGitCmd(true)
 
 	case "4":
+		if m.hasSimplifiedRightTabs() {
+			return nil
+		}
 		m.activeTab = tabFiles
 		m.boardExpanded = false
 		m.inlineViewerOpen = false
@@ -2173,7 +2219,13 @@ func (m *BoardModel) handleSessionKey(msg tea.KeyMsg) tea.Cmd {
 				m.gitScroll = 0
 				var cmds []tea.Cmd
 				if m.isPlanSelected() || m.isAddMemberSelected() {
-					m.activeTab = tabLive
+					if m.hasSimplifiedRightTabs() {
+						if m.isPlanSelected() {
+							m.activeTab = tabBoard
+						}
+					} else {
+						m.activeTab = tabLive
+					}
 					m.boardExpanded = false
 					if c := m.publishCockpitFocusCmd(); c != nil {
 						cmds = append(cmds, c)
@@ -2239,7 +2291,7 @@ func (m *BoardModel) handleSessionKey(msg tea.KeyMsg) tea.Cmd {
 			m.openMemberMenuModal()
 			return nil
 		}
-		if m.activeTab == tabLive && m.isPlanSelected() {
+		if m.isPlanSelected() && (m.activeTab == tabLive || (m.hasSimplifiedRightTabs() && m.activeTab == tabBoard)) {
 			m.openEditPlanModal()
 			return nil
 		}
@@ -2637,6 +2689,10 @@ func (m *BoardModel) View() string {
 	return clampFrame(strings.Join(frame, "\n"), w, h)
 }
 
+func (m *BoardModel) hasSimplifiedRightTabs() bool {
+	return m.opts.WorkspaceMode || m.isCockpitMode()
+}
+
 func (m *BoardModel) renderRightBox(width, height int) string {
 	if m.inlineViewerOpen && !m.isCockpitRight() && !m.isCockpitCenter() {
 		return renderCenterCodeViewerBox(m, width, height)
@@ -2649,6 +2705,9 @@ func (m *BoardModel) renderRightBox(width, height int) string {
 	case tabFiles:
 		return renderFilesBox(m, width, height)
 	default:
+		if m.hasSimplifiedRightTabs() {
+			return renderFilesBox(m, width, height)
+		}
 		return renderLiveBox(m, width, height)
 	}
 }
@@ -2738,7 +2797,11 @@ func (m *BoardModel) isPlanSelected() bool {
 
 func (m *BoardModel) selectPlanEntry() {
 	m.selectedMember = len(m.status.Members) + 1
-	m.activeTab = tabLive
+	if m.hasSimplifiedRightTabs() {
+		m.activeTab = tabBoard
+	} else {
+		m.activeTab = tabLive
+	}
 	m.boardExpanded = false
 	m.planScroll = 0
 }
@@ -2787,7 +2850,11 @@ func (m *BoardModel) enterSessionCmd(sid string, openCoord bool) tea.Cmd {
 	m.selectedMember = 0
 	m.selectedPost = 0
 	m.focusPane = focusLeft
-	m.activeTab = tabLive
+	if m.hasSimplifiedRightTabs() {
+		m.activeTab = tabFiles
+	} else {
+		m.activeTab = tabLive
+	}
 	m.boardExpanded = false
 	m.liveScroll = -1
 	m.detailScroll = 0

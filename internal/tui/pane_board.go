@@ -21,6 +21,10 @@ func renderBoardBox(m *BoardModel, width, height int) string {
 	innerH := m.surfaceInnerHeight(height)
 	focused := m.focusPane == focusRight
 
+	if m.hasSimplifiedRightTabs() && m.isPlanSelected() {
+		return renderPlanDetailBox(m, width, height, innerW, innerH, focused)
+	}
+
 	if len(m.posts) == 0 {
 		emptyLines := []string{
 			styleMuted.Render("当前 Hive Session 留言板为空。"),

@@ -289,10 +289,6 @@ func (m *BoardModel) handleMouseMsg(msg tea.MouseMsg) tea.Cmd {
 							m.activeTab = tabBoard
 							m.boardExpanded = false
 							return nil
-						case "live":
-							m.activeTab = tabLive
-							m.boardExpanded = false
-							return nil
 						}
 					}
 				}
