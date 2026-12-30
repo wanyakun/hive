@@ -1922,9 +1922,16 @@ impl Element for CodeEditorCanvas {
         let scroll_x = if word_wrap { 0.0 } else { ed.scroll_x };
 
         let mut mono_font = window.text_style().font();
-        mono_font.family = SharedString::from("Menlo");
+        mono_font.family = SharedString::from("JetBrains Mono");
+        mono_font.weight = gpui::FontWeight::NORMAL;
+        mono_font.fallbacks = Some(gpui::FontFallbacks::from_fonts(vec![
+            "Menlo".to_string(),
+            "PingFang SC".to_string(),
+            "Hiragino Sans GB".to_string(),
+            "Apple Symbols".to_string(),
+        ]));
 
-        // Measure actual monospace cell advance for Menlo at FONT_SIZE
+        // Measure actual monospace cell advance for JetBrains Mono at FONT_SIZE
         let probe_run = TextRun {
             len: 8,
             font: mono_font.clone(),

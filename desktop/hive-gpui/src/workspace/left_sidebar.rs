@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use gpui::{
     Context, CursorStyle, Entity, Focusable, FontWeight, Global, Hsla, IntoElement, MouseButton,
-    MouseDownEvent, Window, anchored, deferred, div, point, prelude::*, px,
+    MouseDownEvent, Rgba, Window, anchored, deferred, div, point, prelude::*, px,
 };
 
 use crate::icons::{UiIcon, agent_brand_icon, spinner_frame_icon, ui_icon, ui_tooltip};
@@ -50,7 +50,7 @@ impl WorkspaceApp {
             .flex()
             .flex_col()
             .flex_1()
-            .min_w(px(220.0))
+            .min_w(px(crate::theme::MIN_LEFT_SIDEBAR_WIDTH))
             .h_full()
             .bg(p.bg_sidebar)
             .child(body)
@@ -64,6 +64,11 @@ impl WorkspaceApp {
         let p = self.palette;
         let query = self.sidebar_search_input.read(cx).text().trim().to_lowercase();
         let all_groups = self.project_groups();
+        let all_project_names: Vec<(String, String)> = all_groups
+            .iter()
+            .map(|(root, _)| (root.clone(), self.project_display_name(root)))
+            .collect();
+        let project_badges = resolve_project_badge_map(&all_project_names, p.is_dark);
         let hidden_set: HashSet<String> = self.prefs.hidden_projects.iter().cloned().collect();
         let hidden_count = hidden_set.len();
         let show_hidden = self.show_hidden_projects;
@@ -477,6 +482,7 @@ impl WorkspaceApp {
                             proj_sessions,
                             true,
                             is_hidden_item,
+                            &project_badges,
                             &query,
                             now_ts,
                             cx,
@@ -548,6 +554,7 @@ impl WorkspaceApp {
                         proj_sessions,
                         false,
                         is_hidden_item,
+                        &project_badges,
                         &query,
                         now_ts,
                         cx,
@@ -574,6 +581,7 @@ impl WorkspaceApp {
         proj_sessions: Vec<Session>,
         indented: bool,
         is_hidden_item: bool,
+        project_badges: &HashMap<String, (String, Hsla, Hsla, Hsla)>,
         query: &str,
         now_ts: i64,
         cx: &mut Context<Self>,
@@ -591,8 +599,15 @@ impl WorkspaceApp {
                 .symlink_metadata()
                 .map(|m| !m.is_dir())
                 .unwrap_or(false);
-        let badge_letters = project_badge_letters(&folder_name);
-        let (badge_bg, badge_fg) = project_badge_colors(&root_path, p.is_dark);
+        let (badge_letters, badge_bg, badge_fg, badge_border) = project_badges
+            .get(&root_path)
+            .cloned()
+            .unwrap_or_else(|| {
+                let letters = project_badge_letters(&folder_name);
+                let (bg, fg, border) =
+                    project_badge_style_for_slot(fnv1a_slot(&root_path), p.is_dark);
+                (letters, bg, fg, border)
+            });
 
         let active_sid = self.active_session_id.clone();
         let active_member = self.active_member_name.clone();
@@ -693,7 +708,7 @@ impl WorkspaceApp {
                                 app.select_project_root(root_for_toggle.clone(), cx);
                             }),
                         )
-                        // 2-letter monochrome rounded badge
+                        // Orca-style colorful 2-letter rounded monogram badge (WCAG >= 6.0:1 contrast)
                         .child(
                             div()
                                 .flex()
@@ -705,7 +720,7 @@ impl WorkspaceApp {
                                 .flex_shrink_0()
                                 .bg(badge_bg)
                                 .border_1()
-                                .border_color(p.border_strong)
+                                .border_color(badge_border)
                                 .text_color(badge_fg)
                                 .text_size(crate::theme::ui_px(9.5))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -3234,6 +3249,238 @@ fn clean_mounted_agent_display_title(title: &str) -> String {
     trimmed.to_string()
 }
 
+/// Orca-inspired vibrant jewel-tone project monogram palette (violet -> pink -> red -> orange -> amber -> emerald -> teal -> blue -> cyan).
+const ORCA_PROJECT_BADGE_PALETTE: &[u32] = &[
+    0x8b5cf6, // Violet
+    0xec4899, // Pink
+    0xef4444, // Red
+    0xf97316, // Orange
+    0xeab308, // Amber
+    0x22c55e, // Emerald
+    0x14b8a6, // Teal
+    0x3b82f6, // Blue
+    0x06b6d4, // Cyan
+];
+
+fn fnv1a_slot(key: &str) -> usize {
+    let mut hash: u32 = 0x811c9dc5;
+    for b in key.as_bytes() {
+        hash ^= *b as u32;
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    (hash as usize) % ORCA_PROJECT_BADGE_PALETTE.len()
+}
+
+fn srgb_relative_luminance(rgb: [u8; 3]) -> f64 {
+    let lin = |c: u8| -> f64 {
+        let v = c as f64 / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+}
+
+fn wcag_contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f64 {
+    let la = srgb_relative_luminance(a);
+    let lb = srgb_relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn mix_rgb(base: [u8; 3], target: [u8; 3], t: f64) -> [u8; 3] {
+    [
+        (base[0] as f64 + (target[0] as f64 - base[0] as f64) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (base[1] as f64 + (target[1] as f64 - base[1] as f64) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (base[2] as f64 + (target[2] as f64 - base[2] as f64) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn rgb_alpha_to_hsla(rgb: [u8; 3], alpha: f32) -> Hsla {
+    Rgba {
+        r: rgb[0] as f32 / 255.0,
+        g: rgb[1] as f32 / 255.0,
+        b: rgb[2] as f32 / 255.0,
+        a: alpha,
+    }
+    .into()
+}
+
+/// Computes Orca-style `(bg, fg, border)` and raw `(composited_bg_rgb, fg_rgb)` guaranteeing
+/// WCAG contrast >= 6.0:1 against the sidebar surface (`#171717` dark / `#f5f5f5` light).
+fn orca_badge_rgb_and_hsla(base_hex: u32, is_dark: bool) -> ((Hsla, Hsla, Hsla), ([u8; 3], [u8; 3])) {
+    let base = [
+        ((base_hex >> 16) & 0xff) as u8,
+        ((base_hex >> 8) & 0xff) as u8,
+        (base_hex & 0xff) as u8,
+    ];
+    let target = if is_dark { [255, 255, 255] } else { [0, 0, 0] };
+    let surface = if is_dark { [23, 23, 23] } else { [245, 245, 245] };
+    let bg_alpha: f64 = if is_dark { 0.20 } else { 0.16 };
+    let border_alpha: f32 = if is_dark { 0.32 } else { 0.26 };
+
+    let base_luma = srgb_relative_luminance(base);
+    let tint_rgb = if (is_dark && base_luma < 0.06) || (!is_dark && base_luma > 0.85) {
+        mix_rgb(base, target, 0.55)
+    } else {
+        base
+    };
+    let composited_bg = mix_rgb(surface, tint_rgb, bg_alpha);
+
+    let mut mix_t = 0.55_f64;
+    let mut fg_rgb = mix_rgb(base, target, mix_t);
+    while mix_t < 1.0 && wcag_contrast_ratio(fg_rgb, composited_bg) < 6.0 {
+        mix_t = (mix_t + 0.05).min(1.0);
+        fg_rgb = mix_rgb(base, target, mix_t);
+    }
+
+    let bg = rgb_alpha_to_hsla(tint_rgb, bg_alpha as f32);
+    let fg = rgb_alpha_to_hsla(fg_rgb, 1.0);
+    let border = rgb_alpha_to_hsla(tint_rgb, border_alpha);
+    ((bg, fg, border), (composited_bg, fg_rgb))
+}
+
+pub fn project_badge_style_for_slot(slot: usize, is_dark: bool) -> (Hsla, Hsla, Hsla) {
+    let hex_color = ORCA_PROJECT_BADGE_PALETTE[slot % ORCA_PROJECT_BADGE_PALETTE.len()];
+    orca_badge_rgb_and_hsla(hex_color, is_dark).0
+}
+
+fn split_monogram_words(folder_name: &str) -> Vec<Vec<char>> {
+    const STOP_WORDS: &[&str] = &[
+        "the", "a", "an", "of", "and", "js", "ts", "jsx", "tsx", "py", "rb", "rs", "go", "io",
+        "com", "org", "net", "dev", "git", "app",
+    ];
+    let mut raw_words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev: Option<char> = None;
+
+    for ch in folder_name.chars() {
+        if !ch.is_alphanumeric() {
+            if !cur.is_empty() {
+                raw_words.push(std::mem::take(&mut cur));
+            }
+            prev = None;
+            continue;
+        }
+        if let Some(p) = prev {
+            let camel_break = (p.is_lowercase() || p.is_ascii_digit()) && ch.is_uppercase();
+            let digit_break =
+                (p.is_alphabetic() && ch.is_ascii_digit()) || (p.is_ascii_digit() && ch.is_alphabetic());
+            if (camel_break || digit_break) && !cur.is_empty() {
+                raw_words.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push(ch);
+        prev = Some(ch);
+    }
+    if !cur.is_empty() {
+        raw_words.push(cur);
+    }
+
+    let filtered: Vec<String> = raw_words
+        .iter()
+        .filter(|w| !STOP_WORDS.contains(&w.to_ascii_lowercase().as_str()))
+        .cloned()
+        .collect();
+    let chosen = if filtered.is_empty() {
+        raw_words
+    } else {
+        filtered
+    };
+    chosen
+        .into_iter()
+        .map(|w| w.chars().flat_map(|c| c.to_uppercase()).collect::<Vec<char>>())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+fn is_non_latin_letter(c: char) -> bool {
+    !c.is_ascii() && c.is_alphabetic()
+}
+
+fn monogram_candidates(folder_name: &str) -> Vec<String> {
+    let words = split_monogram_words(folder_name);
+    if words.is_empty() {
+        return vec!["HV".to_string()];
+    }
+    let first_word = &words[0];
+    let first_char = first_word[0];
+    if is_non_latin_letter(first_char) {
+        return vec![first_char.to_string()];
+    }
+
+    let mut cands: Vec<String> = Vec::new();
+    let mut push_unique = |s: String| {
+        if !s.is_empty() && !cands.contains(&s) {
+            cands.push(s);
+        }
+    };
+
+    // 1. Multi-word initials (first + each subsequent word initial)
+    for w in words.iter().skip(1) {
+        if !is_non_latin_letter(w[0]) {
+            push_unique(format!("{}{}", first_char, w[0]));
+        }
+    }
+    // 2. First two chars of first word
+    if first_word.len() >= 2 && !is_non_latin_letter(first_word[1]) {
+        push_unique(format!("{}{}", first_char, first_word[1]));
+    }
+    // 3. First char + consonant in first word
+    for &c in first_word.iter().skip(1) {
+        if c.is_ascii_alphabetic() && !matches!(c, 'A' | 'E' | 'I' | 'O' | 'U' | 'Y') {
+            push_unique(format!("{first_char}{c}"));
+        }
+    }
+    // 4. First char + any subsequent char in first word
+    for &c in first_word.iter().skip(1) {
+        if !is_non_latin_letter(c) {
+            push_unique(format!("{first_char}{c}"));
+        }
+    }
+    // 5. Subsequent word two-letter prefix
+    for w in words.iter().skip(1) {
+        if w.len() >= 2 && !is_non_latin_letter(w[0]) && !is_non_latin_letter(w[1]) {
+            push_unique(format!("{}{}", w[0], w[1]));
+        }
+    }
+    push_unique(project_badge_letters(folder_name));
+    cands
+}
+
+/// Assigns collision-free Orca-style 2-letter monograms and distinct jewel-tone colors across all projects.
+pub fn resolve_project_badge_map(
+    projects: &[(String, String)],
+    is_dark: bool,
+) -> HashMap<String, (String, Hsla, Hsla, Hsla)> {
+    let mut sorted: Vec<(&String, &String)> = projects.iter().map(|(r, n)| (r, n)).collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut used_letters: HashSet<String> = HashSet::new();
+    let mut out = HashMap::with_capacity(sorted.len());
+
+    for (idx, (root, display_name)) in sorted.into_iter().enumerate() {
+        let cands = monogram_candidates(display_name);
+        let letters = cands
+            .iter()
+            .find(|c| !used_letters.contains(c.as_str()))
+            .cloned()
+            .unwrap_or_else(|| cands.into_iter().next().unwrap_or_else(|| "HV".to_string()));
+        used_letters.insert(letters.clone());
+        let (bg, fg, border) = project_badge_style_for_slot(idx, is_dark);
+        out.insert(root.clone(), (letters, bg, fg, border));
+    }
+    out
+}
+
 /// Generates a deterministic 2-letter uppercase project badge (e.g. `hive-core` -> `HC`, `acme-web` -> `AW`).
 pub fn project_badge_letters(folder_name: &str) -> String {
     let tokens: Vec<&str> = folder_name
@@ -3260,13 +3507,10 @@ pub fn project_badge_letters(folder_name: &str) -> String {
     }
 }
 
-/// Neutral monochrome badge palette (subtle elevated fill + crisp neutral foreground, zero rainbow colors).
-pub fn project_badge_colors(_path: &str, is_dark: bool) -> (Hsla, Hsla) {
-    if is_dark {
-        (hex(0x303642), hex(0xd8dee9))
-    } else {
-        (hex(0xe4e4e7), hex(0x3f3f46))
-    }
+/// Orca-inspired colorful badge fill & WCAG-checked foreground for a standalone project path.
+pub fn project_badge_colors(path: &str, is_dark: bool) -> (Hsla, Hsla) {
+    let (bg, fg, _border) = project_badge_style_for_slot(fnv1a_slot(path), is_dark);
+    (bg, fg)
 }
 
 /// Formats compact relative age (`刚刚`, `5分钟`, `19小时`, `3天`).
@@ -3323,6 +3567,33 @@ mod tests {
         let c2 = project_badge_colors("/tmp/hive-core", true);
         assert_eq!(c1.0, c2.0);
         assert_eq!(c1.1, c2.1);
+
+        // Verify every Orca badge palette slot satisfies WCAG >= 6.0:1 contrast in dark & light modes.
+        for &hex_color in ORCA_PROJECT_BADGE_PALETTE {
+            for is_dark in [true, false] {
+                let (_, (bg_rgb, fg_rgb)) = orca_badge_rgb_and_hsla(hex_color, is_dark);
+                let ratio = wcag_contrast_ratio(fg_rgb, bg_rgb);
+                assert!(
+                    ratio >= 6.0,
+                    "badge #{hex_color:06x} (is_dark={is_dark}) contrast {ratio:.2} < 6.0"
+                );
+            }
+        }
+
+        // Verify sibling projects with colliding initials get unique monograms and distinct colors.
+        let projects = vec![
+            ("/ws/skj-server".to_string(), "skj-server".to_string()),
+            ("/ws/skj-sketchlex".to_string(), "skj-sketchlex".to_string()),
+            ("/ws/loopi-cover".to_string(), "loopi-cover".to_string()),
+        ];
+        let map = resolve_project_badge_map(&projects, true);
+        let a = map.get("/ws/skj-server").unwrap();
+        let b = map.get("/ws/skj-sketchlex").unwrap();
+        let c = map.get("/ws/loopi-cover").unwrap();
+        assert_ne!(a.0, b.0, "colliding sibling monograms must disambiguate");
+        assert_ne!(a.1, b.1, "sibling projects must receive distinct colors");
+        assert_ne!(b.1, c.1);
+        assert_eq!(c.0, "LC");
     }
 
     #[test]

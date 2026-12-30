@@ -5933,10 +5933,20 @@ impl WorkspaceApp {
     }
 }
 
-fn render_md_inline(
+pub(crate) fn render_md_inline(
     inline: &MarkdownInline,
     id_prefix: &str,
     p: &ThemePalette,
+) -> gpui::AnyElement {
+    render_md_inline_with_code_bg(inline, id_prefix, p, p.bg_elevated, p.accent)
+}
+
+pub(crate) fn render_md_inline_with_code_bg(
+    inline: &MarkdownInline,
+    id_prefix: &str,
+    p: &ThemePalette,
+    code_bg: gpui::Hsla,
+    code_fg: gpui::Hsla,
 ) -> gpui::AnyElement {
     if inline.text.is_empty() {
         return div().into_any_element();
@@ -6001,10 +6011,10 @@ fn render_md_inline(
             InlineSpanKind::Code => {
                 font_overrides.push((sp.range.clone(), SharedString::from("Menlo")));
                 HighlightStyle {
-                    color: Some(p.accent),
+                    color: Some(code_fg),
                     font_weight: None,
                     font_style: None,
-                    background_color: Some(p.bg_elevated),
+                    background_color: Some(code_bg),
                     underline: None,
                     strikethrough: None,
                     fade_out: None,
@@ -6080,6 +6090,486 @@ fn render_md_inline(
         .child(styled)
         .child(link_row)
         .into_any_element()
+}
+
+/// Compact native GPUI Markdown renderer optimized for the right-sidebar Board (`看板`) & inspector cards.
+pub(crate) fn render_compact_markdown_blocks(
+    blocks: &[MarkdownBlock],
+    id_prefix: &str,
+    p: &ThemePalette,
+    muted_tone: bool,
+    cx: &mut Context<WorkspaceApp>,
+) -> gpui::Div {
+    let body_color = if muted_tone {
+        p.text_muted
+    } else {
+        p.text_secondary
+    };
+    let heading_color = if muted_tone {
+        p.text_secondary
+    } else {
+        p.text_primary
+    };
+    let code_bg = if p.is_dark { p.bg_canvas } else { p.bg_sidebar };
+    let code_fg = if p.is_dark { p.info } else { p.accent };
+
+    let mut container = div().flex().flex_col().w_full().min_w_0().gap(px(5.0));
+
+    for (blk_idx, blk) in blocks.iter().enumerate() {
+        let el: gpui::AnyElement = match blk {
+            MarkdownBlock::Frontmatter(pairs) => {
+                let mut tags = div().flex().flex_wrap().gap_1();
+                for (k, v) in pairs {
+                    tags = tags.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_1p5()
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(p.bg_sidebar)
+                            .border_1()
+                            .border_color(p.border)
+                            .text_size(crate::theme::ui_px(9.5))
+                            .child(div().text_color(p.text_muted).child(format!("{k}:")))
+                            .child(div().text_color(p.text_secondary).child(v.clone())),
+                    );
+                }
+                tags.into_any_element()
+            }
+
+            MarkdownBlock::Heading { level, content, .. } => {
+                let (font_sz, top_pad, has_rule) = match level {
+                    1 => (crate::theme::ui_px(13.5), 4.0, true),
+                    2 => (crate::theme::ui_px(12.5), 4.0, true),
+                    3 => (crate::theme::ui_px(12.0), 3.0, false),
+                    _ => (crate::theme::ui_px(11.5), 2.0, false),
+                };
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pt(px(top_pad))
+                    .pb(if has_rule { px(3.0) } else { px(1.0) })
+                    .when(has_rule, |this| this.border_b_1().border_color(p.border))
+                    .text_size(font_sz)
+                    .font_weight(if *level <= 2 {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::SEMIBOLD
+                    })
+                    .text_color(heading_color)
+                    .child(render_md_inline_with_code_bg(
+                        content,
+                        &format!("{id_prefix}-h-{blk_idx}"),
+                        p,
+                        code_bg,
+                        code_fg,
+                    ))
+                    .into_any_element()
+            }
+
+            MarkdownBlock::Paragraph(inline) => div()
+                .w_full()
+                .min_w_0()
+                .text_size(crate::theme::ui_px(11.5))
+                .line_height(px(19.0))
+                .text_color(body_color)
+                .child(render_md_inline_with_code_bg(
+                    inline,
+                    &format!("{id_prefix}-p-{blk_idx}"),
+                    p,
+                    code_bg,
+                    code_fg,
+                ))
+                .into_any_element(),
+
+            MarkdownBlock::List(items) => {
+                let mut list_box = div().flex().flex_col().gap(px(3.0)).w_full().min_w_0();
+                for (item_idx, item) in items.iter().enumerate() {
+                    let indent_px = (item.indent.min(4) as f32) * 14.0;
+                    let marker: gpui::AnyElement = if let Some(checked) = item.checked {
+                        div()
+                            .mt(px(3.0))
+                            .w(px(12.0))
+                            .h(px(12.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .bg(if checked { p.accent } else { p.bg_sidebar })
+                            .border_1()
+                            .border_color(if checked { p.accent } else { p.border_strong })
+                            .when(checked, |this| {
+                                this.child(ui_icon(UiIcon::Check, 9.0, p.bg_canvas))
+                            })
+                            .into_any_element()
+                    } else if item.ordered {
+                        div()
+                            .min_w(px(16.0))
+                            .text_right()
+                            .text_size(crate::theme::ui_px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_muted)
+                            .flex_shrink_0()
+                            .child(format!("{}.", item.number))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w(px(10.0))
+                            .text_center()
+                            .text_size(crate::theme::ui_px(11.5))
+                            .text_color(p.text_muted)
+                            .flex_shrink_0()
+                            .child("•")
+                            .into_any_element()
+                    };
+
+                    list_box = list_box.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_1p5()
+                            .pl(px(indent_px))
+                            .w_full()
+                            .min_w_0()
+                            .text_size(crate::theme::ui_px(11.5))
+                            .line_height(px(18.5))
+                            .text_color(if item.checked == Some(true) {
+                                p.text_muted
+                            } else {
+                                body_color
+                            })
+                            .child(marker)
+                            .child(div().flex_1().min_w_0().child(
+                                render_md_inline_with_code_bg(
+                                    &item.content,
+                                    &format!("{id_prefix}-li-{blk_idx}-{item_idx}"),
+                                    p,
+                                    code_bg,
+                                    code_fg,
+                                ),
+                            )),
+                    );
+                }
+                list_box.into_any_element()
+            }
+
+            MarkdownBlock::Quote { callout, lines } => {
+                let (bar_color, bg_color) = match callout {
+                    Some(CalloutKind::Note) => (p.info, p.info_bg),
+                    Some(CalloutKind::Tip) => (p.success, p.success_bg),
+                    Some(CalloutKind::Important) => (p.purple, p.bg_sidebar),
+                    Some(CalloutKind::Warning) => (p.warning, p.warning_bg),
+                    Some(CalloutKind::Caution) => (p.danger, p.danger_bg),
+                    None => (p.border_strong, p.bg_sidebar),
+                };
+                let mut qbox = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .w_full()
+                    .min_w_0()
+                    .pl_2p5()
+                    .pr_2()
+                    .py_1()
+                    .rounded_r(px(5.0))
+                    .border_l_2()
+                    .border_color(bar_color)
+                    .bg(bg_color);
+                if let Some(kind) = callout {
+                    qbox = qbox.child(
+                        div()
+                            .text_size(crate::theme::ui_px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(bar_color)
+                            .child(kind.label()),
+                    );
+                }
+                for (li, line_in) in lines.iter().enumerate() {
+                    qbox = qbox.child(
+                        div()
+                            .text_size(crate::theme::ui_px(11.0))
+                            .line_height(px(18.0))
+                            .text_color(p.text_secondary)
+                            .child(render_md_inline_with_code_bg(
+                                line_in,
+                                &format!("{id_prefix}-q-{blk_idx}-{li}"),
+                                p,
+                                code_bg,
+                                code_fg,
+                            )),
+                    );
+                }
+                qbox.into_any_element()
+            }
+
+            MarkdownBlock::Table {
+                headers,
+                alignments,
+                rows,
+            } => {
+                let col_count = headers.len().max(1);
+                let mut tbl = div()
+                    .id(SharedString::from(format!("{id_prefix}-tbl-{blk_idx}")))
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .overflow_x_scroll();
+                let mut hdr_row = div()
+                    .flex()
+                    .items_stretch()
+                    .w_full()
+                    .bg(p.bg_sidebar)
+                    .border_b_1()
+                    .border_color(p.border_strong);
+                for (c_idx, h_in) in headers.iter().enumerate() {
+                    let align = alignments.get(c_idx).copied().unwrap_or(TableAlign::Left);
+                    let mut cell = div()
+                        .flex_1()
+                        .min_w(px(68.0))
+                        .px_2()
+                        .py_1()
+                        .text_size(crate::theme::ui_px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .when(c_idx + 1 < col_count, |this| {
+                            this.border_r_1().border_color(p.border)
+                        });
+                    cell = match align {
+                        TableAlign::Center => cell.text_center(),
+                        TableAlign::Right => cell.text_right(),
+                        TableAlign::Left => cell,
+                    };
+                    hdr_row = hdr_row.child(cell.child(render_md_inline_with_code_bg(
+                        h_in,
+                        &format!("{id_prefix}-th-{blk_idx}-{c_idx}"),
+                        p,
+                        code_bg,
+                        code_fg,
+                    )));
+                }
+                tbl = tbl.child(hdr_row);
+                for (r_idx, row_cells) in rows.iter().enumerate() {
+                    let mut tr = div()
+                        .flex()
+                        .items_stretch()
+                        .w_full()
+                        .bg(if r_idx % 2 == 1 {
+                            p.bg_sidebar
+                        } else {
+                            p.bg_elevated
+                        })
+                        .when(r_idx + 1 < rows.len(), |this| {
+                            this.border_b_1().border_color(p.border)
+                        });
+                    for c_idx in 0..col_count {
+                        let align = alignments.get(c_idx).copied().unwrap_or(TableAlign::Left);
+                        let mut cell = div()
+                            .flex_1()
+                            .min_w(px(68.0))
+                            .px_2()
+                            .py(px(3.0))
+                            .text_size(crate::theme::ui_px(10.5))
+                            .line_height(px(17.0))
+                            .text_color(body_color)
+                            .when(c_idx + 1 < col_count, |this| {
+                                this.border_r_1().border_color(p.border)
+                            });
+                        cell = match align {
+                            TableAlign::Center => cell.text_center(),
+                            TableAlign::Right => cell.text_right(),
+                            TableAlign::Left => cell,
+                        };
+                        if let Some(cell_in) = row_cells.get(c_idx) {
+                            cell = cell.child(render_md_inline_with_code_bg(
+                                cell_in,
+                                &format!("{id_prefix}-td-{blk_idx}-{r_idx}-{c_idx}"),
+                                p,
+                                code_bg,
+                                code_fg,
+                            ));
+                        }
+                        tr = tr.child(cell);
+                    }
+                    tbl = tbl.child(tr);
+                }
+                tbl.into_any_element()
+            }
+
+            MarkdownBlock::Rule => div()
+                .w_full()
+                .h(px(1.0))
+                .my_1()
+                .bg(p.border_strong)
+                .into_any_element(),
+
+            MarkdownBlock::CodeBlock {
+                lang,
+                raw_code,
+                lines,
+            } => {
+                let lang_label = if lang.trim().is_empty() {
+                    "text".to_string()
+                } else {
+                    lang.clone()
+                };
+                let code_for_copy = raw_code.clone();
+                let pal = *p;
+                let mut code_body = div()
+                    .id(SharedString::from(format!("{id_prefix}-cb-{blk_idx}")))
+                    .flex()
+                    .flex_col()
+                    .p_2()
+                    .overflow_x_scroll()
+                    .font_family(SharedString::from("Menlo"))
+                    .text_size(crate::theme::ui_px(10.5));
+                for l in lines.iter().take(120) {
+                    let mut sp_row = div()
+                        .flex()
+                        .flex_wrap()
+                        .line_height(px(16.5));
+                    if l.spans.is_empty() {
+                        sp_row = sp_row.child(" ");
+                    } else {
+                        for sp in &l.spans {
+                            sp_row = sp_row
+                                .child(div().text_color(sp.color).child(sp.text.clone()));
+                        }
+                    }
+                    code_body = code_body.child(sp_row);
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .rounded(px(6.0))
+                    .bg(p.bg_canvas)
+                    .border_1()
+                    .border_color(p.border)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .h(px(22.0))
+                            .px_2()
+                            .bg(p.bg_sidebar)
+                            .border_b_1()
+                            .border_color(p.border)
+                            .child(
+                                div()
+                                    .font_family(SharedString::from("Menlo"))
+                                    .text_size(crate::theme::ui_px(9.5))
+                                    .text_color(p.text_muted)
+                                    .child(lang_label),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "{id_prefix}-cb-copy-{blk_idx}"
+                                    )))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_1()
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(crate::theme::ui_px(9.0))
+                                    .text_color(p.text_muted)
+                                    .hover(move |s| s.bg(pal.bg_hover).text_color(pal.text_primary))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                code_for_copy.clone(),
+                                            ));
+                                            app.set_toast("已复制代码块", false, cx);
+                                        }),
+                                    )
+                                    .child(ui_icon(UiIcon::Copy, 10.0, p.text_muted))
+                                    .child("复制"),
+                            ),
+                    )
+                    .child(code_body)
+                    .into_any_element()
+            }
+            MarkdownBlock::Image { alt, src, resolved } => {
+                let caption = if alt.trim().is_empty() {
+                    src.clone()
+                } else {
+                    alt.clone()
+                };
+                if let Some((img, w, h)) = resolved {
+                    let max_h = if *w > 0 && *h > 0 {
+                        ((*h as f32 / (*w as f32).max(1.0)) * 280.0).clamp(80.0, 220.0)
+                    } else {
+                        160.0
+                    };
+                    div()
+                        .w_full()
+                        .my(px(4.0))
+                        .p_1p5()
+                        .rounded(px(6.0))
+                        .bg(p.bg_sidebar)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            gpui::img(img.clone())
+                                .max_w_full()
+                                .max_h(px(max_h))
+                                .rounded(px(4.0)),
+                        )
+                        .when(!alt.trim().is_empty(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .text_size(crate::theme::ui_px(10.0))
+                                    .text_color(p.text_muted)
+                                    .child(alt.clone()),
+                            )
+                        })
+                        .into_any_element()
+                } else {
+                    let src_copy = src.clone();
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-img-{blk_idx}")))
+                        .w_full()
+                        .my(px(2.0))
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .bg(p.bg_sidebar)
+                        .border_1()
+                        .border_color(p.border)
+                        .cursor(CursorStyle::PointingHand)
+                        .text_size(crate::theme::ui_px(10.5))
+                        .text_color(p.info)
+                        .hover(move |s| s.bg(p.bg_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(src_copy.clone()));
+                                app.set_toast("已复制图片地址", false, cx);
+                            }),
+                        )
+                        .child(format!("[图片] {caption}"))
+                        .into_any_element()
+                }
+            }
+        };
+        container = container.child(el);
+    }
+
+    container
 }
 
 fn render_highlighted_source_lines(

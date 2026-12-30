@@ -24,9 +24,9 @@ ui_px(legacy_px) = ((legacy_px * scale) * 2.0).round() * 0.5
 | **Badge / Shortcut / Meta** | `ui_px(9.5–10.5)` | `11.0–12.0 px` | `10.0–11.0 px` | `12.5–14.0 px` | `MEDIUM` (500) | `text_muted` / semantic |
 
 ### Monospace & Terminal Typography
-- **Default Terminal Font**: `Menlo` (`14.0 px`, weight `500 Medium`, line-height `1.25x`), customizable in **Settings → Appearance** (`10–24 px`, weight `400/500/600`, line-height `1.10–1.60x`).
-- **True Monospace Metric Guard**: The GPU terminal canvas validates `|advance("MMMMMMMM") - advance("iiiiiiii")| <= 0.5px` at prepaint time. Missing or private font names that CoreText would map to proportional typefaces automatically fall back to verified fixed-pitch families (`Menlo` → `Monaco` → `Courier New`).
-- **Code / Path Chips**: Use `Menlo` at `ui_px(11.0–12.0)`.
+- **Default Terminal Font**: `JetBrains Mono` (bundled SIL OFL 1.1 variable TTF matching Ghostty's default typeface; `14.0 px`, weight `400 Regular`, line-height `1.25x`), customizable in **Settings → Appearance** (`10–24 px`, weight `400/500/600`, line-height `1.10–1.60x`).
+- **True Monospace Metric Guard**: The GPU terminal canvas validates `|advance("MMMMMMMM") - advance("iiiiiiii")| <= 0.5px` at prepaint time. Missing or private font names that CoreText would map to proportional typefaces automatically fall back to verified fixed-pitch families (`JetBrains Mono` → `Menlo` → `Monaco` → `Courier New`).
+- **Code Editor & Path Chips**: Code editor defaults to `JetBrains Mono` Regular (`400`) with `Menlo` / `PingFang SC` fallbacks; compact path chips use `Menlo` / `JetBrains Mono` at `ui_px(11.0–12.0)`.
 
 ---
 
@@ -52,22 +52,22 @@ Every form control and interactive row scales proportionally via `theme.rs` sizi
 All surfaces read strictly from `ThemePalette` (`System`, `Hive Light`, `Hive Dark`, `Tokyo Night`, `Catppuccin Mocha`, `Catppuccin Latte`, `Nord`, `Gruvbox Dark`, `Gruvbox Light`) so theme switching updates UI chrome, syntax highlighting (`syntect`), and 16-color ANSI terminals atomically.
 
 ### Surface Elevation Ladder
-| Token | Role | Hive Dark (Ghostty Default) | Hive Light |
+| Token | Role | Hive Dark (Ghostty Center + Orca Sidebars) | Hive Light |
 | :--- | :--- | :--- | :--- |
 | `bg_canvas` | Main center canvas, terminals, code editors, text inputs | `#282c34` | `#ffffff` |
-| `bg_sidebar` | Left sidebar, right inspector, column headers, read-only fields, status bar | `#21252b` | `#f5f5f5` |
-| `bg_elevated` | Modals, context menus, dropdown popovers, floating cards | `#2f343f` | `#ffffff` |
-| `bg_hover` | Pointer hover background on interactive rows & buttons | `#323842` | `#f0f0f0` |
-| `bg_active` | Active tab, selected list item, toggled toolbar button | `#3a404c` | `#eaeaea` |
+| `bg_sidebar` | Left sidebar, right inspector, column headers, read-only fields, status bar | `#171717` | `#f5f5f5` |
+| `bg_elevated` | Modals, context menus, dropdown popovers, floating cards | `#1f1f23` | `#ffffff` |
+| `bg_hover` | Pointer hover background on interactive rows & buttons | `#262626` | `#f0f0f0` |
+| `bg_active` | Active tab, selected list item, toggled toolbar button | `#353535` | `#eaeaea` |
 
 ### Text & Border Contrast
-| Token | Role | Hive Dark (Ghostty Default) | Hive Light |
+| Token | Role | Hive Dark (Ghostty Center + Orca Sidebars) | Hive Light |
 | :--- | :--- | :--- | :--- |
-| `text_primary` | Primary labels, active items, input text | `#f0f3f6` (`term_fg: #ffffff`) | `#0a0a0a` |
+| `text_primary` | Primary labels, active items, input text | `#f0f0f0` (`term_fg: #ffffff`) | `#0a0a0a` |
 | `text_secondary` | Secondary labels, inactive tabs, descriptions | `#c5c8c6` | `#525252` |
-| `text_muted` | Placeholders, timestamps, metadata, subtle icons | `#8b929e` | `#696969` |
-| `border` | 1px structural dividers & resting subtle borders | `#353b45` | `#e5e5e5` |
-| `border_strong` | Input resting borders, popover frames, active splitters | `#4b5363` | `#d4d4d8` |
+| `text_muted` | Placeholders, timestamps, metadata, subtle icons | `#acacac` | `#696969` |
+| `border` | 1px structural dividers & resting subtle borders | `#ffffff14` | `#e5e5e5` |
+| `border_strong` | Input resting borders, popover frames, active splitters | `#ffffff26` | `#d4d4d8` |
 
 ### Accent & Semantic States
 | Token | Paired Fill | Semantic Usage |

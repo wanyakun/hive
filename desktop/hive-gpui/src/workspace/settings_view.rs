@@ -690,7 +690,8 @@ impl WorkspaceApp {
         ];
         let ui_zoom_pct = ((cur_ui_size / 14.0) * 100.0).round() as i32;
 
-        let mut preset_fonts: Vec<&'static str> = vec!["Menlo", "Monaco", "Courier New"];
+        let mut preset_fonts: Vec<&'static str> =
+            vec!["JetBrains Mono", "Menlo", "Monaco", "Courier New"];
         let user_font_dirs: Vec<std::path::PathBuf> = [
             Some(std::path::PathBuf::from("/Library/Fonts")),
             std::env::var("HOME")
@@ -701,7 +702,6 @@ impl WorkspaceApp {
         .flatten()
         .collect();
         for (display, needle) in [
-            ("JetBrains Mono", "jetbrainsmono"),
             ("Fira Code", "firacode"),
             ("MesloLGS NF", "meslolgs"),
             ("Cascadia Mono", "cascadia"),
@@ -757,8 +757,8 @@ impl WorkspaceApp {
         }
 
         let weight_presets: &[(u16, &'static str)] = &[
-            (400, "常规 400"),
-            (500, "适中 500 (默认)"),
+            (400, "常规 400 (默认)"),
+            (500, "适中 500"),
             (600, "加粗 600"),
         ];
         let lh_presets: &[(f32, &'static str)] = &[
@@ -976,7 +976,8 @@ impl WorkspaceApp {
                                     }),
                                 )),
                         )
-                        .child(
+                        .child({
+                            let font_input_reset = font_input.clone();
                             div()
                                 .id("set-fsize-reset")
                                 .px_2()
@@ -991,16 +992,22 @@ impl WorkspaceApp {
                                 .hover(move |s| s.bg(p.bg_hover))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|app, _, _, cx| {
-                                        app.prefs.terminal_font_family = "Menlo".to_string();
+                                    cx.listener(move |app, _, _, cx| {
+                                        app.prefs.terminal_font_family =
+                                            "JetBrains Mono".to_string();
                                         app.prefs.terminal_font_size = 14.0;
-                                        app.prefs.terminal_font_weight = 500;
+                                        app.prefs.terminal_font_weight = 400;
                                         app.prefs.terminal_line_height = 1.25;
                                         app.apply_terminal_font_prefs(cx);
+                                        if let Some(inp) = &font_input_reset {
+                                            inp.update(cx, |f, cx| {
+                                                f.set_text("JetBrains Mono".to_string(), cx)
+                                            });
+                                        }
                                     }),
                                 )
-                                .child("恢复默认 (Menlo 14px)"),
-                        ),
+                                .child("恢复默认 (JetBrains Mono 14px)")
+                        }),
                 )
                 .child(
                     div()

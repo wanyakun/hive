@@ -47,6 +47,15 @@ else
   echo "warning: missing macOS app icon: ${ICON_ICNS}" >&2
 fi
 
+FONTS_SRC_DIR="${ROOT_DIR}/desktop/assets/fonts"
+if [[ -d "${FONTS_SRC_DIR}" ]]; then
+  mkdir -p "${OUT_APP}/Contents/Resources/Fonts"
+  cp "${FONTS_SRC_DIR}"/*.ttf "${OUT_APP}/Contents/Resources/Fonts/" 2>/dev/null || true
+  if [[ -f "${FONTS_SRC_DIR}/OFL-LICENSE.md" ]]; then
+    cp "${FONTS_SRC_DIR}/OFL-LICENSE.md" "${OUT_APP}/Contents/Resources/Fonts/"
+  fi
+fi
+
 APP_VERSION="${HIVE_APP_VERSION:-0.3.0}"
 APP_VERSION="${APP_VERSION#v}"
 APP_BUILD="${HIVE_APP_BUILD:-5}"
@@ -56,6 +65,10 @@ cat > "${OUT_APP}/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>ATSApplicationFontsPath</key>
+  <string>Fonts</string>
+  <key>CTRegisterBundleFonts</key>
+  <true/>
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleDisplayName</key>

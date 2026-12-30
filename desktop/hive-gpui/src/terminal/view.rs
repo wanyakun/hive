@@ -24,7 +24,7 @@ use crate::terminal::TerminalSession;
 use crate::theme::ThemePalette;
 
 const DEFAULT_TERM_FONT_SIZE: f32 = 14.0;
-const DEFAULT_TERM_FONT_WEIGHT: u16 = 500;
+const DEFAULT_TERM_FONT_WEIGHT: u16 = 400;
 const DEFAULT_TERM_LINE_HEIGHT: f32 = 1.25;
 const TERM_PADDING_X: f32 = 10.0;
 const TERM_PADDING_Y: f32 = 8.0;
@@ -485,7 +485,7 @@ impl TerminalView {
             session,
             focus_handle,
             palette,
-            font_family: "Menlo".to_string(),
+            font_family: "JetBrains Mono".to_string(),
             font_size: DEFAULT_TERM_FONT_SIZE,
             font_weight: DEFAULT_TERM_FONT_WEIGHT,
             line_height_ratio: DEFAULT_TERM_LINE_HEIGHT,
@@ -1402,7 +1402,7 @@ fn resolve_verified_monospace_font(
     if !trimmed.is_empty() {
         candidates.push(trimmed);
     }
-    for fb in ["Menlo", "Monaco", "Courier New"] {
+    for fb in ["JetBrains Mono", "Menlo", "Monaco", "Courier New"] {
         if !candidates.iter().any(|c| c.eq_ignore_ascii_case(fb)) {
             candidates.push(fb);
         }

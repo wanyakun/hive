@@ -33,7 +33,7 @@ use crate::daemon_client::{
     DaemonClient, inspect_commit_diff, inspect_file_diff, run_git_remote_command,
 };
 use crate::fs_browser::{
-    DiffLine, FilePreviewContent, FsTreeEntry, MarkdownViewMode, load_file_preview,
+    DiffLine, FilePreviewContent, FsTreeEntry, MarkdownBlock, MarkdownViewMode, load_file_preview,
     parse_diff_lines, parse_markdown_document, rehighlight_preview, scan_file_tree_for_search,
     scan_file_tree_with_expanded,
 };
@@ -1123,6 +1123,12 @@ pub struct WorkspaceApp {
     // Right inspector Board & PLAN control center (Memory & SOUL / Triggers / Multi-repo lock / DAG)
     pub board_memory_drawer_open: bool,
     pub board_triggers_drawer_open: bool,
+    pub board_plan_editing: bool,
+    pub board_dag_expanded: bool,
+    pub board_composer_advanced: bool,
+    pub board_expanded_posts: HashSet<i32>,
+    pub board_collapsed_posts: HashSet<i32>,
+    pub board_md_cache: RefCell<HashMap<i32, (ThemeId, u64, Arc<Vec<MarkdownBlock>>)>>,
     pub memory_doc: Option<MemoryDocDto>,
     pub atlas_doc: Option<AtlasDocDto>,
     pub role_souls: Vec<RoleSoulItemDto>,
@@ -1597,6 +1603,12 @@ impl WorkspaceApp {
             answering_decision_seqs: HashSet::new(),
             board_memory_drawer_open: false,
             board_triggers_drawer_open: false,
+            board_plan_editing: false,
+            board_dag_expanded: false,
+            board_composer_advanced: false,
+            board_expanded_posts: HashSet::new(),
+            board_collapsed_posts: HashSet::new(),
+            board_md_cache: RefCell::new(HashMap::new()),
             memory_doc: None,
             atlas_doc: None,
             role_souls: Vec::new(),
@@ -3439,6 +3451,11 @@ impl WorkspaceApp {
         self.atlas_doc = None;
         self.role_souls.clear();
         self.plan_add_thread_open = false;
+        self.board_plan_editing = false;
+        self.board_dag_expanded = false;
+        self.board_expanded_posts.clear();
+        self.board_collapsed_posts.clear();
+        self.board_md_cache.borrow_mut().clear();
         self.diff_comment_input.update(cx, |f, cx| f.clear(cx));
     }
 
@@ -9607,6 +9624,7 @@ impl WorkspaceApp {
             existing.threads,
         ) {
             Ok(_) => {
+                self.board_plan_editing = false;
                 self.refresh_active_data(true, cx);
                 self.set_toast("全局计划 (PLAN) 已保存并广播全队", false, cx);
             }
@@ -11803,24 +11821,52 @@ impl WorkspaceApp {
         let x = f32::from(event.position.x);
         match splitter {
             DragSplitter::Left => {
-                self.left_width = (x - APP_RAIL_WIDTH).clamp(220.0, 420.0);
+                let right_reserved = if self.right_collapsed {
+                    0.0
+                } else {
+                    self.right_width.max(crate::theme::MIN_RIGHT_INSPECTOR_WIDTH)
+                };
+                let max_left = (win_w
+                    - APP_RAIL_WIDTH
+                    - right_reserved
+                    - crate::theme::MIN_CENTER_STAGE_WIDTH)
+                    .max(crate::theme::MIN_LEFT_SIDEBAR_WIDTH);
+                self.left_width = (x - APP_RAIL_WIDTH)
+                    .clamp(crate::theme::MIN_LEFT_SIDEBAR_WIDTH, max_left);
             }
             DragSplitter::Right => {
-                self.right_width = (win_w - x).clamp(220.0, 520.0);
+                let left_reserved = if self.left_collapsed {
+                    APP_RAIL_WIDTH
+                } else {
+                    APP_RAIL_WIDTH + self.left_width.max(crate::theme::MIN_LEFT_SIDEBAR_WIDTH)
+                };
+                let max_right = (win_w - left_reserved - crate::theme::MIN_CENTER_STAGE_WIDTH)
+                    .max(crate::theme::MIN_RIGHT_INSPECTOR_WIDTH);
+                self.right_width =
+                    (win_w - x).clamp(crate::theme::MIN_RIGHT_INSPECTOR_WIDTH, max_right);
             }
             DragSplitter::CenterSplit => {
+                let (eff_left_w, eff_right_w) = compute_effective_panel_widths(
+                    win_w,
+                    self.left_width,
+                    self.left_collapsed,
+                    self.right_width,
+                    self.right_collapsed,
+                );
                 let left_offset = if self.left_collapsed {
                     APP_RAIL_WIDTH
                 } else {
-                    APP_RAIL_WIDTH + self.left_width
+                    APP_RAIL_WIDTH + eff_left_w
                 };
                 let right_offset = if self.right_collapsed {
                     0.0
                 } else {
-                    self.right_width
+                    eff_right_w
                 };
-                let center_w = (win_w - left_offset - right_offset).max(320.0);
-                let ratio = ((x - left_offset) / center_w).clamp(0.25, 0.75);
+                let center_w = (win_w - left_offset - right_offset)
+                    .max(crate::theme::MIN_CENTER_STAGE_WIDTH);
+                let min_ratio = (160.0 / center_w).clamp(0.10, 0.45);
+                let ratio = ((x - left_offset) / center_w).clamp(min_ratio, 1.0 - min_ratio);
                 let key = self.active_tab_key();
                 if let Some(set) = self.session_tabs.get_mut(&key) {
                     set.split_ratio = ratio;
@@ -12166,10 +12212,18 @@ impl Render for WorkspaceApp {
         }
 
         let show_statusbar = self.prefs.show_statusbar;
+        let win_w = f32::from(window.bounds().size.width);
+        let (eff_left_w, eff_right_w) = compute_effective_panel_widths(
+            win_w,
+            self.left_width,
+            self.left_collapsed,
+            self.right_width,
+            self.right_collapsed,
+        );
         let main_workspace_row: gpui::AnyElement = if self.settings_open {
             self.render_settings_view(window, cx).into_any_element()
         } else {
-            let left_col_total_w = APP_RAIL_WIDTH + self.left_width;
+            let left_col_total_w = APP_RAIL_WIDTH + eff_left_w;
             div()
                 .relative()
                 .flex()
@@ -12222,7 +12276,7 @@ impl Render for WorkspaceApp {
                         .flex()
                         .flex_col()
                         .w(px(left_col_total_w))
-                        .min_w(px(APP_RAIL_WIDTH + 220.0))
+                        .min_w(px(APP_RAIL_WIDTH + crate::theme::MIN_LEFT_SIDEBAR_WIDTH))
                         .h_full()
                         .min_h_0()
                         .bg(p.bg_sidebar)
@@ -12255,8 +12309,8 @@ impl Render for WorkspaceApp {
                         div()
                             .flex()
                             .flex_col()
-                            .w(px(self.right_width))
-                            .min_w(px(220.0))
+                            .w(px(eff_right_w))
+                            .min_w(px(crate::theme::MIN_RIGHT_INSPECTOR_WIDTH))
                             .h_full()
                             .min_h_0()
                             .bg(p.bg_sidebar)
@@ -12299,7 +12353,7 @@ impl Render for WorkspaceApp {
                             .absolute()
                             .top_0()
                             .bottom_0()
-                            .right(px(self.right_width - 3.0))
+                            .right(px(eff_right_w - 3.0))
                             .w(px(6.0))
                             .cursor(CursorStyle::ResizeLeftRight)
                             .on_mouse_down(
@@ -13642,6 +13696,49 @@ pub fn default_role_soul_template(member_name: &str, member_role: &str) -> Strin
     )
 }
 
+/// Dynamically computes effective rendered `(left_width, right_width)` with minimum-width-only
+/// constraints so panels can expand freely on wide screens while never crushing the center pane
+/// below `MIN_CENTER_STAGE_WIDTH` when the OS window shrinks.
+pub(crate) fn compute_effective_panel_widths(
+    win_w: f32,
+    left_w: f32,
+    left_collapsed: bool,
+    right_w: f32,
+    right_collapsed: bool,
+) -> (f32, f32) {
+    let mut l = left_w.max(crate::theme::MIN_LEFT_SIDEBAR_WIDTH);
+    let mut r = right_w.max(crate::theme::MIN_RIGHT_INSPECTOR_WIDTH);
+    if win_w <= 0.0 {
+        return (l, r);
+    }
+    let avail = (win_w - APP_RAIL_WIDTH - crate::theme::MIN_CENTER_STAGE_WIDTH).max(0.0);
+    match (left_collapsed, right_collapsed) {
+        (true, true) => (l, r),
+        (true, false) => {
+            r = r.min(avail.max(crate::theme::MIN_RIGHT_INSPECTOR_WIDTH));
+            (l, r)
+        }
+        (false, true) => {
+            l = l.min(avail.max(crate::theme::MIN_LEFT_SIDEBAR_WIDTH));
+            (l, r)
+        }
+        (false, false) => {
+            let overflow = (l + r) - avail;
+            if overflow > 0.0 {
+                let r_reducible = (r - crate::theme::MIN_RIGHT_INSPECTOR_WIDTH).max(0.0);
+                let take_r = overflow.min(r_reducible);
+                r -= take_r;
+                let rem = overflow - take_r;
+                if rem > 0.0 {
+                    let l_reducible = (l - crate::theme::MIN_LEFT_SIDEBAR_WIDTH).max(0.0);
+                    l -= rem.min(l_reducible);
+                }
+            }
+            (l, r)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14744,5 +14841,24 @@ mod tests {
             board_post_sent_toast(false, false),
             "已发送 @human 留言并通知相关角色"
         );
+    }
+
+    #[test]
+    fn test_compute_effective_panel_widths_unbounded_drag_and_min_guards() {
+        // Wide 1728px display: right panel dragged freely to 900px must NOT be capped at 520px!
+        let (l1, r1) = compute_effective_panel_widths(1728.0, 280.0, false, 900.0, false);
+        assert_eq!(l1, 280.0);
+        assert_eq!(r1, 900.0);
+        assert!(1728.0 - APP_RAIL_WIDTH - l1 - r1 >= crate::theme::MIN_CENTER_STAGE_WIDTH);
+
+        // Narrow 900px window: shrinks excess right/left width while preserving minimums & center >= 320px.
+        let (l2, r2) = compute_effective_panel_widths(900.0, 320.0, false, 700.0, false);
+        assert!(l2 >= crate::theme::MIN_LEFT_SIDEBAR_WIDTH);
+        assert!(r2 >= crate::theme::MIN_RIGHT_INSPECTOR_WIDTH);
+        assert!(900.0 - APP_RAIL_WIDTH - l2 - r2 >= crate::theme::MIN_CENTER_STAGE_WIDTH - 0.5);
+
+        // Collapsed left rail frees extra width for wide right panel.
+        let (_l3, r3) = compute_effective_panel_widths(1440.0, 280.0, true, 1020.0, false);
+        assert_eq!(r3, 1020.0);
     }
 }

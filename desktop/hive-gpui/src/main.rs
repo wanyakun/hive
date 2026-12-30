@@ -510,6 +510,121 @@ fn install_panic_hook(hive_home: &std::path::Path) {
     }));
 }
 
+const EMBEDDED_JETBRAINS_MONO_REGULAR: &[u8] =
+    include_bytes!("../../assets/fonts/JetBrainsMono-Variable.ttf");
+const EMBEDDED_JETBRAINS_MONO_ITALIC: &[u8] =
+    include_bytes!("../../assets/fonts/JetBrainsMono-Italic-Variable.ttf");
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFURLCreateFromFileSystemRepresentation(
+        allocator: *const std::ffi::c_void,
+        buffer: *const u8,
+        buf_len: isize,
+        is_directory: u8,
+    ) -> *const std::ffi::c_void;
+    fn CFRelease(cf: *const std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreText", kind = "framework")]
+unsafe extern "C" {
+    fn CTFontManagerRegisterFontsForURL(
+        font_url: *const std::ffi::c_void,
+        scope: u32,
+        error: *mut *const std::ffi::c_void,
+    ) -> bool;
+}
+
+#[cfg(target_os = "macos")]
+fn register_coretext_font_file(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    const K_CT_FONT_MANAGER_SCOPE_PROCESS: u32 = 1;
+    unsafe {
+        let url = CFURLCreateFromFileSystemRepresentation(
+            std::ptr::null(),
+            bytes.as_ptr(),
+            bytes.len() as isize,
+            0,
+        );
+        if url.is_null() {
+            return false;
+        }
+        let mut err: *const std::ffi::c_void = std::ptr::null();
+        let ok = CTFontManagerRegisterFontsForURL(url, K_CT_FONT_MANAGER_SCOPE_PROCESS, &mut err);
+        if !err.is_null() {
+            CFRelease(err);
+        }
+        CFRelease(url);
+        ok
+    }
+}
+
+/// Registers the bundled Ghostty-matched JetBrains Mono variable fonts (SIL OFL 1.1) so
+/// every weight axis (Regular 400 / Medium 500 / SemiBold 600 / Bold 700 + Italic) resolves
+/// cleanly in both `Hive.app` bundles and raw `cargo run` builds.
+fn register_embedded_fonts(cx: &mut App, hive_home: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let bundled_fonts_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|p| p.join("../Resources/Fonts")));
+        let fonts = [
+            ("JetBrainsMono-Variable.ttf", EMBEDDED_JETBRAINS_MONO_REGULAR),
+            ("JetBrainsMono-Italic-Variable.ttf", EMBEDDED_JETBRAINS_MONO_ITALIC),
+        ];
+        let mut coretext_ready = true;
+        for (filename, data) in fonts {
+            let bundled_path = bundled_fonts_dir.as_ref().map(|d| d.join(filename));
+            let font_path = if let Some(bp) = bundled_path.filter(|p| p.is_file()) {
+                bp
+            } else {
+                let cache_dir = hive_home.join("fonts");
+                let _ = std::fs::create_dir_all(&cache_dir);
+                let target = cache_dir.join(filename);
+                let needs_write = std::fs::metadata(&target)
+                    .map(|m| m.len() != data.len() as u64)
+                    .unwrap_or(true);
+                if needs_write {
+                    let _ = std::fs::write(&target, data);
+                }
+                target
+            };
+            if font_path.is_file() {
+                // Note: if Info.plist `ATSApplicationFontsPath` already registered the font,
+                // `CTFontManagerRegisterFontsForURL` returns false with AlreadyRegistered;
+                // the font is already active in CoreText's process scope either way.
+                let _ = register_coretext_font_file(&font_path);
+            } else {
+                coretext_ready = false;
+            }
+        }
+        // On macOS, avoid inserting variable TTFs into GPUI's `memory_source` when CoreText
+        // URL registration succeeded, because `memory_source` only exposes one default static
+        // face per CGFont and would shadow CoreText's full variable weight axis.
+        if !coretext_ready {
+            let _ = cx.text_system().add_fonts(vec![
+                std::borrow::Cow::Borrowed(EMBEDDED_JETBRAINS_MONO_REGULAR),
+                std::borrow::Cow::Borrowed(EMBEDDED_JETBRAINS_MONO_ITALIC),
+            ]);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = hive_home;
+        let _ = cx.text_system().add_fonts(vec![
+            std::borrow::Cow::Borrowed(EMBEDDED_JETBRAINS_MONO_REGULAR),
+            std::borrow::Cow::Borrowed(EMBEDDED_JETBRAINS_MONO_ITALIC),
+        ]);
+    }
+}
+
 fn main() {
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Warn);
@@ -528,9 +643,10 @@ fn main() {
     let cli = parse_cli_args();
     let hive_home = resolve_hive_home(cli.hive_home.as_deref());
     install_panic_hook(&hive_home);
-    let daemon = DaemonClient::new(hive_home);
+    let daemon = DaemonClient::new(hive_home.clone());
 
     application().run(move |cx: &mut App| {
+        register_embedded_fonts(cx, &hive_home);
         register_keybindings_and_menus(cx, daemon.clone());
 
         let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);

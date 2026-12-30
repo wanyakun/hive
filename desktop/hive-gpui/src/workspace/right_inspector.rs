@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::{
     ClipboardItem, Context, CursorStyle, Focusable, FontWeight, IntoElement, MouseButton,
@@ -3443,12 +3446,12 @@ impl WorkspaceApp {
                 .child(list_box)
         });
 
-        // Collapsible compact PLAN & Write-Lock Card
+        // Collapsible compact PLAN & Write-Lock Card (read-first summary; click Edit for inputs)
         let plan_section = if self.plan_card_collapsed {
             let summary = if !plan.goal_title.trim().is_empty() {
                 plan.goal_title.clone()
             } else {
-                "点击展开编辑全局 PLAN 与调拨写锁".to_string()
+                "点击展开查看全局 PLAN、写锁与 DAG 线程".to_string()
             };
             div()
                 .id("bp-plan-collapsed-bar")
@@ -3486,13 +3489,20 @@ impl WorkspaceApp {
                         .child("展开"),
                 )
         } else {
+            let plan_editing = self.board_plan_editing;
+            let dag_expanded = self.board_dag_expanded || self.plan_add_thread_open;
             let mut card = div()
                 .id("bp-plan-expanded-card")
                 .flex()
                 .flex_col()
                 .gap_1p5()
-                .p_2()
-                .max_h(px(if self.plan_add_thread_open { 400.0 } else { 290.0 }))
+                .px_2p5()
+                .py_2()
+                .max_h(px(if dag_expanded || plan_editing {
+                    380.0
+                } else {
+                    210.0
+                }))
                 .overflow_y_scroll()
                 .bg(p.bg_elevated)
                 .border_b_1()
@@ -3502,69 +3512,169 @@ impl WorkspaceApp {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(
-                            div()
-                                .text_size(crate::theme::ui_px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_secondary)
-                                .child("全局计划 (GoalTitle / GoalLine)"),
-                        )
-                        .child(
-                            div()
-                                .id("bp-collapse-plan-btn")
-                                .px_1p5()
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .cursor(CursorStyle::PointingHand)
-                                .text_size(crate::theme::ui_px(10.0))
-                                .text_color(p.text_muted)
-                                .hover(move |s| s.bg(p.bg_hover).text_color(p.text_primary))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|app, _, _, cx| {
-                                        app.plan_card_collapsed = true;
-                                        cx.notify();
-                                    }),
-                                )
-                                .child("收起 ▴"),
-                        ),
-                )
-                .child(self.plan_title_input.clone())
-                .child(self.plan_line_input.clone())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
                         .gap_1()
                         .child(
                             div()
-                                .text_size(crate::theme::ui_px(10.0))
-                                .text_color(p.text_muted)
-                                .child(format!("写锁持有人: @{lock_owner}")),
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_size(crate::theme::ui_px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_secondary)
+                                .child(ui_icon(UiIcon::ClipboardList, 12.0, p.accent))
+                                .child("全局计划"),
                         )
                         .child(
                             div()
-                                .id("btn-save-plan")
-                                .px_2()
-                                .py(px(3.0))
-                                .rounded(px(5.0))
-                                .bg(p.accent)
-                                .text_color(p.bg_canvas)
-                                .text_size(crate::theme::ui_px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .cursor(CursorStyle::PointingHand)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|app, _, _, cx| {
-                                        app.save_plan_changes(cx);
-                                    }),
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("bp-toggle-plan-edit")
+                                        .px_1p5()
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .bg(if plan_editing {
+                                            p.accent_bg
+                                        } else {
+                                            p.bg_sidebar
+                                        })
+                                        .border_1()
+                                        .border_color(if plan_editing {
+                                            p.accent
+                                        } else {
+                                            p.border
+                                        })
+                                        .text_size(crate::theme::ui_px(9.5))
+                                        .text_color(if plan_editing {
+                                            p.accent
+                                        } else {
+                                            p.text_secondary
+                                        })
+                                        .hover(move |s| {
+                                            s.bg(p.bg_hover).text_color(p.text_primary)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|app, _, _, cx| {
+                                                app.board_plan_editing = !app.board_plan_editing;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(if plan_editing { "取消编辑" } else { "编辑" }),
                                 )
-                                .child("保存 PLAN"),
+                                .child(
+                                    div()
+                                        .id("bp-collapse-plan-btn")
+                                        .px_1p5()
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .text_size(crate::theme::ui_px(9.5))
+                                        .text_color(p.text_muted)
+                                        .hover(move |s| {
+                                            s.bg(p.bg_hover).text_color(p.text_primary)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|app, _, _, cx| {
+                                                app.plan_card_collapsed = true;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("收起 ▴"),
+                                ),
                         ),
                 );
 
-            // Multi-repo target sub-repo selector + one-click write-lock transfer chips
+            if plan_editing {
+                card = card
+                    .child(self.plan_title_input.clone())
+                    .child(self.plan_line_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("btn-cancel-plan")
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(p.bg_sidebar)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .text_color(p.text_secondary)
+                                    .text_size(crate::theme::ui_px(10.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|app, _, _, cx| {
+                                            app.board_plan_editing = false;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-save-plan")
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(p.accent)
+                                    .text_color(p.bg_canvas)
+                                    .text_size(crate::theme::ui_px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|app, _, _, cx| {
+                                            app.save_plan_changes(cx);
+                                        }),
+                                    )
+                                    .child("保存 PLAN"),
+                            ),
+                    );
+            } else {
+                let goal_title = plan.goal_title.trim().to_string();
+                let goal_line = plan.goal_line.trim().to_string();
+                if goal_title.is_empty() && goal_line.is_empty() {
+                    card = card.child(
+                        div()
+                            .text_size(crate::theme::ui_px(11.0))
+                            .text_color(p.text_muted)
+                            .child("暂未设置全局目标标题，点击右上角「编辑」填写"),
+                    );
+                } else {
+                    if !goal_title.is_empty() {
+                        card = card.child(
+                            div()
+                                .text_size(crate::theme::ui_px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .line_height(px(18.0))
+                                .text_color(p.text_primary)
+                                .child(goal_title),
+                        );
+                    }
+                    if !goal_line.is_empty() {
+                        card = card.child(
+                            div()
+                                .text_size(crate::theme::ui_px(11.0))
+                                .line_height(px(17.0))
+                                .text_color(p.text_secondary)
+                                .child(goal_line),
+                        );
+                    }
+                }
+            }
+
+            // Multi-repo target sub-repo selector + single-row compact write-lock transfer chips
             if !active_members.is_empty() {
                 let mut lock_sec = div()
                     .flex()
@@ -3616,9 +3726,9 @@ impl WorkspaceApp {
                 }
 
                 let lock_label = if has_multi_leases {
-                    format!("调拨 [{selected_lease_short}] 写锁:")
+                    format!("写锁 [{selected_lease_short}]:")
                 } else {
-                    "调拨写锁:".to_string()
+                    "写锁:".to_string()
                 };
                 let mut lock_row = div()
                     .flex()
@@ -3713,9 +3823,14 @@ impl WorkspaceApp {
                 card = card.child(tasks_box);
             }
 
-            // PLAN DAG threads list + one-click complete (`✓`) + collapsible "+ 添加 DAG 线程" form
+            // Collapsible PLAN DAG threads accordion + "+ 添加线程" form
             {
                 let thread_count = plan.threads.len();
+                let done_count = plan
+                    .threads
+                    .iter()
+                    .filter(|t| t.status.trim().eq_ignore_ascii_case("done"))
+                    .count();
                 let add_open = self.plan_add_thread_open;
                 let mut th_box = div()
                     .flex()
@@ -3732,10 +3847,48 @@ impl WorkspaceApp {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(crate::theme::ui_px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_secondary)
-                                    .child(format!("DAG 线程 ({thread_count})")),
+                                    .id("bp-toggle-dag-accordion")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .rounded(px(4.0))
+                                    .px_1()
+                                    .py(px(1.0))
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|app, _, _, cx| {
+                                            app.board_dag_expanded = !app.board_dag_expanded;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(crate::theme::ui_px(9.5))
+                                            .text_color(p.text_muted)
+                                            .child(if dag_expanded { "▾" } else { "▸" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(crate::theme::ui_px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_secondary)
+                                            .child(format!("DAG 线程 ({done_count}/{thread_count})")),
+                                    )
+                                    .when(thread_count > 0 && done_count == thread_count, |r| {
+                                        r.child(
+                                            div()
+                                                .px_1()
+                                                .py(px(0.5))
+                                                .rounded(px(3.0))
+                                                .bg(p.success_bg)
+                                                .text_size(crate::theme::ui_px(8.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.success)
+                                                .child("全部完成"),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -3754,18 +3907,22 @@ impl WorkspaceApp {
                                         MouseButton::Left,
                                         cx.listener(|app, _, _, cx| {
                                             app.plan_add_thread_open = !app.plan_add_thread_open;
+                                            if app.plan_add_thread_open {
+                                                app.board_dag_expanded = true;
+                                            }
                                             cx.notify();
                                         }),
                                     )
                                     .child(if add_open {
                                         "收起表单"
                                     } else {
-                                        "+ 添加 DAG 线程"
+                                        "+ 添加线程"
                                     }),
                             ),
                     );
 
-                for (th_idx, th) in plan.threads.into_iter().enumerate() {
+                if dag_expanded {
+                    for (th_idx, th) in plan.threads.into_iter().enumerate() {
                     let st_lower = th.status.trim().to_ascii_lowercase();
                     let can_complete =
                         !th.id.trim().is_empty() && matches!(st_lower.as_str(), "pending" | "in_progress" | "");
@@ -3946,6 +4103,7 @@ impl WorkspaceApp {
                     }
                     th_box = th_box.child(th_item);
                 }
+                }
 
                 if add_open {
                     let mut owner_chips = div().flex().flex_wrap().items_center().gap(px(3.0));
@@ -4102,14 +4260,83 @@ impl WorkspaceApp {
             );
         } else {
             for (p_idx, post) in self.board_posts.iter().rev().take(150).enumerate() {
-                let badge_color = match post.post_type.as_str() {
-                    "HUMAN_STEER" => p.accent,
-                    "BLOCKER" | "CHANGES_REQUESTED" | "SYSTEM_ALERT" => p.danger,
-                    "REVIEW" if post.verdict.eq_ignore_ascii_case("CHANGES_REQUESTED") => p.danger,
-                    "APPROVAL" | "PATCH" => p.success,
-                    "PROGRESS" => p.text_muted,
-                    _ => p.info,
+                let (type_label, badge_bg, badge_color) = match post.post_type.as_str() {
+                    "HUMAN_STEER" => ("指令", p.accent_bg, p.accent),
+                    "BLOCKER" => ("阻塞", p.danger_bg, p.danger),
+                    "CHANGES_REQUESTED" => ("退回修改", p.danger_bg, p.danger),
+                    "SYSTEM_ALERT" => ("告警", p.danger_bg, p.danger),
+                    "REVIEW" if post.verdict.eq_ignore_ascii_case("CHANGES_REQUESTED") => {
+                        ("评审退回", p.danger_bg, p.danger)
+                    }
+                    "REVIEW" => ("评审", p.info_bg, p.info),
+                    "APPROVAL" => ("通过", p.success_bg, p.success),
+                    "PATCH" => ("补丁", p.success_bg, p.success),
+                    "PROGRESS" => ("进展", p.bg_sidebar, p.text_muted),
+                    "QUESTION" => ("提问", p.warning_bg, p.warning),
+                    "DECISION" => ("决策", p.accent_bg, p.accent),
+                    other => (other, p.info_bg, p.info),
                 };
+                let post_copy_payload = if post.title.trim().is_empty() {
+                    post.body.clone()
+                } else if post.body.trim().is_empty() {
+                    post.title.clone()
+                } else {
+                    format!("{}\n\n{}", post.title.trim(), post.body)
+                };
+                let post_seq_copy = post.seq;
+                let post_seq_fold = post.seq;
+                let code_bg_inline = if p.is_dark { p.bg_canvas } else { p.bg_sidebar };
+                let code_fg_inline = if p.is_dark { p.info } else { p.accent };
+
+                // Cached O(1) native Markdown parsing for post.body
+                let parsed_blocks: Option<Arc<Vec<crate::fs_browser::MarkdownBlock>>> =
+                    if post.body.trim().is_empty() {
+                        None
+                    } else {
+                        let mut hasher = DefaultHasher::new();
+                        post.body.hash(&mut hasher);
+                        let body_hash = hasher.finish();
+                        let cached_opt = {
+                            let cache = self.board_md_cache.borrow();
+                            cache.get(&post.seq).and_then(|(tid, h, blocks)| {
+                                (*tid == p.id && *h == body_hash).then(|| blocks.clone())
+                            })
+                        };
+                        if let Some(blocks) = cached_opt {
+                            Some(blocks)
+                        } else {
+                            let parsed = Arc::new(crate::fs_browser::parse_markdown_blocks(
+                                &post.body, &p,
+                            ));
+                            self.board_md_cache
+                                .borrow_mut()
+                                .insert(post.seq, (p.id, body_hash, parsed.clone()));
+                            Some(parsed)
+                        }
+                    };
+                let total_blocks = parsed_blocks.as_ref().map(|b| b.len()).unwrap_or(0);
+                let is_long_post = total_blocks > 10 || post.body.chars().count() > 900;
+                let is_post_expanded = if !is_long_post {
+                    true
+                } else if p_idx < 3 {
+                    !self.board_collapsed_posts.contains(&post.seq)
+                } else {
+                    self.board_expanded_posts.contains(&post.seq)
+                };
+                let body_md_view = parsed_blocks.as_ref().map(|blocks| {
+                    let preview_len = if is_post_expanded {
+                        blocks.len()
+                    } else {
+                        blocks.len().min(5)
+                    };
+                    crate::workspace::center_stage::render_compact_markdown_blocks(
+                        &blocks[..preview_len],
+                        &format!("bp-md-{}", post.seq),
+                        &p,
+                        post.silent,
+                        cx,
+                    )
+                });
                 let mentions_str = if post.mentions.is_empty() {
                     String::new()
                 } else {
@@ -4484,14 +4711,16 @@ impl WorkspaceApp {
                                         )
                                         .child(
                                             div()
-                                                .px_1()
+                                                .id(("board-post-type", p_idx))
+                                                .px_1p5()
                                                 .py(px(1.0))
-                                                .rounded(px(3.0))
-                                                .bg(p.bg_sidebar)
+                                                .rounded(px(4.0))
+                                                .bg(badge_bg)
                                                 .text_size(crate::theme::ui_px(9.0))
-                                                .font_weight(FontWeight::MEDIUM)
+                                                .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(badge_color)
-                                                .child(post.post_type.clone()),
+                                                .tooltip(ui_tooltip(post.post_type.clone(), "", p))
+                                                .child(type_label.to_string()),
                                         )
                                         .when(post.silent, |row| {
                                             row.child(
@@ -4531,10 +4760,45 @@ impl WorkspaceApp {
                                 )
                                 .child(
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
                                         .flex_shrink_0()
-                                        .text_size(crate::theme::ui_px(9.5))
-                                        .text_color(p.text_muted)
-                                        .child(format_relative_ts(post.created_at)),
+                                        .child(
+                                            div()
+                                                .text_size(crate::theme::ui_px(9.5))
+                                                .text_color(p.text_muted)
+                                                .child(format_relative_ts(post.created_at)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("bp-copy-post", p_idx))
+                                                .w(px(18.0))
+                                                .h(px(18.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(4.0))
+                                                .cursor(CursorStyle::PointingHand)
+                                                .tooltip(ui_tooltip("复制整帖 Markdown", "", p))
+                                                .hover(move |s| s.bg(p.bg_hover))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |app, _, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                post_copy_payload.clone(),
+                                                            ),
+                                                        );
+                                                        app.set_toast(
+                                                            format!("已复制 #{post_seq_copy} 内容"),
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(ui_icon(UiIcon::Copy, 11.0, p.text_muted)),
+                                        ),
                                 ),
                         )
                         .when(
@@ -4576,24 +4840,68 @@ impl WorkspaceApp {
                             },
                         )
                         .when(!post.title.is_empty(), |this| {
+                            let parsed_title =
+                                crate::fs_browser::parse_markdown_inline(&post.title);
                             this.child(
                                 div()
-                                    .text_size(crate::theme::ui_px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(crate::theme::ui_px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .line_height(px(18.5))
                                     .text_color(p.text_primary)
-                                    .child(post.title.clone()),
+                                    .child(
+                                        crate::workspace::center_stage::render_md_inline_with_code_bg(
+                                            &parsed_title,
+                                            &format!("bp-title-{}", post.seq),
+                                            &p,
+                                            code_bg_inline,
+                                            code_fg_inline,
+                                        ),
+                                    ),
                             )
                         })
-                        .when(!post.body.is_empty(), |this| {
+                        .when_some(body_md_view, |this, md_el| this.child(md_el))
+                        .when(is_long_post, |this| {
+                            let is_latest_three = p_idx < 3;
                             this.child(
                                 div()
-                                    .text_size(crate::theme::ui_px(11.5))
-                                    .text_color(if post.silent {
-                                        p.text_muted
+                                    .id(("bp-fold-post", p_idx))
+                                    .mt_0p5()
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(p.bg_sidebar)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(crate::theme::ui_px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.accent)
+                                    .hover(move |s| s.bg(p.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            if is_post_expanded {
+                                                if is_latest_three {
+                                                    app.board_collapsed_posts.insert(post_seq_fold);
+                                                } else {
+                                                    app.board_expanded_posts.remove(&post_seq_fold);
+                                                }
+                                            } else if is_latest_three {
+                                                app.board_collapsed_posts.remove(&post_seq_fold);
+                                            } else {
+                                                app.board_expanded_posts.insert(post_seq_fold);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if is_post_expanded {
+                                        "收起长帖 ▴".to_string()
                                     } else {
-                                        p.text_secondary
-                                    })
-                                    .child(post.body.clone()),
+                                        format!("展开全文 (共 {total_blocks} 段 Markdown) ▾")
+                                    }),
                             )
                         })
                         .when_some(decision_card, |this, dec| this.child(dec)),
@@ -4638,7 +4946,11 @@ impl WorkspaceApp {
                             app.toggle_board_mention(&m, cx);
                         }),
                     )
-                    .child(format!("@{mname}")),
+                    .child(if is_selected {
+                        format!("✓ @{mname}")
+                    } else {
+                        format!("@{mname}")
+                    }),
             );
         }
 
@@ -4649,6 +4961,9 @@ impl WorkspaceApp {
         } else {
             Vec::new()
         };
+        let has_advanced_values = !self.post_title_input.read(cx).text().trim().is_empty()
+            || !self.post_lock_input.read(cx).text().trim().is_empty();
+        let show_advanced_fields = self.board_composer_advanced || has_advanced_values;
 
         let composer = div()
             .flex()
@@ -4661,86 +4976,154 @@ impl WorkspaceApp {
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap(px(3.0))
-                    .children(
-                        ["HUMAN_STEER", "PROGRESS", "QUESTION", "DECISION", "REVIEW"]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, kind)| {
-                                let active = cur_type == kind;
-                                let k = kind.to_string();
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(3.0))
+                            .children(
+                                [
+                                    ("HUMAN_STEER", "指令"),
+                                    ("PROGRESS", "进展"),
+                                    ("QUESTION", "提问"),
+                                    ("DECISION", "决策"),
+                                    ("REVIEW", "评审"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (kind, label))| {
+                                    let active = cur_type == kind;
+                                    let k = kind.to_string();
+                                    div()
+                                        .id(("post-type", i))
+                                        .px_1p5()
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .bg(if active { p.accent_bg } else { p.bg_sidebar })
+                                        .border_1()
+                                        .border_color(if active { p.accent } else { p.border })
+                                        .text_color(if active { p.accent } else { p.text_muted })
+                                        .text_size(crate::theme::ui_px(9.5))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .tooltip(ui_tooltip(kind, "", p))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |app, _, _, cx| {
+                                                app.post_type = k.clone();
+                                                app.post_silent =
+                                                    crate::workspace::default_post_silent_for_type(
+                                                        &k,
+                                                    );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(label)
+                                }),
+                            )
+                            .child(
                                 div()
-                                    .id(("post-type", i))
+                                    .id("post-silent-toggle")
                                     .px_1p5()
                                     .py(px(2.0))
                                     .rounded(px(4.0))
                                     .cursor(CursorStyle::PointingHand)
-                                    .bg(if active { p.accent_bg } else { p.bg_sidebar })
-                                    .text_color(if active { p.accent } else { p.text_muted })
-                                    .text_size(crate::theme::ui_px(9.0))
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
+                                    .bg(if self.post_silent {
+                                        p.bg_active
                                     } else {
-                                        FontWeight::NORMAL
+                                        p.bg_sidebar
                                     })
+                                    .border_1()
+                                    .border_color(if self.post_silent {
+                                        p.border_strong
+                                    } else {
+                                        p.border
+                                    })
+                                    .text_size(crate::theme::ui_px(9.5))
+                                    .text_color(if self.post_silent {
+                                        p.text_primary
+                                    } else {
+                                        p.text_muted
+                                    })
+                                    .tooltip(ui_tooltip(
+                                        "静默发送：记录进展但不唤醒任何成员",
+                                        "",
+                                        p,
+                                    ))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |app, _, _, cx| {
-                                            app.post_type = k.clone();
-                                            app.post_silent =
-                                                crate::workspace::default_post_silent_for_type(&k);
+                                        cx.listener(|app, _, _, cx| {
+                                            app.post_silent = !app.post_silent;
                                             cx.notify();
                                         }),
                                     )
-                                    .child(kind)
-                            }),
+                                    .child(if self.post_silent { "✓ 静默" } else { "静默" }),
+                            ),
                     )
                     .child(
                         div()
-                            .id("post-silent-toggle")
+                            .id("bp-composer-adv-toggle")
                             .px_1p5()
                             .py(px(2.0))
                             .rounded(px(4.0))
+                            .flex_shrink_0()
                             .cursor(CursorStyle::PointingHand)
-                            .bg(if self.post_silent {
-                                p.bg_active
+                            .bg(if show_advanced_fields {
+                                p.accent_bg
                             } else {
                                 p.bg_sidebar
                             })
                             .border_1()
-                            .border_color(if self.post_silent {
-                                p.border_strong
+                            .border_color(if show_advanced_fields {
+                                p.accent
                             } else {
                                 p.border
                             })
-                            .text_size(crate::theme::ui_px(9.0))
-                            .text_color(if self.post_silent {
-                                p.text_primary
+                            .text_size(crate::theme::ui_px(9.5))
+                            .text_color(if show_advanced_fields {
+                                p.accent
                             } else {
                                 p.text_muted
                             })
-                            .tooltip(ui_tooltip("静默发送：记录进展但不唤醒任何成员", "", p))
+                            .tooltip(ui_tooltip("展开或收起标题、手动对象与顺带交锁", "", p))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|app, _, _, cx| {
-                                    app.post_silent = !app.post_silent;
+                                    app.board_composer_advanced = !app.board_composer_advanced;
                                     cx.notify();
                                 }),
                             )
-                            .child(if self.post_silent { "✓ 静默" } else { "静默" }),
+                            .child(if show_advanced_fields {
+                                "高级 ▴"
+                            } else {
+                                "高级 ▾"
+                            }),
                     ),
             )
             .when(!active_members.is_empty(), |this| this.child(mention_chips))
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(div().flex_1().min_w_0().child(self.post_mentions_input.clone()))
-                    .child(div().flex_1().min_w_0().child(self.post_lock_input.clone())),
-            )
-            .child(self.post_title_input.clone())
+            .when(show_advanced_fields, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.post_mentions_input.clone()),
+                        )
+                        .child(div().flex_1().min_w_0().child(self.post_lock_input.clone())),
+                )
+                .child(self.post_title_input.clone())
+            })
             .when(show_decision_inputs, |this| {
                 let preview_str = if parsed_preview_opts.is_empty() {
                     String::new()

@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 
 use crate::models::{ProjectGroup, QuickCommand, SavedSessionTabs};
 
+/// Minimum width constraints for workspace panels (no artificial maximum cap; upper bound adapts to window width).
+pub const MIN_LEFT_SIDEBAR_WIDTH: f32 = 200.0;
+pub const MIN_RIGHT_INSPECTOR_WIDTH: f32 = 260.0;
+pub const MIN_CENTER_STAGE_WIDTH: f32 = 320.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeId {
@@ -87,7 +92,7 @@ pub struct ThemePalette {
     pub is_dark: bool,
     /// Main canvas / editor background (Hive Light #ffffff, Hive Dark #282c34 Ghostty default)
     pub bg_canvas: Hsla,
-    /// Left/right sidebar & titlebar background (Hive Light #f5f5f5, Hive Dark #21252b)
+    /// Left/right sidebar & titlebar background (Hive Light #f5f5f5, Hive Dark #171717 Orca default)
     pub bg_sidebar: Hsla,
     /// Elevated cards, popovers, inputs
     pub bg_elevated: Hsla,
@@ -95,7 +100,7 @@ pub struct ThemePalette {
     pub bg_hover: Hsla,
     /// Active selection row / tab
     pub bg_active: Hsla,
-    /// 1px hairline border (Hive Light #e5e5e5, Hive Dark #353b45)
+    /// 1px hairline border (Hive Light #e5e5e5, Hive Dark #ffffff14)
     pub border: Hsla,
     /// Stronger border for focused inputs / active panels
     pub border_strong: Hsla,
@@ -212,15 +217,15 @@ impl ThemePalette {
                 id: ThemeId::HiveDark,
                 is_dark: true,
                 bg_canvas: hex(0x282c34),
-                bg_sidebar: hex(0x21252b),
-                bg_elevated: hex(0x2f343f),
-                bg_hover: hex(0x323842),
-                bg_active: hex(0x3a404c),
-                border: hex(0x353b45),
-                border_strong: hex(0x4b5363),
-                text_primary: hex(0xf0f3f6),
+                bg_sidebar: hex(0x171717),
+                bg_elevated: hex(0x1f1f23),
+                bg_hover: hex(0x262626),
+                bg_active: hex(0x353535),
+                border: hex_a(0xffffff14),
+                border_strong: hex_a(0xffffff26),
+                text_primary: hex(0xf0f0f0),
                 text_secondary: hex(0xc5c8c6),
-                text_muted: hex(0x8b929e),
+                text_muted: hex(0xacacac),
                 accent: hex(0x61afef),
                 accent_bg: hex_a(0x61afef26),
                 success: hex(0x98c379),
@@ -704,6 +709,8 @@ pub struct DesktopPrefs {
     pub typography_policy_v2: bool,
     #[serde(default)]
     pub typography_policy_v3: bool,
+    #[serde(default)]
+    pub typography_policy_v4: bool,
     #[serde(default = "default_idle_terminal_sleep_mins")]
     pub idle_terminal_sleep_mins: u32,
     #[serde(default)]
@@ -757,11 +764,11 @@ fn default_terminal_font_size() -> f32 {
 }
 
 fn default_terminal_font_family() -> String {
-    "Menlo".to_string()
+    "JetBrains Mono".to_string()
 }
 
 fn default_terminal_font_weight() -> u16 {
-    500
+    400
 }
 
 fn default_terminal_line_height() -> f32 {
@@ -834,6 +841,7 @@ impl Default for DesktopPrefs {
             ui_font_size: default_ui_font_size(),
             typography_policy_v2: true,
             typography_policy_v3: true,
+            typography_policy_v4: true,
             idle_terminal_sleep_mins: default_idle_terminal_sleep_mins(),
             idle_sleep_policy_v2: true,
             project_groups: Vec::new(),
@@ -866,8 +874,8 @@ impl DesktopPrefs {
             return Self::default();
         };
         let mut prefs: Self = serde_json::from_str(&raw).unwrap_or_default();
-        prefs.left_width = prefs.left_width.clamp(220.0, 420.0);
-        prefs.right_width = prefs.right_width.clamp(220.0, 520.0);
+        prefs.left_width = prefs.left_width.clamp(MIN_LEFT_SIDEBAR_WIDTH, 4096.0);
+        prefs.right_width = prefs.right_width.clamp(MIN_RIGHT_INSPECTOR_WIDTH, 4096.0);
         prefs.terminal_font_size = prefs.terminal_font_size.clamp(10.0, 24.0);
         prefs.ui_font_size = prefs.ui_font_size.clamp(12.0, 18.0);
         prefs.terminal_font_weight = match prefs.terminal_font_weight {
@@ -903,12 +911,25 @@ impl DesktopPrefs {
             migrated = true;
         }
         // Migrate non-public macOS "SF Mono" (which CoreText silently falls back to proportional
-        // Helvetica) back to true built-in monospace "Menlo" while preserving 14px scale.
+        // Helvetica) back to bundled monospace "JetBrains Mono" while preserving 14px scale.
         if !prefs.typography_policy_v3 {
             if prefs.terminal_font_family.trim().eq_ignore_ascii_case("SF Mono") {
                 prefs.terminal_font_family = default_terminal_font_family();
             }
             prefs.typography_policy_v3 = true;
+            migrated = true;
+        }
+        // Migrate untouched legacy Menlo + 500 Medium defaults to Ghostty-matched JetBrains Mono
+        // Regular (400) so terminal text is crisp instead of overly thick, while preserving any
+        // explicitly customized font family or weight.
+        if !prefs.typography_policy_v4 {
+            if prefs.terminal_font_family.trim().eq_ignore_ascii_case("Menlo") {
+                prefs.terminal_font_family = default_terminal_font_family();
+            }
+            if prefs.terminal_font_weight == 500 {
+                prefs.terminal_font_weight = default_terminal_font_weight();
+            }
+            prefs.typography_policy_v4 = true;
             migrated = true;
         }
         if migrated {
@@ -953,7 +974,7 @@ mod tests {
         assert_eq!(dark.id, ThemeId::HiveDark);
         assert!(dark.is_dark);
         assert_eq!(dark.bg_canvas, hex(0x282c34));
-        assert_eq!(dark.bg_sidebar, hex(0x21252b));
+        assert_eq!(dark.bg_sidebar, hex(0x171717));
         assert_eq!(dark.term_bg, hex(0x282c34));
         assert_eq!(dark.term_fg, hex(0xffffff));
 
@@ -981,6 +1002,7 @@ mod tests {
         let mut prefs = DesktopPrefs::default();
         prefs.theme = ThemeId::TokyoNight;
         prefs.left_width = 300.0;
+        prefs.right_width = 860.0;
         prefs.right_collapsed = true;
         prefs.pinned_projects.push("/tmp/my-repo".into());
         prefs.save(tmp.path());
@@ -988,6 +1010,7 @@ mod tests {
         let loaded = DesktopPrefs::load(tmp.path());
         assert_eq!(loaded.theme, ThemeId::TokyoNight);
         assert_eq!(loaded.left_width, 300.0);
+        assert_eq!(loaded.right_width, 860.0);
         assert!(loaded.right_collapsed);
         assert_eq!(loaded.pinned_projects, vec!["/tmp/my-repo".to_string()]);
 
@@ -1073,11 +1096,32 @@ mod tests {
         .unwrap();
         let loaded = DesktopPrefs::load(tmp.path());
         assert_eq!(loaded.terminal_font_size, 14.0);
-        assert_eq!(loaded.terminal_font_family, "Menlo");
-        assert_eq!(loaded.terminal_font_weight, 500);
+        assert_eq!(loaded.terminal_font_family, "JetBrains Mono");
+        assert_eq!(loaded.terminal_font_weight, 400);
         assert_eq!(loaded.ui_font_size, 14.0);
         assert!(loaded.typography_policy_v2);
         assert!(loaded.typography_policy_v3);
+        assert!(loaded.typography_policy_v4);
+
+        // Legacy untouched Menlo + 500 Medium migrates to JetBrains Mono + 400 Regular.
+        std::fs::write(
+            &path,
+            r#"{"theme_id":"hive-dark","terminal_font_size":14.0,"terminal_font_family":"Menlo","terminal_font_weight":500,"typography_policy_v2":true,"typography_policy_v3":true}"#,
+        )
+        .unwrap();
+        let migrated_v4 = DesktopPrefs::load(tmp.path());
+        assert_eq!(migrated_v4.terminal_font_family, "JetBrains Mono");
+        assert_eq!(migrated_v4.terminal_font_weight, 400);
+        assert!(migrated_v4.typography_policy_v4);
+
+        // Explicitly customized font & weight are preserved after v4 migration.
+        let mut custom = migrated_v4;
+        custom.terminal_font_family = "Monaco".to_string();
+        custom.terminal_font_weight = 600;
+        custom.save(tmp.path());
+        let reloaded = DesktopPrefs::load(tmp.path());
+        assert_eq!(reloaded.terminal_font_family, "Monaco");
+        assert_eq!(reloaded.terminal_font_weight, 600);
 
         // Verify proportional UI scaling at default 14px and custom 16px
         set_active_ui_font_size(14.0);
