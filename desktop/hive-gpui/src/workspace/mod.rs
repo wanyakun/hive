@@ -7841,15 +7841,11 @@ impl WorkspaceApp {
                                         }
                                     }
                                     let work_dir = mem.effective_work_dir(&sess_meta.repo_root);
-                                    let bridge_cfg = if !mem.is_coord() || sess_meta.is_solo() {
-                                        Some((
-                                            self.daemon.clone(),
-                                            sess_meta.id.clone(),
-                                            mem.name.clone(),
-                                        ))
-                                    } else {
-                                        None
-                                    };
+                                    let bridge_cfg = Some((
+                                        self.daemon.clone(),
+                                        sess_meta.id.clone(),
+                                        mem.name.clone(),
+                                    ));
                                     let reattached = pty_id
                                         .as_deref()
                                         .map(str::trim)
@@ -7900,13 +7896,21 @@ impl WorkspaceApp {
                                         let tv = self.create_terminal_view(sess, cx);
                                         self.touch_tab_activity(id);
                                         restored_tv = Some(tv);
-                                    } else if let Ok(sess) = TerminalSession::spawn_agent_cli(
-                                        &self.daemon,
-                                        &sess_meta,
-                                        &mem,
-                                        100,
-                                        30,
-                                    ) {
+                                    } else if let Ok(sess) = {
+                                        let team_members: Vec<Member> = self
+                                            .session_status
+                                            .as_ref()
+                                            .map(|st| st.members.clone())
+                                            .unwrap_or_default();
+                                        TerminalSession::spawn_agent_cli(
+                                            &self.daemon,
+                                            &sess_meta,
+                                            &mem,
+                                            &team_members,
+                                            100,
+                                            30,
+                                        )
+                                    } {
                                         if let Some(pid) = sess.pty_id() {
                                             self.tab_pty_ids.insert(id, pid.to_string());
                                             needs_persist_after_restore = true;
@@ -8374,7 +8378,14 @@ impl WorkspaceApp {
             return;
         };
 
-        match TerminalSession::spawn_agent_cli(&self.daemon, &st.session, &member, 100, 30) {
+        match TerminalSession::spawn_agent_cli(
+            &self.daemon,
+            &st.session,
+            &member,
+            &st.members,
+            100,
+            30,
+        ) {
             Ok(sess) => {
                 self.attach_spawned_agent_terminal(&key, member_name, sess, true, window, cx);
                 self.set_toast(
@@ -8501,6 +8512,7 @@ impl WorkspaceApp {
                                 &app.daemon,
                                 &fresh_st.session,
                                 &fresh_member,
+                                &fresh_st.members,
                                 100,
                                 30,
                             ) {

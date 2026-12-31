@@ -744,7 +744,7 @@ func renderL0AtlasMarkdown(projectRoot string, units []scannedAtlasUnit) string 
 
 	sb.WriteString("\n## 多仓 / 多目录高效协作准则\n")
 	sb.WriteString("- **先路由再读码**：先依据上方拓扑表定位相关模块，直接使用已标注的测试脚本与虚拟环境路径（如 `.venv/bin/pytest`、`bash scripts/...`），按需查阅目标子目录的 `AGENTS.md` / `CLAUDE.md`，避免盲扫无关仓库与环境。\n")
-	sb.WriteString("- **反温水煮青蛙熔断**：凡检索跨入 `>= 2` 个子仓库/目录、需对比 `> 3` 条 `git log -p / diff` 或累计读超 `8` 个文件仍未闭合，立刻停止主上下文串行追查，改用并行只读探针扇出（规划/定位期优先宿主原生 `invoke_subagent(research)`；隔离测试/异构审校/分片改码使用 `hive_worker_spawn(..., lifecycle=\"ephemeral\", wait=true)` 同步获取汇总报告并自动退役）。\n")
+	sb.WriteString("- **反温水煮青蛙熔断与团队成员优先**：凡检索跨入 `>= 2` 个子仓库/目录、需对比 `> 3` 条 `git log -p / diff` 或累计读超 `8` 个文件仍未闭合，立刻停止主上下文串行追查。在多智能体 Team 模式下若会话已配备 `@scout` / `@builder` / `@verifier` 等常驻团队成员，**必须优先通过 `hive_post(type=\"BRIEF\", mentions=[...])` 将探路、实现与验收派发给现有常驻成员**；仅在 Solo 模式或现有常驻成员不足以覆盖多路并发分片时，使用 `hive_worker_spawn(..., lifecycle=\"ephemeral\", wait=true)` 补充临时探针或分片 Worker。\n")
 	sb.WriteString("- **隔离与收敛**：跨目录并行写入可按子仓（`primary_repo`）或普通子文件夹（`scoped_dir`）分片；当前任务因果链闭环后即收敛汇报，大规模外围普查或长历史考古先通过决策卡请示人类确认。\n")
 	return sb.String()
 }

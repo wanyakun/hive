@@ -93,3 +93,31 @@ func TestEnsureEnrichedProcessPathPopulatesNonEmptyPath(t *testing.T) {
 		t.Fatalf("expected process PATH to retain /usr/bin, got %q", os.Getenv("PATH"))
 	}
 }
+
+func TestExtractMarkedLoginEnvExtractsPathAndAllowedProxiesOnly(t *testing.T) {
+	raw := "banner line\n__HIVE_PATH_START__/opt/homebrew/bin:/usr/bin__HIVE_PATH_END__" +
+		"__HIVE_PROXY_START__\n" +
+		"HTTP_PROXY=http://127.0.0.1:7890\n" +
+		"HTTPS_PROXY=http://127.0.0.1:7890\n" +
+		"ALL_PROXY=socks5://127.0.0.1:7890\n" +
+		"NO_PROXY=localhost,127.0.0.1\n" +
+		"http_proxy=\n" +
+		"SECRET_TOKEN=must-not-be-captured\n" +
+		"__HIVE_PROXY_END__\n"
+	pathVal, proxies, ok := ExtractMarkedLoginEnv(raw)
+	if !ok {
+		t.Fatal("expected ExtractMarkedLoginEnv to succeed")
+	}
+	if pathVal != "/opt/homebrew/bin:/usr/bin" {
+		t.Fatalf("unexpected pathVal: %q", pathVal)
+	}
+	if proxies["HTTPS_PROXY"] != "http://127.0.0.1:7890" || proxies["ALL_PROXY"] != "socks5://127.0.0.1:7890" {
+		t.Fatalf("unexpected proxies: %+v", proxies)
+	}
+	if _, leaked := proxies["SECRET_TOKEN"]; leaked {
+		t.Fatalf("unexpected non-proxy var captured: %+v", proxies)
+	}
+	if _, empty := proxies["http_proxy"]; empty {
+		t.Fatalf("expected empty proxy value to be omitted: %+v", proxies)
+	}
+}

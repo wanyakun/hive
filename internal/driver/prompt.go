@@ -427,36 +427,61 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 
 // BuildCoordBootstrapPrompt builds the concise initial check-in prompt passed to native interactive `agy` / `codex` @coord.
 func BuildCoordBootstrapPrompt(sess store.Session, coord store.Member) string {
+	return BuildCoordBootstrapPromptWithMembers(sess, coord, nil)
+}
+
+// BuildCoordBootstrapPromptWithMembers builds the Team @coord bootstrap prompt including the
+// active persistent team roster so @coord delegates exploration/implementation/verification to
+// existing team members via `hive_post(type="BRIEF", mentions=[...])` instead of coding directly
+// or spawning redundant ephemeral workers.
+func BuildCoordBootstrapPromptWithMembers(sess store.Session, coord store.Member, members []store.Member) string {
 	var sb strings.Builder
 	gov := strings.ToLower(strings.TrimSpace(sess.Governance))
 	if gov == "" {
 		gov = "cooperative"
 	}
 	if gov == "adversarial" {
-		fmt.Fprintf(&sb, "你是当前 Hive Session `%s` (%s) 的总协调官 `@coord`（红蓝对抗治理模式：仅统筹规划、按需派单与写锁调拨，严禁直接持写锁改业务代码）。\n\n",
+		fmt.Fprintf(&sb, "你是当前 Hive Session `%s` (%s) 的总协调官 `@coord`（红蓝对抗治理模式：仅统筹规划、按需派单与写锁调拨，严禁亲自修改业务代码）。\n\n",
 			sess.ID, sess.Name)
 	} else {
-		fmt.Fprintf(&sb, "你是当前 Hive Session `%s` (%s) 的总协调官 `@coord`（治理模式：`%s` · 协同分治与 Task DAG 推进，无强制红蓝乒乓）。\n\n",
+		fmt.Fprintf(&sb, "你是当前 Hive Session `%s` (%s) 的总协调官 `@coord`（治理模式：`%s` · 多智能体协同分治；你是只读协调官，严禁亲自修改业务源码或越过团队成员包办实现）。\n\n",
 			sess.ID, sess.Name, gov)
 	}
-	sb.WriteString("请先静默完成 1 步签到，然后仅用 1-2 句简短简体中文向用户确认就位并等待指令：\n")
+
+	var roster []string
+	for _, m := range members {
+		if m.Name == "" || m.Name == "coord" || m.Role == "coordinator" {
+			continue
+		}
+		if m.State == "killed" || m.State == "retired" || m.IsEphemeral() {
+			continue
+		}
+		roster = append(roster, fmt.Sprintf("@%s (%s · %s · %s)", m.Name, m.Role, m.Driver, m.WorkspaceMode))
+	}
+
+	sb.WriteString("请先静默完成签到，然后仅用 1-2 句简短简体中文向用户确认团队就位并等待指令：\n")
 	if coord.Driver == "agy" {
 		if coord.CheckinToken != "" {
-			fmt.Fprintf(&sb, "1. 调用 `hive_checkin`：参数 `session_id=\"%s\"`, `agent=\"coord\"`, `checkin_token=\"%s\"`, `native_session_id=\"<你系统上下文 user_information 中的 Conversation ID>\"`（务必原样填入 Conversation ID 以便后续断线续接）。\n",
-				sess.ID, coord.CheckinToken)
+			fmt.Fprintf(&sb, "1. 调用 `hive_checkin`：参数 `session_id=\"%s\"`, `agent=\"coord\"`, `checkin_token=\"%s\"`, `native_session_id=\"<你系统上下文 user_information 中的 Conversation ID>\"`（务必原样填入 Conversation ID 以便后续断线续接），再调用 `hive_status(session_id=\"%s\")` 查看当前团队成员名单与写锁状态。\n",
+				sess.ID, coord.CheckinToken, sess.ID)
 		} else {
-			fmt.Fprintf(&sb, "1. 调用 `hive_checkin`：参数 `session_id=\"%s\"`, `agent=\"coord\"`, `checkin_token=\"\"`, `native_session_id=\"<你系统上下文 user_information 中的 Conversation ID>\"`。\n",
-				sess.ID)
+			fmt.Fprintf(&sb, "1. 调用 `hive_checkin`：参数 `session_id=\"%s\"`, `agent=\"coord\"`, `checkin_token=\"\"`, `native_session_id=\"<你系统上下文 user_information 中的 Conversation ID>\"`，再调用 `hive_status(session_id=\"%s\")` 查看当前团队成员名单与写锁状态。\n",
+				sess.ID, sess.ID)
 		}
-		fmt.Fprintf(&sb, "2. 弹性分治准则：先查阅 `.hive/ATLAS.md`（可调 `hive_atlas_read`）；凡跨 2 个及以上子仓/子目录的未知检索，主动调用 `hive_worker_spawn(workspace=\"readonly\", lifecycle=\"ephemeral\")` 并行派只读探针汇总（用完自动退役），保护自身上下文精简；并行写入可按 `primary_repo` 或非 Git 普通目录 `workspace=\"scoped_dir\"` 分片；派单后可用后台命令 `hive wait --session %s --agent coord` 等待汇聚回调。\n", sess.ID)
 	} else {
 		if coord.CheckinToken != "" {
-			fmt.Fprintf(&sb, "1. 调用 `hive_checkin`：参数 `session_id=\"%s\"`, `agent=\"coord\"`, `checkin_token=\"%s\"`（如知晓 `$CODEX_THREAD_ID` 可一并填入 `native_session_id`，否则可省略由 MCP 自动补全）。\n",
-				sess.ID, coord.CheckinToken)
+			fmt.Fprintf(&sb, "1. 调用 `hive_checkin`：参数 `session_id=\"%s\"`, `agent=\"coord\"`, `checkin_token=\"%s\"`（如知晓 `$CODEX_THREAD_ID` 可一并填入 `native_session_id`，否则可省略），再调用 `hive_status(session_id=\"%s\")` 同步团队成员名单与写锁状态。\n",
+				sess.ID, coord.CheckinToken, sess.ID)
 		} else {
-			fmt.Fprintf(&sb, "1. 调用 `hive_status(session_id=\"%s\")` 同步当前 Session 状态。\n", sess.ID)
+			fmt.Fprintf(&sb, "1. 调用 `hive_status(session_id=\"%s\")` 同步当前 Session 与团队成员名单。\n", sess.ID)
 		}
-		fmt.Fprintf(&sb, "2. 弹性分治准则：先查阅 `.hive/ATLAS.md`（可调 `hive_atlas_read`）；跨仓/跨目录检索主动调用 `hive_worker_spawn(workspace=\"readonly\", lifecycle=\"ephemeral\")` 并发扇出探针（任务完自动退役），后台汇聚完成后会自动唤醒你（收到后调 `hive_read(session_id=\"%s\", agent=\"coord\", mark_read=true)` 审阅汇报）。\n", sess.ID)
+	}
+
+	if len(roster) > 0 {
+		fmt.Fprintf(&sb, "2. 团队成员调度纪律（硬性要求）：当前会话已配置常驻团队成员：%s。收到任务后先查阅 `.hive/ATLAS.md`（`hive_atlas_read`）并通过 `hive_plan_update` 拆解 Task DAG，随后**必须优先通过 `hive_post(session_id=\"%s\", agent=\"coord\", type=\"BRIEF\", mentions=[\"<成员名>\"], lock_to=\"<实现/审校成员名>\", title=\"...\", body=\"...\")` 向团队内已有常驻角色派单**（例如派 `@scout` 只读探路、派 `@builder`/`@coder` 改码测试、派 `@verifier` 独立复审）；`hived` 会自动唤醒被 `@` 的成员执行并回传 `REPORT`/`PATCH`（收到唤醒后调 `hive_read(session_id=\"%s\", agent=\"coord\", mark_read=true)` 审阅）。仅当现有常驻成员均在忙碌、或确需将跨多仓任务额外并行分片时，才使用 `hive_worker_spawn(..., lifecycle=\"ephemeral\")` 作为补充，严禁绕过闲置的团队常驻角色直接自己改码。\n",
+			strings.Join(roster, "、"), sess.ID, sess.ID)
+	} else {
+		fmt.Fprintf(&sb, "2. 团队调度准则：先查阅 `.hive/ATLAS.md`（`hive_atlas_read`）并调用 `hive_status(session_id=\"%s\")` 检查是否已有常驻团队成员（如有则优先用 `hive_post(type=\"BRIEF\", mentions=[...])` 派单调度）；若当前尚未配置其他常驻成员，可通过 `hive_worker_spawn` 按需派生只读探针（`lifecycle=\"ephemeral\"`）或常驻实现角色（`lifecycle=\"persistent\"`），严禁亲自包办大面积改码。\n", sess.ID)
 	}
 	sb.WriteString("3. 完成签到后不要输出长篇说明，简短告知用户已就位即可。")
 	return sb.String()

@@ -1517,11 +1517,12 @@ impl TerminalSession {
         daemon: &DaemonClient,
         session: &Session,
         member: &Member,
+        team_members: &[Member],
         cols: usize,
         rows: usize,
     ) -> Result<Arc<Self>> {
         let work_dir = member.effective_work_dir(&session.repo_root);
-        let argv = build_agent_argv(session, member)?;
+        let argv = build_agent_argv(session, member, team_members)?;
         let extra_dirs = session.effective_extra_dirs(&work_dir);
         let mut env_pairs = vec![
             (
@@ -3301,7 +3302,81 @@ fn resolve_driver_binary(env_override: &str, default_cmd: &str) -> String {
         .unwrap_or_else(|| default_cmd.to_string())
 }
 
-fn build_agent_argv(session: &Session, member: &Member) -> Result<Vec<String>> {
+pub(crate) fn build_coord_bootstrap_prompt(
+    session: &Session,
+    member: &Member,
+    team_members: &[Member],
+) -> String {
+    let gov = session.effective_governance();
+    let gov_hint = match gov {
+        "adversarial" => {
+            "当前治理策略：adversarial（红蓝对抗）— 实行单写锁串行移交与 REVIEW/PASS 门控，严禁 @coord 亲自修改业务代码。"
+        }
+        "open" => {
+            "当前治理策略：open（自由研讨）— 无写锁移交与洁净树阻断，适合方案脑暴与自由调研。"
+        }
+        _ => {
+            "当前治理策略：cooperative（协同分治）— 默认非对抗并行分治，你是只读总协调官，严禁亲自修改业务源码或越过团队成员包办实现。"
+        }
+    };
+
+    let mut roster: Vec<String> = Vec::new();
+    for m in team_members {
+        if m.name.trim().is_empty() || m.is_coord() || m.is_retired() || m.is_ephemeral() {
+            continue;
+        }
+        let ws = if m.workspace_mode.trim().is_empty() {
+            "inherit"
+        } else {
+            m.workspace_mode.trim()
+        };
+        roster.push(format!("@{} ({} · {} · {})", m.name, m.role, m.driver, ws));
+    }
+
+    let checkin_step = if member.driver.eq_ignore_ascii_case("agy")
+        || member.driver.eq_ignore_ascii_case("antigravity")
+    {
+        format!(
+            "1. 先静默调用 MCP `hive_checkin(session_id=\"{}\", agent=\"{}\", checkin_token=\"{}\", native_session_id=\"<你上下文中的 Conversation ID>\")`，再调用 `hive_status(session_id=\"{}\")` 与 `hive_read(session_id=\"{}\", agent=\"{}\", mark_read=true)` 同步团队态势。",
+            session.id, member.name, member.checkin_token, session.id, session.id, member.name
+        )
+    } else if !member.checkin_token.trim().is_empty() {
+        format!(
+            "1. 先静默调用 MCP `hive_checkin(session_id=\"{}\", agent=\"{}\", checkin_token=\"{}\")`，再调用 `hive_status(session_id=\"{}\")` 与 `hive_read(session_id=\"{}\", agent=\"{}\", mark_read=true)` 同步团队态势。",
+            session.id, member.name, member.checkin_token, session.id, session.id, member.name
+        )
+    } else {
+        format!(
+            "1. 先静默调用 MCP `hive_status(session_id=\"{}\")` 与 `hive_read(session_id=\"{}\", agent=\"{}\", mark_read=true)` 同步团队态势。",
+            session.id, session.id, member.name
+        )
+    };
+
+    let delegation_rule = if !roster.is_empty() {
+        format!(
+            "2. 团队常驻角色调度红线（务必遵守）：当前会话已配置常驻团队成员：{}。接到任务后先查阅 `.hive/ATLAS.md`（`hive_atlas_read`）并通过 `hive_plan_update` 拆解任务，随后**必须优先通过 `hive_post(session_id=\"{}\", agent=\"{}\", type=\"BRIEF\", mentions=[\"<成员名>\"], lock_to=\"<实现或审校成员名>\", title=\"...\", body=\"...\")` 将只读侦察、代码实现与验收任务派发给上述团队常驻成员**（例如派 `@scout` 跨仓只读探路、派 `@builder`/`@coder` 改码并跑单测、派 `@verifier` 独立验收）；`hived` 会自动唤醒被 `@` 的成员在后台执行，并在其回报后自动唤醒你调用 `hive_read` 审阅汇总。仅当现有常驻成员均在忙碌、或确需对 3 个以上子仓额外并行分片时，才用 `hive_worker_spawn(..., lifecycle=\"ephemeral\")` 补充临时分片，严禁无视闲置常驻成员另起炉灶或自己直接改业务代码。",
+            roster.join("、"),
+            session.id,
+            member.name
+        )
+    } else {
+        format!(
+            "2. 团队调度准则：接到任务后先查阅 `.hive/ATLAS.md`（`hive_atlas_read`）并调用 `hive_status(session_id=\"{}\")` 检查团队成员；若已有常驻角色则优先用 `hive_post(type=\"BRIEF\", mentions=[...])` 派单调度，若尚无其他常驻成员则通过 `hive_worker_spawn` 按需派生只读探针（`lifecycle=\"ephemeral\"`）或常驻实现角色（`lifecycle=\"persistent\"`），避免自己包办大面积改码。",
+            session.id
+        )
+    };
+
+    format!(
+        "你是 Hive Session `{}` ({}) 的总协调官 `@{}`。{}\n{}\n{}\n3. 完成签到后仅用 1-2 句简短简体中文告知用户团队已就位即可，等待用户下达任务。",
+        session.id, session.name, member.name, gov_hint, checkin_step, delegation_rule
+    )
+}
+
+fn build_agent_argv(
+    session: &Session,
+    member: &Member,
+    team_members: &[Member],
+) -> Result<Vec<String>> {
     let work_dir = member.effective_work_dir(&session.repo_root);
     let model = member.model.trim();
     let native_id = member.native_session_id.trim();
@@ -3317,17 +3392,8 @@ fn build_agent_argv(session: &Session, member: &Member) -> Result<Vec<String>> {
                 args.push("--resume".to_string());
                 args.push(native_id.to_string());
             } else if !is_solo && member.is_coord() {
-                let gov = session.effective_governance();
-                let gov_hint = match gov {
-                    "adversarial" => "当前治理策略：adversarial（红蓝对抗）— 实行单写锁串行移交与 REVIEW/PASS 门控。",
-                    "open" => "当前治理策略：open（自由研讨）— 无写锁移交与洁净树阻断，适合方案脑暴与自由调研。",
-                    _ => "当前治理策略：cooperative（协同分治）— 默认非对抗并行分治，互不重叠的子仓或子目录（scoped_dir）可并行修改，无需强制红蓝对抗。",
-                };
                 args.push("--prompt-interactive".to_string());
-                args.push(format!(
-                    "你是 Hive Session {} ({}) 的协调官 @{}。{} 启动后请优先读取 .hive/ATLAS.md（或调用 hive_atlas_read）掌握工作区拓扑，再调用 hive_board_read 与 hive_session_status 查看任务。跨模块未知定位或大日志检索优先用 hive_worker_spawn(workspace_mode=\"readonly\", lifecycle=\"ephemeral\") 并发派生即用即毁探针汇总精简报告，严控自身上下文体积，并用简体中文协调团队。",
-                    session.id, session.name, member.name, gov_hint
-                ));
+                args.push(build_coord_bootstrap_prompt(session, member, team_members));
             }
             if !model.is_empty() {
                 args.push("--model".to_string());
@@ -3374,6 +3440,9 @@ fn build_agent_argv(session: &Session, member: &Member) -> Result<Vec<String>> {
                     args.push("-m".to_string());
                     args.push(model.to_string());
                 }
+                if !is_solo && member.is_coord() {
+                    args.push(build_coord_bootstrap_prompt(session, member, team_members));
+                }
             }
             Ok(args)
         }
@@ -3391,6 +3460,9 @@ fn build_agent_argv(session: &Session, member: &Member) -> Result<Vec<String>> {
             for d in &extra_dirs {
                 args.push("--add-dir".to_string());
                 args.push(d.clone());
+            }
+            if native_id.is_empty() && !is_solo && member.is_coord() {
+                args.push(build_coord_bootstrap_prompt(session, member, team_members));
             }
             Ok(args)
         }
@@ -5113,6 +5185,74 @@ mod tests {
         assert_eq!(done.phase, InteractiveTurnPhase::Done);
         assert_eq!(done.completed_seq, 1);
         assert_eq!(done.last_summary, "Build OK");
+    }
+
+    #[test]
+    fn test_team_coord_bootstrap_prompt_lists_persistent_roster_and_real_mcp_tools() {
+        let sess = Session {
+            id: "hs_team_demo".into(),
+            name: "封面功能bug修复".into(),
+            mode: "team".into(),
+            governance: "cooperative".into(),
+            repo_root: "/tmp/demo".into(),
+            ..Default::default()
+        };
+        let coord = Member {
+            name: "coord".into(),
+            role: "coordinator".into(),
+            driver: "agy".into(),
+            workspace_mode: "readonly".into(),
+            checkin_token: "tok-123".into(),
+            ..Default::default()
+        };
+        let scout = Member {
+            name: "scout".into(),
+            role: "worker".into(),
+            driver: "agy".into(),
+            workspace_mode: "readonly".into(),
+            lifecycle: "persistent".into(),
+            state: "waiting".into(),
+            ..Default::default()
+        };
+        let builder = Member {
+            name: "builder".into(),
+            role: "worker".into(),
+            driver: "codex".into(),
+            workspace_mode: "inherit".into(),
+            lifecycle: "persistent".into(),
+            state: "waiting".into(),
+            ..Default::default()
+        };
+        let ephemeral = Member {
+            name: "probe-tmp".into(),
+            role: "worker".into(),
+            driver: "agy".into(),
+            workspace_mode: "readonly".into(),
+            lifecycle: "ephemeral".into(),
+            state: "killed".into(),
+            ..Default::default()
+        };
+        let roster = vec![coord.clone(), scout, builder, ephemeral];
+
+        let prompt = build_coord_bootstrap_prompt(&sess, &coord, &roster);
+        assert!(prompt.contains("@scout (worker · agy · readonly)"));
+        assert!(prompt.contains("@builder (worker · codex · inherit)"));
+        assert!(!prompt.contains("probe-tmp"));
+        assert!(prompt.contains("hive_checkin"));
+        assert!(prompt.contains("hive_status"));
+        assert!(prompt.contains("hive_read"));
+        assert!(prompt.contains("hive_post"));
+        assert!(!prompt.contains("hive_board_read"));
+        assert!(!prompt.contains("hive_session_status"));
+        assert!(prompt.contains("严禁亲自修改业务源码"));
+
+        // Verify codex coord also receives bootstrap prompt on fresh launch.
+        let codex_coord = Member {
+            driver: "codex".into(),
+            ..coord
+        };
+        let argv = build_agent_argv(&sess, &codex_coord, &roster).unwrap();
+        assert!(argv.last().is_some_and(|a| a.contains("@builder")));
     }
 }
 

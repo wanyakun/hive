@@ -14,13 +14,27 @@ import (
 )
 
 const (
-	hivePathMarkerStart = "__HIVE_PATH_START__"
-	hivePathMarkerEnd   = "__HIVE_PATH_END__"
+	hivePathMarkerStart  = "__HIVE_PATH_START__"
+	hivePathMarkerEnd    = "__HIVE_PATH_END__"
+	hiveProxyMarkerStart = "__HIVE_PROXY_START__"
+	hiveProxyMarkerEnd   = "__HIVE_PROXY_END__"
 )
 
+var loginShellProxyEnvKeys = []string{
+	"HTTP_PROXY",
+	"HTTPS_PROXY",
+	"ALL_PROXY",
+	"NO_PROXY",
+	"http_proxy",
+	"https_proxy",
+	"all_proxy",
+	"no_proxy",
+}
+
 var (
-	enrichedPathOnce sync.Once
-	enrichedPathVal  string
+	enrichedPathOnce  sync.Once
+	enrichedPathVal   string
+	enrichedProxyVals map[string]string
 )
 
 // ExtractMarkedPath extracts the `$PATH` payload enclosed between `__HIVE_PATH_START__` and
@@ -42,7 +56,40 @@ func ExtractMarkedPath(raw string) (string, bool) {
 	return val, true
 }
 
-func resolveLoginShellPathUnix() string {
+// ExtractMarkedLoginEnv parses both `$PATH` and standard proxy variables captured from the
+// user's login/interactive shell while ignoring any `.zshrc` banner output outside markers.
+func ExtractMarkedLoginEnv(raw string) (string, map[string]string, bool) {
+	pathVal, hasPath := ExtractMarkedPath(raw)
+	proxies := make(map[string]string)
+	if start := strings.Index(raw, hiveProxyMarkerStart); start >= 0 {
+		rest := raw[start+len(hiveProxyMarkerStart):]
+		if end := strings.Index(rest, hiveProxyMarkerEnd); end >= 0 {
+			block := rest[:end]
+			allowed := make(map[string]bool, len(loginShellProxyEnvKeys))
+			for _, k := range loginShellProxyEnvKeys {
+				allowed[k] = true
+			}
+			for _, line := range strings.Split(block, "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" {
+					continue
+				}
+				eq := strings.IndexByte(line, '=')
+				if eq <= 0 {
+					continue
+				}
+				k := strings.TrimSpace(line[:eq])
+				v := strings.TrimSpace(line[eq+1:])
+				if allowed[k] && v != "" {
+					proxies[k] = v
+				}
+			}
+		}
+	}
+	return pathVal, proxies, hasPath || len(proxies) > 0
+}
+
+func resolveLoginShellEnvUnix() (string, map[string]string) {
 	shell := strings.TrimSpace(os.Getenv("SHELL"))
 	if shell == "" {
 		if runtime.GOOS == "darwin" {
@@ -64,25 +111,19 @@ func resolveLoginShellPathUnix() string {
 	defer cancel()
 
 	// Use `-lic` so both login profiles (`~/.zprofile`) and interactive RC files (`~/.zshrc`,
-	// where NVM / fnm / Volta initialize PATH) are evaluated, with Stdin=nil (/dev/null) and
-	// a strict 2s timeout so GUI startup can never block on interactive prompts.
-	cmd := exec.CommandContext(
-		ctx,
-		shell,
-		"-lic",
-		`printf '__HIVE_PATH_START__%s__HIVE_PATH_END__' "$PATH"`,
-	)
+	// where NVM / fnm / Volta and user proxy env vars are initialized) are evaluated with a
+	// strict 2s timeout and Stdin=nil so GUI startup can never block on interactive prompts.
+	script := `printf '__HIVE_PATH_START__%s__HIVE_PATH_END____HIVE_PROXY_START__\nHTTP_PROXY=%s\nHTTPS_PROXY=%s\nALL_PROXY=%s\nNO_PROXY=%s\nhttp_proxy=%s\nhttps_proxy=%s\nall_proxy=%s\nno_proxy=%s\n__HIVE_PROXY_END__' "$PATH" "$HTTP_PROXY" "$HTTPS_PROXY" "$ALL_PROXY" "$NO_PROXY" "$http_proxy" "$https_proxy" "$all_proxy" "$no_proxy"`
+	cmd := exec.CommandContext(ctx, shell, "-lic", script)
 	cmd.Stdin = nil
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = nil
 	if err := cmd.Run(); err != nil && stdout.Len() == 0 {
-		return ""
+		return "", nil
 	}
-	if extracted, ok := ExtractMarkedPath(stdout.String()); ok {
-		return extracted
-	}
-	return ""
+	pathVal, proxies, _ := ExtractMarkedLoginEnv(stdout.String())
+	return pathVal, proxies
 }
 
 // MergeEnrichedPathParts combines login-shell PATH entries, deterministic user/system CLI
@@ -185,7 +226,8 @@ func MergeEnrichedPathParts(loginShellPath, currentPath, homeDir string) string 
 }
 
 // ResolveEnrichedPath computes (once per process) a complete PATH containing the user's login
-// shell PATH plus standard NVM/Homebrew/Cargo/Go/~/.local/bin directories.
+// shell PATH plus standard NVM/Homebrew/Cargo/Go/~/.local/bin directories, and captures any
+// login-shell proxy variables so GUI-launched hived headless workers inherit proxy settings.
 func ResolveEnrichedPath() string {
 	enrichedPathOnce.Do(func() {
 		if runtime.GOOS == "windows" {
@@ -193,19 +235,27 @@ func ResolveEnrichedPath() string {
 			return
 		}
 		homeDir, _ := os.UserHomeDir()
-		loginPath := resolveLoginShellPathUnix()
+		loginPath, proxies := resolveLoginShellEnvUnix()
 		enrichedPathVal = MergeEnrichedPathParts(loginPath, os.Getenv("PATH"), homeDir)
+		enrichedProxyVals = proxies
 	})
 	return enrichedPathVal
 }
 
-// EnsureEnrichedProcessPath enriches the current process's `PATH` environment variable so
-// `exec.LookPath` and spawned subprocesses discover NVM / Homebrew / `~/.local/bin` CLIs even
-// when `hived` is launched by macOS GUI (`launchd` / `HiveDesktop` / MCP hosts).
+// EnsureEnrichedProcessPath enriches the current process's `PATH` (and missing login-shell proxy
+// environment variables) so `exec.LookPath` and spawned headless workers discover NVM / Homebrew /
+// `~/.local/bin` CLIs and reach external model APIs even when `hived` is launched by macOS GUI.
 func EnsureEnrichedProcessPath() string {
 	enriched := ResolveEnrichedPath()
 	if enriched != "" && runtime.GOOS != "windows" {
 		_ = os.Setenv("PATH", enriched)
+	}
+	if runtime.GOOS != "windows" {
+		for k, v := range enrichedProxyVals {
+			if strings.TrimSpace(v) != "" && strings.TrimSpace(os.Getenv(k)) == "" {
+				_ = os.Setenv(k, v)
+			}
+		}
 	}
 	return enriched
 }
