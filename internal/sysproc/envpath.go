@@ -119,6 +119,14 @@ func resolveLoginShellEnvUnix() (string, map[string]string) {
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = nil
+	SetHeadlessTurnProcessGroup(cmd)
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return KillProcessGroup(cmd.Process.Pid)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 300 * time.Millisecond
 	if err := cmd.Run(); err != nil && stdout.Len() == 0 {
 		return "", nil
 	}
@@ -223,6 +231,21 @@ func MergeEnrichedPathParts(loginShellPath, currentPath, homeDir string) string 
 	}
 
 	return strings.Join(parts, string(os.PathListSeparator))
+}
+
+// EnsureFastProcessPath immediately enriches PATH with deterministic local tool/NVM/Homebrew
+// directories without spawning a login shell (~1ms). Suitable for CLI startup and daemon socket
+// bootstrap so `hived` becomes reachable immediately while full login-shell env warms up async.
+func EnsureFastProcessPath() string {
+	if runtime.GOOS == "windows" {
+		return os.Getenv("PATH")
+	}
+	homeDir, _ := os.UserHomeDir()
+	fast := MergeEnrichedPathParts("", os.Getenv("PATH"), homeDir)
+	if fast != "" {
+		_ = os.Setenv("PATH", fast)
+	}
+	return fast
 }
 
 // ResolveEnrichedPath computes (once per process) a complete PATH containing the user's login

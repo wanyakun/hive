@@ -41,7 +41,7 @@ func (c *Client) EnsureRunning(ctx context.Context) error {
 		return fmt.Errorf("open hived.log: %w", err)
 	}
 
-	enrichedPath := sysproc.EnsureEnrichedProcessPath()
+	enrichedPath := sysproc.EnsureFastProcessPath()
 	cmd := exec.Command(exe, "daemon", "run")
 	baseEnv := os.Environ()
 	env := make([]string, 0, len(baseEnv)+2)

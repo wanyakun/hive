@@ -33,7 +33,7 @@ var (
 )
 
 func main() {
-	sysproc.EnsureEnrichedProcessPath()
+	sysproc.EnsureFastProcessPath()
 	rootCmd := newRootCmd()
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "错误: %v\n", err)
@@ -469,7 +469,7 @@ func newDaemonCmd() *cobra.Command {
 		Use:   "run",
 		Short: "在前台运行 hived 守护进程",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			sysproc.EnsureEnrichedProcessPath()
+			sysproc.EnsureFastProcessPath()
 			paths, err := config.ResolveHomePaths()
 			if err != nil {
 				return err
@@ -488,6 +488,10 @@ func newDaemonCmd() *cobra.Command {
 				return err
 			}
 			fmt.Fprintf(os.Stderr, "hived listening on %s (db=%s, pid=%d)\n", paths.SocketPath, paths.DBPath, os.Getpid())
+
+			// Warm up full login-shell PATH and proxy variables asynchronously after the IPC socket
+			// is already accepting connections so GUI startup never times out waiting for .zshrc.
+			go sysproc.EnsureEnrichedProcessPath()
 
 			select {
 			case <-sigCtx.Done():

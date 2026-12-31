@@ -181,7 +181,7 @@ impl DaemonClient {
         if cmd.spawn().is_err() {
             return false;
         }
-        for _ in 0..40 {
+        for _ in 0..100 {
             if self.ping() {
                 return true;
             }

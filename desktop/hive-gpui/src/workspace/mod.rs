@@ -2338,6 +2338,18 @@ impl WorkspaceApp {
                 }
             }
         }
+        for grp in &self.prefs.project_groups {
+            for p in &grp.projects {
+                let trimmed = p.trim();
+                if !trimmed.is_empty() {
+                    let key = canonical_key(trimmed);
+                    if !by_root.contains_key(&key) {
+                        ordered_roots.push(key.clone());
+                        by_root.insert(key, Vec::new());
+                    }
+                }
+            }
+        }
         let mut extra_roots: BTreeSet<String> = BTreeSet::new();
         for s in &self.sessions {
             let key = canonical_key(&s.repo_root);
