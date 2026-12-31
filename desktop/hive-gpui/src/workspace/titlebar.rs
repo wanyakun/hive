@@ -465,6 +465,7 @@ impl WorkspaceApp {
                                 app.new_tab_menu_open = true;
                             }
                             app.project_add_menu_open = false;
+                            app.project_group_add_menu_id = None;
                             app.context_menu = None;
                             app.terminal_link_popover = None;
                             app.attachments_popover_tab = None;
@@ -2321,7 +2322,9 @@ impl WorkspaceApp {
                                 .child("移动到项目组"),
                         );
                     for (gi, grp) in groups.into_iter().enumerate() {
-                        let in_grp = grp.projects.iter().any(|x| x == &repo_root);
+                        let in_grp = grp.projects.iter().any(|x| {
+                            crate::agent_history::paths_refer_same_dir(x, &repo_root)
+                        });
                         let r_assign = repo_root.clone();
                         let gid = grp.id.clone();
                         menu = menu.child(popover_menu_row_dyn(

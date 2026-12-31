@@ -784,6 +784,8 @@ pub struct DesktopPrefs {
     #[serde(default)]
     pub project_groups: Vec<ProjectGroup>,
     #[serde(default)]
+    pub project_session_orders: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
     pub project_aliases: BTreeMap<String, String>,
     #[serde(default)]
     pub collapsed_projects: Vec<String>,
@@ -913,6 +915,7 @@ impl Default for DesktopPrefs {
             idle_terminal_sleep_mins: default_idle_terminal_sleep_mins(),
             idle_sleep_policy_v2: true,
             project_groups: Vec::new(),
+            project_session_orders: BTreeMap::new(),
             project_aliases: BTreeMap::new(),
             collapsed_projects: Vec::new(),
             collapsed_sessions: Vec::new(),
@@ -1083,6 +1086,10 @@ mod tests {
         prefs.right_width = 860.0;
         prefs.right_collapsed = true;
         prefs.pinned_projects.push("/tmp/my-repo".into());
+        prefs.project_session_orders.insert(
+            "/tmp/my-repo".into(),
+            vec!["hs_beta".into(), "hs_alpha".into()],
+        );
         prefs.save(tmp.path());
 
         let loaded = DesktopPrefs::load(tmp.path());
@@ -1091,6 +1098,10 @@ mod tests {
         assert_eq!(loaded.right_width, 860.0);
         assert!(loaded.right_collapsed);
         assert_eq!(loaded.pinned_projects, vec!["/tmp/my-repo".to_string()]);
+        assert_eq!(
+            loaded.project_session_orders.get("/tmp/my-repo"),
+            Some(&vec!["hs_beta".to_string(), "hs_alpha".to_string()])
+        );
 
         // Verify JSON keys match docs/05 + TUI shared schema (`theme_id` and `projects`).
         let raw = std::fs::read_to_string(DesktopPrefs::prefs_path(tmp.path())).unwrap();

@@ -3,7 +3,8 @@ use std::path::Path;
 
 use gpui::{
     Context, CursorStyle, Entity, Focusable, FontWeight, Global, Hsla, IntoElement, MouseButton,
-    MouseDownEvent, Rgba, Window, anchored, deferred, div, point, prelude::*, px,
+    MouseDownEvent, Rgba, SharedString, Window, anchored, canvas, deferred, div, point,
+    prelude::*, px,
 };
 
 use crate::icons::{UiIcon, agent_brand_icon, spinner_frame_icon, ui_icon, ui_tooltip};
@@ -12,7 +13,9 @@ use crate::terminal::InteractiveTurnPhase;
 use crate::text_input::{TextField, TextFieldEvent};
 use crate::theme::{ThemePalette, hex};
 use crate::workspace::{
-    ActivityCategory, ContextMenuKind, ModalState, RepoProvisionStage, TabKind, WorkspaceApp,
+    ActivityCategory, ContextMenuKind, DropEdge, ModalState, RepoProvisionStage,
+    SidebarClickAction, SidebarDragState, SidebarReorderScope, SidebarRowHitbox, TabKind,
+    WorkspaceApp, sidebar_item_id_matches,
 };
 
 #[derive(Default)]
@@ -61,7 +64,18 @@ impl WorkspaceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        self.sidebar_row_bounds.borrow_mut().clear();
         let p = self.palette;
+        let active_drag_info: Option<(SidebarReorderScope, String, Option<(String, DropEdge)>)> =
+            match &self.sidebar_drag {
+                Some(SidebarDragState::ActiveDrag {
+                    scope,
+                    item_id,
+                    drop_target,
+                    ..
+                }) => Some((scope.clone(), item_id.clone(), drop_target.clone())),
+                _ => None,
+            };
         let query = self.sidebar_search_input.read(cx).text().trim().to_lowercase();
         let all_groups = self.project_groups();
         let all_project_names: Vec<(String, String)> = all_groups
@@ -199,6 +213,7 @@ impl WorkspaceApp {
                                         MouseButton::Left,
                                         cx.listener(|app, _, _, cx| {
                                             app.project_add_menu_open = !app.project_add_menu_open;
+                                            app.project_group_add_menu_id = None;
                                             app.new_tab_menu_open = false;
                                             app.context_menu = None;
                                             if app.project_add_menu_open {
@@ -436,32 +451,61 @@ impl WorkspaceApp {
         for (g_idx, grp) in custom_groups.into_iter().enumerate() {
             let grp_matches_name = !query.is_empty() && grp.name.to_lowercase().contains(&query);
             let mut members_in_group: Vec<(String, Vec<Session>)> = Vec::new();
-            for (root, sessions) in &visible_projects {
-                if grp.projects.iter().any(|p_root| p_root == root) {
-                    grouped_roots.insert(root.clone());
-                    members_in_group.push((root.clone(), sessions.clone()));
+            for p_root in &grp.projects {
+                if let Some((root, sessions)) = visible_projects
+                    .iter()
+                    .find(|(r, _)| crate::agent_history::paths_refer_same_dir(r, p_root))
+                {
+                    if grouped_roots.insert(root.clone()) {
+                        members_in_group.push((root.clone(), sessions.clone()));
+                    }
                 }
             }
             if !query.is_empty() && members_in_group.is_empty() && !grp_matches_name {
                 continue;
             }
 
+            let row_group_name = SharedString::from(format!("pgroup-row-{g_idx}"));
+            let group_add_open =
+                self.project_group_add_menu_id.as_deref() == Some(grp.id.as_str());
             let gid_toggle = grp.id.clone();
+            let gid_drag = grp.id.clone();
+            let gname_drag = grp.name.clone();
+            let gid_add_btn = grp.id.clone();
             let gid_ctx_r = grp.id.clone();
             let gid_ctx_btn = grp.id.clone();
             let is_collapsed = grp.collapsed && query.is_empty();
             let count = members_in_group.len();
+            let (is_drag_source, drop_edge) = active_drag_info
+                .as_ref()
+                .filter(|(s, _, _)| *s == SidebarReorderScope::ProjectGroups)
+                .map(|(_, dragged_id, target)| {
+                    let src = dragged_id == &grp.id;
+                    let edge = target
+                        .as_ref()
+                        .filter(|(tid, _)| tid == &grp.id)
+                        .map(|(_, e)| *e);
+                    (src, edge)
+                })
+                .unwrap_or((false, None));
+            let bounds_rc_grp = self.sidebar_row_bounds.clone();
+            let probe_gid = grp.id.clone();
 
             push_row(
                 0,
                 div()
+                    .id(("pgroup-row", g_idx))
+                    .group(row_group_name.clone())
+                    .relative()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_0p5()
                     .px_1p5()
                     .py_1()
                     .mt_0p5()
                     .rounded(px(6.0))
+                    .when(is_drag_source, |d| d.opacity(0.45))
                     .hover(move |s| s.bg(p.bg_shell_hover))
                     .on_mouse_down(
                         MouseButton::Right,
@@ -479,6 +523,37 @@ impl WorkspaceApp {
                     )
                     .child(
                         div()
+                            .absolute()
+                            .inset_0()
+                            .child(
+                                canvas(
+                                    move |bounds, _window, _cx| {
+                                        bounds_rc_grp.borrow_mut().push(SidebarRowHitbox {
+                                            scope: SidebarReorderScope::ProjectGroups,
+                                            item_id: probe_gid.clone(),
+                                            bounds,
+                                        });
+                                    },
+                                    |_, _, _, _| (),
+                                )
+                                .size_full(),
+                            ),
+                    )
+                    .when_some(drop_edge, |this, edge| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left(px(6.0))
+                                .right(px(6.0))
+                                .h(px(2.0))
+                                .rounded(px(1.0))
+                                .bg(p.accent)
+                                .when(edge == DropEdge::Before, |d| d.top_0())
+                                .when(edge == DropEdge::After, |d| d.bottom_0()),
+                        )
+                    })
+                    .child(
+                        div()
                             .id(("pgroup-hdr", g_idx))
                             .flex()
                             .items_center()
@@ -488,8 +563,17 @@ impl WorkspaceApp {
                             .cursor(CursorStyle::PointingHand)
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |app, _, _, cx| {
-                                    app.toggle_project_group_collapsed(&gid_toggle, cx);
+                                cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
+                                    app.begin_sidebar_long_press(
+                                        SidebarReorderScope::ProjectGroups,
+                                        gid_drag.clone(),
+                                        gname_drag.clone(),
+                                        ev.position,
+                                        SidebarClickAction::ToggleProjectGroup {
+                                            group_id: gid_toggle.clone(),
+                                        },
+                                        cx,
+                                    );
                                 }),
                             )
                             .child(ui_icon(
@@ -519,31 +603,107 @@ impl WorkspaceApp {
                     )
                     .child(
                         div()
-                            .id(("pgroup-more", g_idx))
-                            .w(px(18.0))
-                            .h(px(18.0))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .rounded(px(4.0))
-                            .cursor(CursorStyle::PointingHand)
-                            .tooltip(ui_tooltip("项目组操作菜单", "", p))
-                            .hover(move |s| s.bg(p.bg_shell_active))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
-                                    app.open_context_menu(
-                                        ContextMenuKind::ProjectGroup {
-                                            group_id: gid_ctx_btn.clone(),
-                                        },
-                                        f32::from(ev.position.x),
-                                        f32::from(ev.position.y),
-                                        cx,
-                                    );
-                                    cx.stop_propagation();
-                                }),
+                            .gap_0p5()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .relative()
+                                    .when(!group_add_open, |this| {
+                                        this.invisible()
+                                            .group_hover(row_group_name.clone(), |s| s.visible())
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("pgroup-add", g_idx))
+                                            .w(px(18.0))
+                                            .h(px(18.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(4.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .tooltip(ui_tooltip("在此项目组下添加项目", "", p))
+                                            .bg(if group_add_open {
+                                                p.bg_shell_active
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .hover(move |s| s.bg(p.bg_shell_active))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |app, _, _, cx| {
+                                                    if app.project_group_add_menu_id.as_deref()
+                                                        == Some(gid_add_btn.as_str())
+                                                    {
+                                                        app.project_group_add_menu_id = None;
+                                                    } else {
+                                                        app.project_group_add_menu_id =
+                                                            Some(gid_add_btn.clone());
+                                                        app.webview_host.borrow_mut().hide();
+                                                    }
+                                                    app.project_add_menu_open = false;
+                                                    app.new_tab_menu_open = false;
+                                                    app.context_menu = None;
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(ui_icon(
+                                                UiIcon::Plus,
+                                                12.5,
+                                                if group_add_open {
+                                                    p.text_primary
+                                                } else {
+                                                    p.text_muted
+                                                },
+                                            )),
+                                    )
+                                    .when(group_add_open, |this| {
+                                        this.child(
+                                            deferred(
+                                                anchored()
+                                                    .snap_to_window()
+                                                    .offset(point(px(-148.0), px(22.0)))
+                                                    .child(self.render_project_group_add_dropdown(
+                                                        grp.id.clone(),
+                                                        grp.name.clone(),
+                                                        cx,
+                                                    )),
+                                            )
+                                            .with_priority(25),
+                                        )
+                                    }),
                             )
-                            .child(ui_icon(UiIcon::MoreHorizontal, 12.5, p.text_muted)),
+                            .child(
+                                div()
+                                    .id(("pgroup-more", g_idx))
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .tooltip(ui_tooltip("项目组操作菜单", "", p))
+                                    .hover(move |s| s.bg(p.bg_shell_active))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
+                                            app.open_context_menu(
+                                                ContextMenuKind::ProjectGroup {
+                                                    group_id: gid_ctx_btn.clone(),
+                                                },
+                                                f32::from(ev.position.x),
+                                                f32::from(ev.position.y),
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(ui_icon(UiIcon::MoreHorizontal, 12.5, p.text_muted)),
+                            ),
                     )
                     .into_any_element(),
             );
@@ -558,7 +718,7 @@ impl WorkspaceApp {
                             .py_0p5()
                             .text_size(crate::theme::ui_px(10.5))
                             .text_color(p.text_muted)
-                            .child("右键项目可归入此组")
+                            .child("点击组右侧「+」新增项目，或右键已有项目归入此组")
                             .into_any_element(),
                     );
                 } else {
@@ -575,6 +735,9 @@ impl WorkspaceApp {
                             &project_badges,
                             &query,
                             now_ts,
+                            SidebarReorderScope::ProjectsInGroup {
+                                group_id: grp.id.clone(),
+                            },
                             cx,
                         ) {
                             push_row(prio, el);
@@ -584,79 +747,28 @@ impl WorkspaceApp {
             }
         }
 
-        // 2. Render ungrouped projects under collapsible Home section header
+        // 2. Render ungrouped projects directly at top level (no default pseudo "Home" group)
         let ungrouped: Vec<(String, Vec<Session>)> = visible_projects
             .into_iter()
             .filter(|(root_path, _)| !grouped_roots.contains(root_path))
             .collect();
-        if !ungrouped.is_empty() {
-            let home_collapsed = self.collapsed_home_group && query.is_empty();
-            let home_count = ungrouped.len();
-            push_row(
-                0,
-                div()
-                    .id("home-group-hdr")
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .px_1p5()
-                    .py_1()
-                    .mt_0p5()
-                    .rounded(px(6.0))
-                    .cursor(CursorStyle::PointingHand)
-                    .tooltip(ui_tooltip("展开或折叠主目录项目", "", p))
-                    .hover(move |s| s.bg(p.bg_shell_hover))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|app, _, _, cx| {
-                            app.collapsed_home_group = !app.collapsed_home_group;
-                            cx.notify();
-                        }),
-                    )
-                    .child(ui_icon(
-                        if home_collapsed {
-                            UiIcon::ChevronRight
-                        } else {
-                            UiIcon::ChevronDown
-                        },
-                        12.0,
-                        p.text_muted,
-                    ))
-                    .child(ui_icon(UiIcon::Home, 13.0, p.text_muted))
-                    .child(
-                        div()
-                            .text_size(crate::theme::ui_px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_secondary)
-                            .child("主目录"),
-                    )
-                    .child(
-                        div()
-                            .text_size(crate::theme::ui_px(10.0))
-                            .text_color(p.text_muted)
-                            .child(format!("{home_count}")),
-                    )
-                    .into_any_element(),
-            );
-            if !home_collapsed {
-                for (root_path, proj_sessions) in ungrouped {
-                    let idx = proj_seq;
-                    proj_seq += 1;
-                    let is_hidden_item = hidden_set.contains(&root_path);
-                    for (prio, el) in self.render_project_block_rows(
-                        idx,
-                        root_path,
-                        proj_sessions,
-                        false,
-                        is_hidden_item,
-                        &project_badges,
-                        &query,
-                        now_ts,
-                        cx,
-                    ) {
-                        push_row(prio, el);
-                    }
-                }
+        for (root_path, proj_sessions) in ungrouped {
+            let idx = proj_seq;
+            proj_seq += 1;
+            let is_hidden_item = hidden_set.contains(&root_path);
+            for (prio, el) in self.render_project_block_rows(
+                idx,
+                root_path,
+                proj_sessions,
+                false,
+                is_hidden_item,
+                &project_badges,
+                &query,
+                now_ts,
+                SidebarReorderScope::UngroupedProjects,
+                cx,
+            ) {
+                push_row(prio, el);
             }
         }
 
@@ -701,9 +813,20 @@ impl WorkspaceApp {
         project_badges: &HashMap<String, (String, Hsla, Hsla, Hsla)>,
         query: &str,
         now_ts: i64,
+        project_scope: SidebarReorderScope,
         cx: &mut Context<Self>,
     ) -> Vec<(u8, gpui::AnyElement)> {
         let p = self.palette;
+        let active_drag_info: Option<(SidebarReorderScope, String, Option<(String, DropEdge)>)> =
+            match &self.sidebar_drag {
+                Some(SidebarDragState::ActiveDrag {
+                    scope,
+                    item_id,
+                    drop_target,
+                    ..
+                }) => Some((scope.clone(), item_id.clone(), drop_target.clone())),
+                _ => None,
+            };
         let folder_name = self.project_display_name(&root_path);
         let is_selected_project =
             crate::agent_history::paths_refer_same_dir(&self.selected_project_root, &root_path);
@@ -733,8 +856,27 @@ impl WorkspaceApp {
 
         let root_for_chevron = root_path.clone();
         let root_for_toggle = root_path.clone();
+        let root_for_drag = root_path.clone();
+        let label_for_proj_drag = folder_name.clone();
+        let scope_for_proj_drag = project_scope.clone();
+        let scope_for_proj_probe = project_scope.clone();
+        let root_for_proj_probe = root_path.clone();
+        let bounds_rc_proj = self.sidebar_row_bounds.clone();
         let root_for_ctx_r = root_path.clone();
         let root_for_ctx_btn = root_path.clone();
+
+        let (proj_is_drag_source, proj_drop_edge) = active_drag_info
+            .as_ref()
+            .filter(|(s, _, _)| *s == project_scope)
+            .map(|(s, dragged_id, target)| {
+                let src = sidebar_item_id_matches(s, dragged_id, &root_path);
+                let edge = target
+                    .as_ref()
+                    .filter(|(tid, _)| sidebar_item_id_matches(s, tid, &root_path))
+                    .map(|(_, e)| *e);
+                (src, edge)
+            })
+            .unwrap_or((false, None));
 
         let mut rows: Vec<(u8, gpui::AnyElement)> = Vec::new();
         let wrap_row = |el: gpui::AnyElement| -> gpui::AnyElement {
@@ -756,6 +898,7 @@ impl WorkspaceApp {
             wrap_row(
                 div()
                     .id(("proj-row", proj_idx))
+                    .relative()
                     .mt_0p5()
                     .flex()
                     .items_center()
@@ -764,6 +907,7 @@ impl WorkspaceApp {
                     .px_1p5()
                     .py_1()
                     .rounded(px(6.0))
+                    .when(proj_is_drag_source, |d| d.opacity(0.45))
                     .bg(if is_project_focused {
                         p.bg_shell_active
                     } else if is_selected_project {
@@ -786,6 +930,37 @@ impl WorkspaceApp {
                             cx.stop_propagation();
                         }),
                     )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(
+                                canvas(
+                                    move |bounds, _window, _cx| {
+                                        bounds_rc_proj.borrow_mut().push(SidebarRowHitbox {
+                                            scope: scope_for_proj_probe.clone(),
+                                            item_id: root_for_proj_probe.clone(),
+                                            bounds,
+                                        });
+                                    },
+                                    |_, _, _, _| (),
+                                )
+                                .size_full(),
+                            ),
+                    )
+                    .when_some(proj_drop_edge, |this, edge| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left(px(6.0))
+                                .right(px(6.0))
+                                .h(px(2.0))
+                                .rounded(px(1.0))
+                                .bg(p.accent)
+                                .when(edge == DropEdge::Before, |d| d.top_0())
+                                .when(edge == DropEdge::After, |d| d.bottom_0()),
+                        )
+                    })
                     .child(
                         div()
                             .id(("proj-chevron", proj_idx))
@@ -831,8 +1006,17 @@ impl WorkspaceApp {
                             .cursor(CursorStyle::PointingHand)
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |app, _, _, cx| {
-                                    app.select_project_root(root_for_toggle.clone(), cx);
+                                cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
+                                    app.begin_sidebar_long_press(
+                                        scope_for_proj_drag.clone(),
+                                        root_for_drag.clone(),
+                                        label_for_proj_drag.clone(),
+                                        ev.position,
+                                        SidebarClickAction::SelectProject {
+                                            repo_root: root_for_toggle.clone(),
+                                        },
+                                        cx,
+                                    );
                                 }),
                             )
                             // Orca-style colorful 2-letter rounded monogram badge (WCAG >= 6.0:1 contrast)
@@ -1053,6 +1237,28 @@ impl WorkspaceApp {
                     });
             let sess_spin_frame = self.spinner_frame;
 
+            let sess_scope = SidebarReorderScope::SessionsInProject {
+                project_root: root_path.clone(),
+            };
+            let (sess_is_drag_source, sess_drop_edge) = active_drag_info
+                .as_ref()
+                .filter(|(s, _, _)| *s == sess_scope)
+                .map(|(_, dragged_id, target)| {
+                    let src = dragged_id == &sess.id;
+                    let edge = target
+                        .as_ref()
+                        .filter(|(tid, _)| tid == &sess.id)
+                        .map(|(_, e)| *e);
+                    (src, edge)
+                })
+                .unwrap_or((false, None));
+            let bounds_rc_sess = self.sidebar_row_bounds.clone();
+            let scope_for_sess_probe = sess_scope.clone();
+            let sid_for_sess_probe = sess.id.clone();
+            let scope_for_sess_drag = sess_scope;
+            let sid_drag = sess.id.clone();
+            let slabel_drag = sess_label.clone();
+
             let sid_toggle = sess.id.clone();
             let sid_select = sess.id.clone();
             let sid_ctx_r = sess.id.clone();
@@ -1071,6 +1277,7 @@ impl WorkspaceApp {
                     .py_1()
                     .rounded(px(6.0))
                     .cursor(CursorStyle::PointingHand)
+                    .when(sess_is_drag_source, |d| d.opacity(0.45))
                     .bg(if is_active_sess {
                         p.bg_shell_active
                     } else {
@@ -1085,16 +1292,17 @@ impl WorkspaceApp {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |app, _, _, cx| {
-                            app.collapsed_sessions.remove(&sid_select);
-                            if app.active_session_id == sid_select {
-                                app.left_focus_is_project = false;
-                                app.history_scope = crate::agent_history::HistoryScope::Session;
-                                app.save_prefs();
-                                cx.notify();
-                            } else {
-                                app.select_session(sid_select.clone(), cx);
-                            }
+                        cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
+                            app.begin_sidebar_long_press(
+                                scope_for_sess_drag.clone(),
+                                sid_drag.clone(),
+                                slabel_drag.clone(),
+                                ev.position,
+                                SidebarClickAction::SelectSession {
+                                    session_id: sid_select.clone(),
+                                },
+                                cx,
+                            );
                         }),
                     )
                     .on_mouse_down(
@@ -1112,6 +1320,37 @@ impl WorkspaceApp {
                             cx.stop_propagation();
                         }),
                     )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(
+                                canvas(
+                                    move |bounds, _window, _cx| {
+                                        bounds_rc_sess.borrow_mut().push(SidebarRowHitbox {
+                                            scope: scope_for_sess_probe.clone(),
+                                            item_id: sid_for_sess_probe.clone(),
+                                            bounds,
+                                        });
+                                    },
+                                    |_, _, _, _| (),
+                                )
+                                .size_full(),
+                            ),
+                    )
+                    .when_some(sess_drop_edge, |this, edge| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left(px(6.0))
+                                .right(px(6.0))
+                                .h(px(2.0))
+                                .rounded(px(1.0))
+                                .bg(p.accent)
+                                .when(edge == DropEdge::Before, |d| d.top_0())
+                                .when(edge == DropEdge::After, |d| d.bottom_0()),
+                        )
+                    })
                     // 2px left active bar
                     .when(is_active_sess, |this| {
                         this.child(
@@ -2278,6 +2517,72 @@ impl WorkspaceApp {
                         }),
                 )
             })
+    }
+
+    fn render_project_group_add_dropdown(
+        &self,
+        group_id: String,
+        group_name: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        let gid_new = group_id.clone();
+        let gid_add = group_id;
+
+        div()
+            .id("project-group-add-dropdown")
+            .w(px(212.0))
+            .p_1()
+            .rounded(px(8.0))
+            .bg(p.bg_elevated)
+            .border_1()
+            .border_color(p.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|app, _, _, cx| {
+                if app.project_group_add_menu_id.is_some() {
+                    app.project_group_add_menu_id = None;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_size(crate::theme::ui_px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_muted)
+                    .truncate()
+                    .child(format!("归入 · {group_name}")),
+            )
+            .child(sidebar_dropdown_item(
+                "pgam-new-project",
+                UiIcon::Plus,
+                "新建项目",
+                p.accent,
+                p,
+                cx.listener(move |app, _, window, cx| {
+                    app.project_group_add_menu_id = None;
+                    app.open_create_project_modal_for_group(Some(gid_new.clone()), window, cx);
+                    cx.stop_propagation();
+                }),
+            ))
+            .child(sidebar_dropdown_item(
+                "pgam-add-folder",
+                UiIcon::FolderPlus,
+                "添加项目目录",
+                p.text_primary,
+                p,
+                cx.listener(move |app, _, _, cx| {
+                    app.project_group_add_menu_id = None;
+                    app.add_project_folder_dialog_with_group(Some(gid_add.clone()), cx);
+                    cx.stop_propagation();
+                }),
+            ))
     }
 
     fn render_project_add_dropdown(

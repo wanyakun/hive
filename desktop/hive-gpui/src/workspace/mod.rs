@@ -9,7 +9,7 @@ pub mod statusbar;
 pub mod titlebar;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,9 +17,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable, IntoElement,
-    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Render,
-    RenderImage, ScrollHandle, SharedString, Window, div, point, prelude::*, px,
+    App, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
+    IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
+    Pixels, Point, Render, RenderImage, ScrollHandle, SharedString, Window, div, point,
+    prelude::*, px,
 };
 
 use crate::agent_catalog::{agent_display_name, discover_all_agents, drivers_match};
@@ -171,6 +172,207 @@ pub enum ContextMenuKind {
         has_selection: bool,
         full_text: Option<String>,
     },
+}
+
+/// Strictly scopes sidebar drag-and-drop reordering so items can only be reordered
+/// among siblings at the exact same hierarchy level and parent container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarReorderScope {
+    ProjectGroups,
+    ProjectsInGroup { group_id: String },
+    UngroupedProjects,
+    SessionsInProject { project_root: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropEdge {
+    Before,
+    After,
+}
+
+#[derive(Debug, Clone)]
+pub enum SidebarClickAction {
+    ToggleProjectGroup { group_id: String },
+    SelectProject { repo_root: String },
+    SelectSession { session_id: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum SidebarDragState {
+    PendingPress {
+        token: u64,
+        scope: SidebarReorderScope,
+        item_id: String,
+        label: String,
+        down_pos: Point<Pixels>,
+        latest_pos: Point<Pixels>,
+        click_action: SidebarClickAction,
+    },
+    ActiveDrag {
+        scope: SidebarReorderScope,
+        item_id: String,
+        label: String,
+        cursor_pos: Point<Pixels>,
+        drop_target: Option<(String, DropEdge)>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SidebarRowHitbox {
+    pub scope: SidebarReorderScope,
+    pub item_id: String,
+    pub bounds: Bounds<Pixels>,
+}
+
+pub(crate) fn sidebar_item_id_matches(scope: &SidebarReorderScope, a: &str, b: &str) -> bool {
+    match scope {
+        SidebarReorderScope::ProjectsInGroup { .. } | SidebarReorderScope::UngroupedProjects => {
+            paths_refer_same_dir(a, b)
+        }
+        SidebarReorderScope::ProjectGroups | SidebarReorderScope::SessionsInProject { .. } => {
+            a == b
+        }
+    }
+}
+
+pub(crate) fn reorder_items_by_edge<T: Clone>(
+    items: &mut Vec<T>,
+    dragged_id: &str,
+    target_id: &str,
+    edge: DropEdge,
+    matches_id: impl Fn(&T, &str) -> bool,
+) -> bool {
+    let Some(src_idx) = items.iter().position(|it| matches_id(it, dragged_id)) else {
+        return false;
+    };
+    let Some(orig_dst_idx) = items.iter().position(|it| matches_id(it, target_id)) else {
+        return false;
+    };
+    if src_idx == orig_dst_idx {
+        return false;
+    }
+    let final_idx_preview = match edge {
+        DropEdge::Before => {
+            if src_idx < orig_dst_idx {
+                orig_dst_idx - 1
+            } else {
+                orig_dst_idx
+            }
+        }
+        DropEdge::After => {
+            if src_idx < orig_dst_idx {
+                orig_dst_idx
+            } else {
+                orig_dst_idx + 1
+            }
+        }
+    };
+    if final_idx_preview == src_idx {
+        return false;
+    }
+    let item = items.remove(src_idx);
+    let Some(new_dst_idx) = items.iter().position(|it| matches_id(it, target_id)) else {
+        items.insert(src_idx.min(items.len()), item);
+        return false;
+    };
+    let insert_idx = match edge {
+        DropEdge::Before => new_dst_idx,
+        DropEdge::After => new_dst_idx + 1,
+    };
+    items.insert(insert_idx.min(items.len()), item);
+    true
+}
+
+pub(crate) fn compute_sidebar_drop_target_from_hitboxes(
+    hitboxes: &[SidebarRowHitbox],
+    scope: &SidebarReorderScope,
+    dragged_id: &str,
+    pos: Point<Pixels>,
+) -> Option<(String, DropEdge)> {
+    let mut siblings: Vec<&SidebarRowHitbox> =
+        hitboxes.iter().filter(|r| &r.scope == scope).collect();
+    if siblings.len() < 2 {
+        return None;
+    }
+    siblings.sort_by(|a, b| f32::from(a.bounds.top()).total_cmp(&f32::from(b.bounds.top())));
+
+    let min_left = siblings
+        .iter()
+        .map(|r| f32::from(r.bounds.left()))
+        .fold(f32::INFINITY, f32::min);
+    let max_right = siblings
+        .iter()
+        .map(|r| f32::from(r.bounds.right()))
+        .fold(f32::NEG_INFINITY, f32::max);
+    let px_x = f32::from(pos.x);
+    if px_x < min_left - 48.0 || px_x > max_right + 80.0 {
+        return None;
+    }
+
+    let py_y = f32::from(pos.y);
+    for r in &siblings {
+        let top = f32::from(r.bounds.top());
+        let bottom = f32::from(r.bounds.bottom());
+        if py_y >= top && py_y <= bottom {
+            if sidebar_item_id_matches(scope, &r.item_id, dragged_id) {
+                return None;
+            }
+            let mid_y = (top + bottom) * 0.5;
+            let edge = if py_y < mid_y {
+                DropEdge::Before
+            } else {
+                DropEdge::After
+            };
+            return Some((r.item_id.clone(), edge));
+        }
+    }
+
+    // Gentle edge snap within 36px above first / below last sibling, while rejecting distant
+    // cross-group or cross-level regions.
+    const EDGE_SNAP_PX: f32 = 36.0;
+    let first = siblings[0];
+    let first_top = f32::from(first.bounds.top());
+    if py_y < first_top {
+        if first_top - py_y <= EDGE_SNAP_PX
+            && !sidebar_item_id_matches(scope, &first.item_id, dragged_id)
+        {
+            return Some((first.item_id.clone(), DropEdge::Before));
+        }
+        return None;
+    }
+    let last = siblings[siblings.len() - 1];
+    let last_bottom = f32::from(last.bounds.bottom());
+    if py_y > last_bottom {
+        if py_y - last_bottom <= EDGE_SNAP_PX
+            && !sidebar_item_id_matches(scope, &last.item_id, dragged_id)
+        {
+            return Some((last.item_id.clone(), DropEdge::After));
+        }
+        return None;
+    }
+
+    // Inside vertical gap between two siblings of the same scope (e.g. expanded child rows).
+    for pair in siblings.windows(2) {
+        let prev = pair[0];
+        let next = pair[1];
+        let prev_bottom = f32::from(prev.bounds.bottom());
+        let next_top = f32::from(next.bounds.top());
+        if py_y > prev_bottom && py_y < next_top {
+            if sidebar_item_id_matches(scope, &prev.item_id, dragged_id)
+                || sidebar_item_id_matches(scope, &next.item_id, dragged_id)
+            {
+                return None;
+            }
+            let mid_gap = (prev_bottom + next_top) * 0.5;
+            return if py_y < mid_gap {
+                Some((prev.item_id.clone(), DropEdge::After))
+            } else {
+                Some((next.item_id.clone(), DropEdge::Before))
+            };
+        }
+    }
+
+    None
 }
 
 /// Identifies a selectable read-only preview surface (`(tab_id, pane_tag, surface_kind)`),
@@ -1271,6 +1473,10 @@ pub struct WorkspaceApp {
     pub new_tab_menu_open: bool,
     pub new_tab_target_secondary: bool,
     pub project_add_menu_open: bool,
+    pub project_group_add_menu_id: Option<String>,
+    pub sidebar_drag: Option<SidebarDragState>,
+    pub sidebar_drag_seq: u64,
+    pub sidebar_row_bounds: Rc<RefCell<Vec<SidebarRowHitbox>>>,
     pub show_hidden_projects: bool,
     pub context_menu: Option<ContextMenuState>,
     pub terminal_link_popover: Option<TerminalLinkPopoverState>,
@@ -1291,7 +1497,6 @@ pub struct WorkspaceApp {
     // Daemon & collaboration state
     pub daemon_online: bool,
     pub sessions: Vec<Session>,
-    pub collapsed_home_group: bool,
     pub collapsed_projects: HashSet<String>,
     pub collapsed_sessions: HashSet<String>,
     pub collapsed_abnormal_groups: HashSet<String>,
@@ -1767,6 +1972,10 @@ impl WorkspaceApp {
             new_tab_menu_open: false,
             new_tab_target_secondary: false,
             project_add_menu_open: false,
+            project_group_add_menu_id: None,
+            sidebar_drag: None,
+            sidebar_drag_seq: 0,
+            sidebar_row_bounds: Rc::new(RefCell::new(Vec::new())),
             show_hidden_projects: false,
             context_menu: None,
             terminal_link_popover: None,
@@ -1785,7 +1994,6 @@ impl WorkspaceApp {
             ports_show_external: false,
             daemon_online: false,
             sessions: Vec::new(),
-            collapsed_home_group: false,
             collapsed_projects: initial_collapsed_projects,
             collapsed_sessions: initial_collapsed_sessions,
             collapsed_abnormal_groups: HashSet::new(),
@@ -2087,8 +2295,9 @@ impl WorkspaceApp {
         cx.notify();
     }
 
-    /// Computes deduplicated L1 project directories (merging pinned projects + all sessions' repo_roots,
-    /// canonicalizing macOS `/tmp` -> `/private/tmp` symlinks so identical directories never appear twice).
+    /// Computes deduplicated L1 project directories preserving user-defined `pinned_projects`
+    /// ordering and per-project `project_session_orders` (canonicalizing macOS `/tmp` -> `/private/tmp`
+    /// symlinks so identical directories never appear twice).
     pub fn project_groups(&self) -> Vec<(String, Vec<Session>)> {
         let canonical_key = |raw: &str| -> String {
             let trimmed = raw.trim();
@@ -2099,23 +2308,254 @@ impl WorkspaceApp {
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|_| trimmed.to_string())
         };
-        let mut by_root: BTreeMap<String, Vec<Session>> = BTreeMap::new();
+        let mut ordered_roots: Vec<String> = Vec::new();
+        let mut by_root: HashMap<String, Vec<Session>> = HashMap::new();
         for p in &self.prefs.pinned_projects {
             let trimmed = p.trim();
             if !trimmed.is_empty() {
-                by_root.entry(canonical_key(trimmed)).or_default();
+                let key = canonical_key(trimmed);
+                if !by_root.contains_key(&key) {
+                    ordered_roots.push(key.clone());
+                    by_root.insert(key, Vec::new());
+                }
             }
         }
+        let mut extra_roots: BTreeSet<String> = BTreeSet::new();
         for s in &self.sessions {
-            by_root
-                .entry(canonical_key(&s.repo_root))
-                .or_default()
-                .push(s.clone());
+            let key = canonical_key(&s.repo_root);
+            if !by_root.contains_key(&key) {
+                extra_roots.insert(key.clone());
+            }
+            by_root.entry(key).or_default().push(s.clone());
         }
-        for list in by_root.values_mut() {
-            list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+        for key in extra_roots {
+            ordered_roots.push(key);
         }
-        by_root.into_iter().collect()
+
+        ordered_roots
+            .into_iter()
+            .filter_map(|root| {
+                let mut list = by_root.remove(&root)?;
+                list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+                let saved_order = self
+                    .prefs
+                    .project_session_orders
+                    .get(&root)
+                    .or_else(|| {
+                        self.prefs
+                            .project_session_orders
+                            .iter()
+                            .find(|(k, _)| paths_refer_same_dir(k, &root))
+                            .map(|(_, v)| v)
+                    });
+                if let Some(order) = saved_order {
+                    if !order.is_empty() {
+                        list.sort_by_key(|s| {
+                            order
+                                .iter()
+                                .position(|id| id == &s.id)
+                                .unwrap_or(usize::MAX)
+                        });
+                    }
+                }
+                Some((root, list))
+            })
+            .collect()
+    }
+
+    pub fn execute_sidebar_click_action(
+        &mut self,
+        action: SidebarClickAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            SidebarClickAction::ToggleProjectGroup { group_id } => {
+                self.toggle_project_group_collapsed(&group_id, cx);
+            }
+            SidebarClickAction::SelectProject { repo_root } => {
+                self.select_project_root(repo_root, cx);
+            }
+            SidebarClickAction::SelectSession { session_id } => {
+                self.collapsed_sessions.remove(&session_id);
+                if self.active_session_id == session_id {
+                    self.left_focus_is_project = false;
+                    self.history_scope = crate::agent_history::HistoryScope::Session;
+                    self.save_prefs();
+                    cx.notify();
+                } else {
+                    self.select_session(session_id, cx);
+                }
+            }
+        }
+    }
+
+    pub fn begin_sidebar_long_press(
+        &mut self,
+        scope: SidebarReorderScope,
+        item_id: String,
+        label: String,
+        down_pos: Point<Pixels>,
+        click_action: SidebarClickAction,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sidebar_search_input.read(cx).text().trim().is_empty() {
+            self.execute_sidebar_click_action(click_action, cx);
+            return;
+        }
+        self.project_add_menu_open = false;
+        self.project_group_add_menu_id = None;
+        self.sidebar_drag_seq = self.sidebar_drag_seq.wrapping_add(1);
+        let token = self.sidebar_drag_seq;
+        self.sidebar_drag = Some(SidebarDragState::PendingPress {
+            token,
+            scope,
+            item_id,
+            label,
+            down_pos,
+            latest_pos: down_pos,
+            click_action,
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(220))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let promoted = match &app.sidebar_drag {
+                    Some(SidebarDragState::PendingPress {
+                        token: t,
+                        scope,
+                        item_id,
+                        label,
+                        latest_pos,
+                        ..
+                    }) if *t == token => {
+                        let drop_target = {
+                            let hitboxes = app.sidebar_row_bounds.borrow();
+                            compute_sidebar_drop_target_from_hitboxes(
+                                &hitboxes,
+                                scope,
+                                item_id,
+                                *latest_pos,
+                            )
+                        };
+                        Some(SidebarDragState::ActiveDrag {
+                            scope: scope.clone(),
+                            item_id: item_id.clone(),
+                            label: label.clone(),
+                            cursor_pos: *latest_pos,
+                            drop_target,
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(active) = promoted {
+                    app.sidebar_drag = Some(active);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn apply_sidebar_reorder(
+        &mut self,
+        scope: &SidebarReorderScope,
+        dragged_id: &str,
+        target_id: &str,
+        edge: DropEdge,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = match scope {
+            SidebarReorderScope::ProjectGroups => reorder_items_by_edge(
+                &mut self.prefs.project_groups,
+                dragged_id,
+                target_id,
+                edge,
+                |g, id| g.id == id,
+            ),
+            SidebarReorderScope::ProjectsInGroup { group_id } => {
+                if let Some(grp) = self
+                    .prefs
+                    .project_groups
+                    .iter_mut()
+                    .find(|g| &g.id == group_id)
+                {
+                    reorder_items_by_edge(
+                        &mut grp.projects,
+                        dragged_id,
+                        target_id,
+                        edge,
+                        |p, id| paths_refer_same_dir(p, id),
+                    )
+                } else {
+                    false
+                }
+            }
+            SidebarReorderScope::UngroupedProjects => {
+                // Materialize all current project roots into `pinned_projects` first so
+                // reordering also covers session-discovered projects.
+                let current_roots: Vec<String> = self
+                    .project_groups()
+                    .into_iter()
+                    .map(|(root, _)| root)
+                    .collect();
+                for root in current_roots {
+                    if !self
+                        .prefs
+                        .pinned_projects
+                        .iter()
+                        .any(|p| paths_refer_same_dir(p, &root))
+                    {
+                        self.prefs.pinned_projects.push(root);
+                    }
+                }
+                reorder_items_by_edge(
+                    &mut self.prefs.pinned_projects,
+                    dragged_id,
+                    target_id,
+                    edge,
+                    |p, id| paths_refer_same_dir(p, id),
+                )
+            }
+            SidebarReorderScope::SessionsInProject { project_root } => {
+                let canon_root = std::fs::canonicalize(project_root)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| project_root.clone());
+                let mut session_ids: Vec<String> = self
+                    .project_groups()
+                    .into_iter()
+                    .find(|(r, _)| paths_refer_same_dir(r, &canon_root))
+                    .map(|(_, list)| list.into_iter().map(|s| s.id).collect())
+                    .unwrap_or_default();
+                let moved = reorder_items_by_edge(
+                    &mut session_ids,
+                    dragged_id,
+                    target_id,
+                    edge,
+                    |sid, id| sid == id,
+                );
+                if moved {
+                    let old_keys: Vec<String> = self
+                        .prefs
+                        .project_session_orders
+                        .keys()
+                        .filter(|k| paths_refer_same_dir(k, &canon_root))
+                        .cloned()
+                        .collect();
+                    for k in old_keys {
+                        self.prefs.project_session_orders.remove(&k);
+                    }
+                    self.prefs
+                        .project_session_orders
+                        .insert(canon_root, session_ids);
+                }
+                moved
+            }
+        };
+        if changed {
+            self.save_prefs();
+            cx.notify();
+        }
     }
 
     pub fn active_session(&self) -> Option<&Session> {
@@ -4404,6 +4844,7 @@ impl WorkspaceApp {
         self.webview_host.borrow_mut().hide();
         self.new_tab_menu_open = false;
         self.project_add_menu_open = false;
+        self.project_group_add_menu_id = None;
         self.context_menu = None;
         self.terminal_link_popover = None;
         self.quick_commands_open = false;
@@ -4429,6 +4870,7 @@ impl WorkspaceApp {
         self.terminal_link_popover = None;
         self.new_tab_menu_open = false;
         self.project_add_menu_open = false;
+        self.project_group_add_menu_id = None;
         match mode {
             NavRailMode::Settings => {
                 self.open_settings(None, cx);
@@ -4857,14 +5299,14 @@ impl WorkspaceApp {
         }
     }
 
-    /// Expands all project groups, home group, projects, Hive sessions, and inner member groups
+    /// Expands all project groups, projects, Hive sessions, and inner member groups
     /// in the left sidebar tree.
     pub fn expand_all_sidebar_tree(&mut self, cx: &mut Context<Self>) {
         self.project_add_menu_open = false;
+        self.project_group_add_menu_id = None;
         for g in &mut self.prefs.project_groups {
             g.collapsed = false;
         }
-        self.collapsed_home_group = false;
         self.collapsed_projects.clear();
         self.collapsed_sessions.clear();
         self.collapsed_abnormal_groups.clear();
@@ -4879,6 +5321,7 @@ impl WorkspaceApp {
     /// in the left sidebar tree while keeping ungrouped top-level project rows scannable.
     pub fn collapse_all_sidebar_tree(&mut self, cx: &mut Context<Self>) {
         self.project_add_menu_open = false;
+        self.project_group_add_menu_id = None;
         for g in &mut self.prefs.project_groups {
             g.collapsed = true;
         }
@@ -4904,6 +5347,7 @@ impl WorkspaceApp {
     /// session (or focused split pane) and schedules an immediate scroll-into-view in the left tree.
     pub fn locate_active_agent_in_sidebar(&mut self, cx: &mut Context<Self>) {
         self.project_add_menu_open = false;
+        self.project_group_add_menu_id = None;
         if !self.sidebar_search_input.read(cx).text().trim().is_empty() {
             self.sidebar_search_input.update(cx, |f, cx| f.clear(cx));
         }
@@ -4955,18 +5399,13 @@ impl WorkspaceApp {
             {
                 self.show_hidden_projects = true;
             }
-            let mut in_custom_group = false;
             for g in &mut self.prefs.project_groups {
                 if g.projects
                     .iter()
                     .any(|p_root| paths_refer_same_dir(p_root, &repo_root))
                 {
                     g.collapsed = false;
-                    in_custom_group = true;
                 }
-            }
-            if !in_custom_group {
-                self.collapsed_home_group = false;
             }
             self.collapsed_projects
                 .retain(|p| !paths_refer_same_dir(p, &repo_root));
@@ -5481,6 +5920,7 @@ impl WorkspaceApp {
                     this.webview_host.borrow_mut().hide();
                     this.new_tab_menu_open = false;
                     this.project_add_menu_open = false;
+                    this.project_group_add_menu_id = None;
                     this.context_menu = None;
                     this.attachments_popover_tab = None;
                     this.hovered_attachment_card = None;
@@ -6023,12 +6463,18 @@ impl WorkspaceApp {
         group_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        let norm = std::fs::canonicalize(repo_root)
+            .unwrap_or_else(|_| PathBuf::from(repo_root))
+            .to_string_lossy()
+            .to_string();
         for g in &mut self.prefs.project_groups {
-            g.projects.retain(|p| p != repo_root);
+            g.projects.retain(|p| !paths_refer_same_dir(p, &norm));
         }
         if let Some(gid) = group_id {
             if let Some(g) = self.prefs.project_groups.iter_mut().find(|g| g.id == gid) {
-                g.projects.push(repo_root.to_string());
+                if !g.projects.iter().any(|p| paths_refer_same_dir(p, &norm)) {
+                    g.projects.push(norm);
+                }
             }
         }
         self.save_prefs();
@@ -7080,6 +7526,8 @@ impl WorkspaceApp {
         self.webview_host.borrow_mut().hide();
         self.new_tab_menu_open = false;
         self.project_add_menu_open = false;
+        self.project_group_add_menu_id = None;
+        self.sidebar_drag = None;
         self.terminal_link_popover = None;
         self.context_menu = Some(ContextMenuState { kind, x, y });
         cx.notify();
@@ -7138,6 +7586,7 @@ impl WorkspaceApp {
     pub fn request_quit_completely(&mut self, cx: &mut Context<Self>) {
         self.new_tab_menu_open = false;
         self.project_add_menu_open = false;
+        self.project_group_add_menu_id = None;
         self.context_menu = None;
         self.quota_popover_open = false;
         self.resource_popover_open = false;
@@ -8879,6 +9328,7 @@ impl WorkspaceApp {
             self.quota_popover_open = false;
             self.new_tab_menu_open = false;
             self.project_add_menu_open = false;
+            self.project_group_add_menu_id = None;
             self.context_menu = None;
             self.hovered_attachment_card = None;
             self.webview_host.borrow_mut().hide();
@@ -8894,6 +9344,7 @@ impl WorkspaceApp {
             self.quota_popover_open = false;
             self.new_tab_menu_open = false;
             self.project_add_menu_open = false;
+            self.project_group_add_menu_id = None;
             self.context_menu = None;
             self.hovered_attachment_card = None;
             self.webview_host.borrow_mut().hide();
@@ -9885,6 +10336,9 @@ impl WorkspaceApp {
         self.quick_commands_open = false;
         self.terminal_link_popover = None;
         self.new_tab_menu_open = false;
+        self.project_add_menu_open = false;
+        self.project_group_add_menu_id = None;
+        self.sidebar_drag = None;
         self.context_menu = None;
         self.modal = Some(modal);
         cx.notify();
@@ -9898,6 +10352,7 @@ impl WorkspaceApp {
     }
 
     pub fn add_project_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        self.project_group_add_menu_id = None;
         self.add_project_folder_dialog_with_group(None, cx);
     }
 
@@ -9907,6 +10362,8 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         self.webview_host.borrow_mut().hide();
+        self.project_add_menu_open = false;
+        self.project_group_add_menu_id = None;
         self.pending_project_target_group_id = target_group_id;
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -9962,6 +10419,8 @@ impl WorkspaceApp {
                     g.collapsed = false;
                 }
                 self.assign_project_to_group(&norm, Some(&gid), cx);
+            } else {
+                self.assign_project_to_group(&norm, None, cx);
             }
             self.selected_project_root = norm.clone();
             self.collapsed_projects
@@ -10105,6 +10564,8 @@ impl WorkspaceApp {
                 g.collapsed = false;
             }
             self.assign_project_to_group(&norm, Some(&gid), cx);
+        } else {
+            self.assign_project_to_group(&norm, None, cx);
         }
         self.save_prefs();
 
@@ -11298,6 +11759,8 @@ impl WorkspaceApp {
     }
 
     pub fn open_create_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_group_add_menu_id = None;
+        self.pending_project_target_group_id = None;
         self.open_create_project_modal_for_group(None, window, cx);
     }
 
@@ -11755,6 +12218,8 @@ impl WorkspaceApp {
                 g.collapsed = false;
             }
             self.assign_project_to_group(&planned_root, Some(gid), cx);
+        } else {
+            self.assign_project_to_group(&planned_root, None, cx);
         }
         self.collapsed_projects
             .retain(|p| !paths_refer_same_dir(p, &planned_root));
@@ -12651,6 +13116,13 @@ impl WorkspaceApp {
         let cmd = ks.modifiers.platform;
         let shift = ks.modifiers.shift;
 
+        if self.sidebar_drag.is_some() && ks.key == "escape" {
+            self.sidebar_drag = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
         // Command palette keyboard navigation when open.
         if matches!(self.modal, Some(ModalState::CommandPalette { .. })) {
             let count = self.command_palette_items(cx).len();
@@ -12919,6 +13391,41 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         if self.dragging_splitter.is_none() {
+            if let Some(drag) = &mut self.sidebar_drag {
+                match drag {
+                    SidebarDragState::PendingPress {
+                        down_pos,
+                        latest_pos,
+                        ..
+                    } => {
+                        let dx = f32::from(event.position.x) - f32::from(down_pos.x);
+                        let dy = f32::from(event.position.y) - f32::from(down_pos.y);
+                        if dx.hypot(dy) > 18.0 {
+                            self.sidebar_drag = None;
+                        } else {
+                            *latest_pos = event.position;
+                        }
+                    }
+                    SidebarDragState::ActiveDrag {
+                        scope,
+                        item_id,
+                        cursor_pos,
+                        drop_target,
+                        ..
+                    } => {
+                        *cursor_pos = event.position;
+                        let hitboxes = self.sidebar_row_bounds.borrow();
+                        *drop_target = compute_sidebar_drop_target_from_hitboxes(
+                            &hitboxes,
+                            scope,
+                            item_id,
+                            event.position,
+                        );
+                        cx.notify();
+                    }
+                }
+                return;
+            }
             let mut updated_preview = false;
             for st in self.preview_surfaces.values_mut() {
                 if st.is_dragging {
@@ -13007,6 +13514,26 @@ impl WorkspaceApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(drag) = self.sidebar_drag.take() {
+            match drag {
+                SidebarDragState::PendingPress { click_action, .. } => {
+                    self.execute_sidebar_click_action(click_action, cx);
+                }
+                SidebarDragState::ActiveDrag {
+                    scope,
+                    item_id,
+                    drop_target,
+                    ..
+                } => {
+                    if let Some((target_id, edge)) = drop_target {
+                        self.apply_sidebar_reorder(&scope, &item_id, &target_id, edge, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
         let mut stopped_preview_drag = false;
         for st in self.preview_surfaces.values_mut() {
             if st.is_dragging {
@@ -13323,6 +13850,7 @@ impl Render for WorkspaceApp {
             || self.settings_open
             || self.new_tab_menu_open
             || self.project_add_menu_open
+            || self.project_group_add_menu_id.is_some()
             || self.context_menu.is_some()
             || self.terminal_link_popover.is_some()
             || self.attachments_popover_tab.is_some()
@@ -13605,6 +14133,72 @@ impl Render for WorkspaceApp {
         };
         if let Some(card) = self.render_update_card(update_bottom, cx) {
             root = root.child(card);
+        }
+
+        // Floating drag capsule when long-press reordering a sidebar item
+        if let Some(SidebarDragState::ActiveDrag {
+            scope,
+            label,
+            cursor_pos,
+            drop_target,
+            ..
+        }) = &self.sidebar_drag
+        {
+            let scope_tag = match scope {
+                SidebarReorderScope::ProjectGroups => "项目组排序",
+                SidebarReorderScope::ProjectsInGroup { .. } => "组内项目排序",
+                SidebarReorderScope::UngroupedProjects => "项目排序",
+                SidebarReorderScope::SessionsInProject { .. } => "会话排序",
+            };
+            let drag_left = (f32::from(cursor_pos.x) + 14.0).min((win_w - 220.0).max(8.0));
+            let drag_top = (f32::from(cursor_pos.y) + 10.0).max(8.0);
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(drag_left))
+                    .top(px(drag_top))
+                    .max_w(px(210.0))
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .bg(p.bg_elevated)
+                    .border_1()
+                    .border_color(if drop_target.is_some() {
+                        p.accent
+                    } else {
+                        p.border_strong
+                    })
+                    .shadow_lg()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(crate::theme::ui_px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .truncate()
+                            .child(label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded(px(3.0))
+                            .bg(if drop_target.is_some() {
+                                p.accent_bg
+                            } else {
+                                p.bg_shell_input
+                            })
+                            .text_size(crate::theme::ui_px(9.5))
+                            .text_color(if drop_target.is_some() {
+                                p.accent
+                            } else {
+                                p.text_muted
+                            })
+                            .child(scope_tag),
+                    ),
+            );
         }
 
         // Top-level modal overlay (Cmd+K command palette, dialogs, theme picker)
@@ -16083,6 +16677,194 @@ mod tests {
         assert_eq!(
             format_agent_notification_title("", "", "", "待处理"),
             "Hive/default - Agent 待处理"
+        );
+    }
+
+    #[test]
+    fn test_reorder_items_by_edge_before_after_and_noop() {
+        let mut list = vec!["a", "b", "c", "d"];
+        // Move "a" after "c" -> ["b", "c", "a", "d"]
+        assert!(reorder_items_by_edge(
+            &mut list,
+            "a",
+            "c",
+            DropEdge::After,
+            |s, id| *s == id,
+        ));
+        assert_eq!(list, vec!["b", "c", "a", "d"]);
+
+        // Move "d" before "b" -> ["d", "b", "c", "a"]
+        assert!(reorder_items_by_edge(
+            &mut list,
+            "d",
+            "b",
+            DropEdge::Before,
+            |s, id| *s == id,
+        ));
+        assert_eq!(list, vec!["d", "b", "c", "a"]);
+
+        // Adjacent no-op: "d" before "b" is already in place
+        assert!(!reorder_items_by_edge(
+            &mut list,
+            "d",
+            "b",
+            DropEdge::Before,
+            |s, id| *s == id,
+        ));
+        // Adjacent no-op: "b" after "d" is already in place
+        assert!(!reorder_items_by_edge(
+            &mut list,
+            "b",
+            "d",
+            DropEdge::After,
+            |s, id| *s == id,
+        ));
+        // Self target returns false
+        assert!(!reorder_items_by_edge(
+            &mut list,
+            "c",
+            "c",
+            DropEdge::Before,
+            |s, id| *s == id,
+        ));
+        assert_eq!(list, vec!["d", "b", "c", "a"]);
+    }
+
+    #[test]
+    fn test_sidebar_drop_target_enforces_strict_same_scope_isolation() {
+        let mk_box = |scope: SidebarReorderScope, id: &str, top: f32, height: f32| SidebarRowHitbox {
+            scope,
+            item_id: id.to_string(),
+            bounds: Bounds::new(
+                point(px(40.0), px(top)),
+                gpui::size(px(220.0), px(height)),
+            ),
+        };
+        let hitboxes = vec![
+            mk_box(SidebarReorderScope::ProjectGroups, "g1", 80.0, 26.0),
+            mk_box(
+                SidebarReorderScope::ProjectsInGroup {
+                    group_id: "g1".into(),
+                },
+                "/repo/a",
+                110.0,
+                28.0,
+            ),
+            mk_box(
+                SidebarReorderScope::ProjectsInGroup {
+                    group_id: "g1".into(),
+                },
+                "/repo/b",
+                142.0,
+                28.0,
+            ),
+            mk_box(
+                SidebarReorderScope::SessionsInProject {
+                    project_root: "/repo/a".into(),
+                },
+                "s1",
+                174.0,
+                34.0,
+            ),
+            mk_box(
+                SidebarReorderScope::SessionsInProject {
+                    project_root: "/repo/a".into(),
+                },
+                "s2",
+                212.0,
+                34.0,
+            ),
+            mk_box(SidebarReorderScope::ProjectGroups, "g2", 260.0, 26.0),
+            mk_box(
+                SidebarReorderScope::ProjectsInGroup {
+                    group_id: "g2".into(),
+                },
+                "/repo/c",
+                290.0,
+                28.0,
+            ),
+            mk_box(SidebarReorderScope::UngroupedProjects, "/repo/u1", 340.0, 28.0),
+            mk_box(SidebarReorderScope::UngroupedProjects, "/repo/u2", 372.0, 28.0),
+        ];
+
+        // Same-group project reorder succeeds (upper half -> Before, lower half -> After)
+        let scope_g1 = SidebarReorderScope::ProjectsInGroup {
+            group_id: "g1".into(),
+        };
+        assert_eq!(
+            compute_sidebar_drop_target_from_hitboxes(
+                &hitboxes,
+                &scope_g1,
+                "/repo/a",
+                point(px(120.0), px(148.0)),
+            ),
+            Some(("/repo/b".to_string(), DropEdge::Before))
+        );
+        assert_eq!(
+            compute_sidebar_drop_target_from_hitboxes(
+                &hitboxes,
+                &scope_g1,
+                "/repo/a",
+                point(px(120.0), px(164.0)),
+            ),
+            Some(("/repo/b".to_string(), DropEdge::After))
+        );
+
+        // Cross-group drag: dragging g1 project over g2 project or ungrouped project is rejected
+        assert_eq!(
+            compute_sidebar_drop_target_from_hitboxes(
+                &hitboxes,
+                &scope_g1,
+                "/repo/a",
+                point(px(120.0), px(300.0)),
+            ),
+            None
+        );
+        assert_eq!(
+            compute_sidebar_drop_target_from_hitboxes(
+                &hitboxes,
+                &scope_g1,
+                "/repo/a",
+                point(px(120.0), px(350.0)),
+            ),
+            None
+        );
+
+        // Cross-level drag: dragging a Session over a ProjectGroup or another project is rejected
+        let scope_sess_a = SidebarReorderScope::SessionsInProject {
+            project_root: "/repo/a".into(),
+        };
+        assert_eq!(
+            compute_sidebar_drop_target_from_hitboxes(
+                &hitboxes,
+                &scope_sess_a,
+                "s1",
+                point(px(120.0), px(90.0)),
+            ),
+            None
+        );
+        assert_eq!(
+            compute_sidebar_drop_target_from_hitboxes(
+                &hitboxes,
+                &scope_sess_a,
+                "s1",
+                point(px(120.0), px(220.0)),
+            ),
+            Some(("s2".to_string(), DropEdge::Before))
+        );
+
+        // Single-item group cannot produce any drop target
+        let scope_g2 = SidebarReorderScope::ProjectsInGroup {
+            group_id: "g2".into(),
+        };
+        assert_eq!(
+            compute_sidebar_drop_target_from_hitboxes(
+                &hitboxes,
+                &scope_g2,
+                "/repo/c",
+                point(px(120.0), px(300.0)),
+            ),
+            None
         );
     }
 }

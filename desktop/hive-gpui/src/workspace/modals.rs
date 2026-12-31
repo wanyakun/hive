@@ -3314,7 +3314,7 @@ impl WorkspaceApp {
                             .line_height(px(20.0))
                             .text_color(p.text_secondary)
                             .child(format!(
-                                "此操作仅移除项目组「{gname}」，组内项目仍会保留在主目录列表中。"
+                                "此操作仅移除项目组「{gname}」，组内项目仍会保留在顶层项目列表中。"
                             )),
                     )
                     .child(
