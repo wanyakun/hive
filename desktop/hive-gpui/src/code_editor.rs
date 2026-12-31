@@ -583,6 +583,7 @@ pub struct CodeEditorView {
     scroll_y: f32,
     scroll_x: f32,
     word_wrap: bool,
+    read_only: bool,
     max_line_cols: usize,
     observed_max_line_px: f32,
     mono_col_px: f32,
@@ -649,6 +650,7 @@ impl CodeEditorView {
             scroll_y: 0.0,
             scroll_x: 0.0,
             word_wrap: true,
+            read_only: false,
             max_line_cols,
             observed_max_line_px: 0.0,
             mono_col_px: 7.55,
@@ -667,6 +669,15 @@ impl CodeEditorView {
             self.scroll_x = 0.0;
         }
         self
+    }
+
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn set_word_wrap(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -746,6 +757,9 @@ impl CodeEditorView {
         window: Option<&Window>,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let (next_text, next_sel) =
             apply_markdown_format_to_text(&self.content, self.selected_range.clone(), action);
         if next_text == self.content && next_sel == self.selected_range {
@@ -1009,6 +1023,9 @@ impl CodeEditorView {
     }
 
     fn replace_range_internal(&mut self, range: Range<usize>, replacement: &str, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let start = self.clamp_to_char_boundary(range.start);
         let end = self.clamp_to_char_boundary(range.end).max(start);
         let norm = normalize_newlines(replacement);
@@ -1023,6 +1040,9 @@ impl CodeEditorView {
     }
 
     fn indent_selection(&mut self, unindent: bool, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let indent_unit = match self.ext.as_str() {
             "ts" | "tsx" | "js" | "jsx" | "json" | "yaml" | "yml" | "html" | "css" | "md" => "  ",
             _ => "    ",
@@ -1081,6 +1101,9 @@ impl CodeEditorView {
     }
 
     fn insert_newline_with_indent(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let start = self.selected_range.start;
         let line_idx = self.line_index_for_offset(start);
         let ls = self.line_starts[line_idx];
@@ -1094,6 +1117,9 @@ impl CodeEditorView {
     }
 
     fn undo(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if let Some((prev_text, prev_sel)) = self.undo_stack.pop() {
             self.redo_stack
                 .push((self.content.clone(), self.selected_range.clone()));
@@ -1108,6 +1134,9 @@ impl CodeEditorView {
     }
 
     fn redo(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if let Some((next_text, next_sel)) = self.redo_stack.pop() {
             self.undo_stack
                 .push((self.content.clone(), self.selected_range.clone()));
@@ -1393,19 +1422,27 @@ impl CodeEditorView {
 
         match ks.key.as_str() {
             "s" if primary => {
-                cx.emit(CodeEditorEvent::SaveRequested);
+                if !self.read_only {
+                    cx.emit(CodeEditorEvent::SaveRequested);
+                }
                 cx.stop_propagation();
             }
             "z" if primary && shift => {
-                self.redo(cx);
+                if !self.read_only {
+                    self.redo(cx);
+                }
                 cx.stop_propagation();
             }
             "y" if primary => {
-                self.redo(cx);
+                if !self.read_only {
+                    self.redo(cx);
+                }
                 cx.stop_propagation();
             }
             "z" if primary => {
-                self.undo(cx);
+                if !self.read_only {
+                    self.undo(cx);
+                }
                 cx.stop_propagation();
             }
             "a" if primary => {
@@ -1423,7 +1460,7 @@ impl CodeEditorView {
                 cx.stop_propagation();
             }
             "x" if primary => {
-                if !self.selected_range.is_empty() {
+                if !self.read_only && !self.selected_range.is_empty() {
                     let s = self.content[self.selected_range.clone()].to_string();
                     cx.write_to_clipboard(ClipboardItem::new_string(s));
                     self.replace_range_internal(self.selected_range.clone(), "", cx);
@@ -1431,51 +1468,61 @@ impl CodeEditorView {
                 cx.stop_propagation();
             }
             "v" if primary => {
-                if let Some(txt) = crate::terminal::read_clipboard_text_robust(cx) {
-                    self.replace_range_internal(self.selected_range.clone(), &txt, cx);
+                if !self.read_only {
+                    if let Some(txt) = crate::terminal::read_clipboard_text_robust(cx) {
+                        self.replace_range_internal(self.selected_range.clone(), &txt, cx);
+                    }
                 }
                 cx.stop_propagation();
             }
             "enter" => {
-                self.insert_newline_with_indent(cx);
+                if !self.read_only {
+                    self.insert_newline_with_indent(cx);
+                }
                 cx.stop_propagation();
             }
             "tab" => {
-                self.indent_selection(shift, cx);
+                if !self.read_only {
+                    self.indent_selection(shift, cx);
+                }
                 cx.stop_propagation();
             }
             "backspace" => {
-                if self.selected_range.is_empty() {
-                    let cur = self.cursor_offset();
-                    let prev = if alt {
-                        self.prev_word_boundary(cur)
-                    } else if cmd {
-                        let li = self.line_index_for_offset(cur);
-                        self.line_starts[li]
+                if !self.read_only {
+                    if self.selected_range.is_empty() {
+                        let cur = self.cursor_offset();
+                        let prev = if alt {
+                            self.prev_word_boundary(cur)
+                        } else if cmd {
+                            let li = self.line_index_for_offset(cur);
+                            self.line_starts[li]
+                        } else {
+                            self.previous_boundary(cur)
+                        };
+                        if prev < cur {
+                            self.replace_range_internal(prev..cur, "", cx);
+                        }
                     } else {
-                        self.previous_boundary(cur)
-                    };
-                    if prev < cur {
-                        self.replace_range_internal(prev..cur, "", cx);
+                        self.replace_range_internal(self.selected_range.clone(), "", cx);
                     }
-                } else {
-                    self.replace_range_internal(self.selected_range.clone(), "", cx);
                 }
                 cx.stop_propagation();
             }
             "delete" => {
-                if self.selected_range.is_empty() {
-                    let cur = self.cursor_offset();
-                    let next = if alt {
-                        self.next_word_boundary(cur)
+                if !self.read_only {
+                    if self.selected_range.is_empty() {
+                        let cur = self.cursor_offset();
+                        let next = if alt {
+                            self.next_word_boundary(cur)
+                        } else {
+                            self.next_boundary(cur)
+                        };
+                        if next > cur {
+                            self.replace_range_internal(cur..next, "", cx);
+                        }
                     } else {
-                        self.next_boundary(cur)
-                    };
-                    if next > cur {
-                        self.replace_range_internal(cur..next, "", cx);
+                        self.replace_range_internal(self.selected_range.clone(), "", cx);
                     }
-                } else {
-                    self.replace_range_internal(self.selected_range.clone(), "", cx);
                 }
                 cx.stop_propagation();
             }
@@ -1628,6 +1675,9 @@ impl EntityInputHandler for CodeEditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -1645,6 +1695,9 @@ impl EntityInputHandler for CodeEditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -2192,12 +2245,13 @@ impl Element for CodeEditorCanvas {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (focus_handle, p, scroll_x) = {
+        let (focus_handle, p, scroll_x, read_only) = {
             let ed = self.editor.read(cx);
             (
                 ed.focus_handle.clone(),
                 ed.palette,
                 if ed.word_wrap { 0.0 } else { ed.scroll_x },
+                ed.read_only,
             )
         };
 
@@ -2268,7 +2322,7 @@ impl Element for CodeEditorCanvas {
                 cx,
             );
 
-            if focused {
+            if focused && !read_only {
                 if let Some(cur) = item.cursor_quad.take() {
                     window.paint_quad(cur);
                 }
@@ -2308,10 +2362,14 @@ impl Render for CodeEditorView {
             .cursor(CursorStyle::IBeam)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &crate::EditUndo, _window, cx| {
-                this.undo(cx);
+                if !this.read_only {
+                    this.undo(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &crate::EditRedo, _window, cx| {
-                this.redo(cx);
+                if !this.read_only {
+                    this.redo(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &crate::EditCopy, _window, cx| {
                 if !this.selected_range.is_empty() {
@@ -2320,15 +2378,17 @@ impl Render for CodeEditorView {
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::EditCut, _window, cx| {
-                if !this.selected_range.is_empty() {
+                if !this.read_only && !this.selected_range.is_empty() {
                     let s = this.content[this.selected_range.clone()].to_string();
                     cx.write_to_clipboard(ClipboardItem::new_string(s));
                     this.replace_range_internal(this.selected_range.clone(), "", cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::EditPaste, _window, cx| {
-                if let Some(txt) = crate::terminal::read_clipboard_text_robust(cx) {
-                    this.replace_range_internal(this.selected_range.clone(), &txt, cx);
+                if !this.read_only {
+                    if let Some(txt) = crate::terminal::read_clipboard_text_robust(cx) {
+                        this.replace_range_internal(this.selected_range.clone(), &txt, cx);
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::EditSelectAll, window, cx| {
@@ -2345,6 +2405,19 @@ impl Render for CodeEditorView {
             .child(CodeEditorCanvas {
                 editor: cx.entity().clone(),
             })
+    }
+}
+
+/// Pure key-policy guard shared between `CodeEditorView::on_key_down` and unit tests:
+/// read-only editors still allow copy/select-all and navigation keys while blocking all edits.
+pub(crate) fn allow_editor_key_action(read_only: bool, key: &str, primary: bool) -> bool {
+    if !read_only {
+        return true;
+    }
+    match key {
+        "c" | "a" if primary => true,
+        "left" | "right" | "up" | "down" | "home" | "end" | "pageup" | "pagedown" => true,
+        _ => false,
     }
 }
 
@@ -2484,5 +2557,30 @@ mod tests {
         // Word-wrap OFF + 160-col line (~1208px) in 700px viewport => bounded near ~610px, never 4000px
         let max_x = compute_max_scroll_x(false, 160, 7.55, 1208.0, 700.0);
         assert!(max_x > 500.0 && max_x < 700.0, "unexpected max_scroll_x={max_x}");
+    }
+
+    #[test]
+    fn test_read_only_editor_key_policy_allows_selection_copy_blocks_mutations() {
+        assert!(allow_editor_key_action(true, "c", true));
+        assert!(allow_editor_key_action(true, "a", true));
+        assert!(allow_editor_key_action(true, "left", false));
+        assert!(allow_editor_key_action(true, "down", false));
+        assert!(allow_editor_key_action(true, "home", false));
+        assert!(allow_editor_key_action(true, "end", false));
+
+        assert!(!allow_editor_key_action(true, "x", true));
+        assert!(!allow_editor_key_action(true, "v", true));
+        assert!(!allow_editor_key_action(true, "s", true));
+        assert!(!allow_editor_key_action(true, "z", true));
+        assert!(!allow_editor_key_action(true, "y", true));
+        assert!(!allow_editor_key_action(true, "enter", false));
+        assert!(!allow_editor_key_action(true, "tab", false));
+        assert!(!allow_editor_key_action(true, "backspace", false));
+        assert!(!allow_editor_key_action(true, "delete", false));
+
+        // Writable mode allows everything
+        assert!(allow_editor_key_action(false, "v", true));
+        assert!(allow_editor_key_action(false, "s", true));
+        assert!(allow_editor_key_action(false, "backspace", false));
     }
 }

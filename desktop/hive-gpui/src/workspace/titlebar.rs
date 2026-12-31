@@ -2717,6 +2717,57 @@ impl WorkspaceApp {
                         }),
                     ));
             }
+
+            ContextMenuKind::PreviewSelection {
+                surface,
+                has_selection,
+                full_text,
+            } => {
+                if has_selection {
+                    menu = menu.child(popover_menu_row(
+                        "ctx-prev-copy",
+                        UiIcon::Copy,
+                        "复制选中内容",
+                        "⌘C",
+                        p.text_primary,
+                        p,
+                        cx.listener(move |app, _, _, cx| {
+                            app.close_context_menu(cx);
+                            app.copy_preview_selection(surface, true, cx);
+                            cx.stop_propagation();
+                        }),
+                    ));
+                }
+                menu = menu.child(popover_menu_row(
+                    "ctx-prev-sel-all",
+                    UiIcon::FileText,
+                    "全选当前文档",
+                    "⌘A",
+                    p.text_primary,
+                    p,
+                    cx.listener(move |app, _, _, cx| {
+                        app.close_context_menu(cx);
+                        app.select_all_preview(surface, cx);
+                        cx.stop_propagation();
+                    }),
+                ));
+                if let Some(raw_all) = full_text {
+                    menu = menu.child(popover_menu_row(
+                        "ctx-prev-copy-all",
+                        UiIcon::Copy,
+                        "复制全文源码",
+                        "",
+                        p.text_secondary,
+                        p,
+                        cx.listener(move |app, _, _, cx| {
+                            app.close_context_menu(cx);
+                            cx.write_to_clipboard(ClipboardItem::new_string(raw_all.clone()));
+                            app.set_toast("已复制全文内容", false, cx);
+                            cx.stop_propagation();
+                        }),
+                    ));
+                }
+            }
         }
 
         menu

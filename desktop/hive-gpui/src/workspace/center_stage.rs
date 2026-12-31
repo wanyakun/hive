@@ -1,9 +1,12 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
     ClipboardItem, Context, CursorStyle, Focusable, FontStyle, FontWeight, HighlightStyle,
-    IntoElement, MouseButton, RenderImage, SharedString, StrikethroughStyle, StyledText,
-    UnderlineStyle, Window, anchored, canvas, deferred, div, img, point, prelude::*, px, relative,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    RenderImage, SharedString, StrikethroughStyle, StyledText, UnderlineStyle, Window, anchored,
+    canvas, deferred, div, img, point, prelude::*, px, relative,
 };
 
 use crate::code_editor::{CodeEditorView, MarkdownFormatAction};
@@ -18,8 +21,10 @@ use crate::text_input::TextField;
 use crate::theme::ThemePalette;
 use crate::webview_host::open_external_url;
 use crate::workspace::{
-    CreatingWorktreeProject, DragSplitter, ModalState, RepoProvisionStage, TabKind, WorkspaceApp,
-    format_relative_ts, recent_member_turn_events,
+    ContextMenuKind, CreatingWorktreeProject, DragSplitter, ModalState, PreviewSurfaceId,
+    PreviewTextPos, PreviewTextSegment, RepoProvisionStage, TabKind, WorkspaceApp,
+    clamp_str_char_boundary, format_relative_ts, hit_test_preview_segments,
+    recent_member_turn_events, select_word_range_in_str,
 };
 
 fn format_bytes_compact(bytes: u64) -> String {
@@ -1891,6 +1896,7 @@ impl WorkspaceApp {
             },
             File {
                 tab_id: u64,
+                root_dir: String,
                 rel_path: String,
                 ext: String,
                 content: FilePreviewContent,
@@ -1968,6 +1974,7 @@ impl WorkspaceApp {
                             is_shell: agent_driver.is_none(),
                         },
                         TabKind::FilePreview {
+                            root_dir,
                             rel_path,
                             ext,
                             content,
@@ -1980,6 +1987,7 @@ impl WorkspaceApp {
                             ..
                         } => TabViewSnapshot::File {
                             tab_id: tab.id,
+                            root_dir: root_dir.clone(),
                             rel_path: rel_path.clone(),
                             ext: ext.clone(),
                             content: content.clone(),
@@ -2354,6 +2362,7 @@ impl WorkspaceApp {
             }
             TabViewSnapshot::File {
                 tab_id,
+                root_dir,
                 rel_path,
                 ext,
                 content,
@@ -2366,6 +2375,7 @@ impl WorkspaceApp {
             } => self
                 .render_file_preview(
                     tab_id,
+                    &root_dir,
                     &rel_path,
                     &ext,
                     &content,
@@ -3039,8 +3049,9 @@ impl WorkspaceApp {
 
     #[allow(clippy::too_many_arguments)]
     fn render_file_preview(
-        &self,
+        &mut self,
         tab_id: u64,
+        root_dir: &str,
         rel_path: &str,
         ext: &str,
         content: &FilePreviewContent,
@@ -3187,6 +3198,10 @@ impl WorkspaceApp {
                         })
                         .collect();
 
+                    let csv_surface: PreviewSurfaceId = (tab_id, pane_tag, "csv");
+                    let csv_fh = self.ensure_preview_surface(csv_surface, cx);
+                    let mut csv_rec = self.begin_preview_recorder(csv_surface, p.term_selection);
+
                     let mut header_row = div()
                         .flex()
                         .items_center()
@@ -3208,8 +3223,11 @@ impl WorkspaceApp {
                                 .border_color(p.border)
                                 .child("#"),
                         );
+                    let h_len = table.headers.len();
                     for (c_idx, h_text) in table.headers.iter().enumerate() {
                         let cw = col_widths.get(c_idx).copied().unwrap_or(120.0);
+                        let sep = if c_idx + 1 < h_len { "\t" } else { "\n" };
+                        let cell_el = csv_rec.push_plain(h_text.clone(), sep, String::new());
                         header_row = header_row.child(
                             div()
                                 .w(px(cw))
@@ -3219,20 +3237,28 @@ impl WorkspaceApp {
                                 .border_r_1()
                                 .border_color(p.border)
                                 .truncate()
-                                .child(h_text.clone()),
+                                .child(cell_el),
                         );
                     }
 
-                    let mut table_scroll = div()
-                        .id(SharedString::from(format!("csv-table-scroll-{pane_tag}")))
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_scroll()
-                        .font_family(SharedString::from("Menlo"))
-                        .text_size(crate::theme::ui_px(11.5))
-                        .child(header_row);
+                    let mut table_scroll = attach_preview_selection_handlers(
+                        div()
+                            .id(SharedString::from(format!("csv-table-scroll-{pane_tag}")))
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_scroll()
+                            .font_family(SharedString::from("Menlo"))
+                            .text_size(crate::theme::ui_px(11.5))
+                            .child(header_row),
+                        csv_surface,
+                        csv_fh,
+                        pane_tag == "secondary",
+                        Some(raw_text.clone()),
+                        None,
+                        cx,
+                    );
 
                     let mut matched_row_idx = 0usize;
                     let total_csv_matches = if !find_q.is_empty() {
@@ -3293,8 +3319,11 @@ impl WorkspaceApp {
                                     .border_color(p.border)
                                     .child(format!("{}", r_idx + 1)),
                             );
+                        let r_len = row_vals.len();
                         for (c_idx, val) in row_vals.iter().enumerate() {
                             let cw = col_widths.get(c_idx).copied().unwrap_or(120.0);
+                            let sep = if c_idx + 1 < r_len { "\t" } else { "\n" };
+                            let cell_el = csv_rec.push_plain(val.clone(), sep, String::new());
                             tr = tr.child(
                                 div()
                                     .w(px(cw))
@@ -3304,7 +3333,7 @@ impl WorkspaceApp {
                                     .border_r_1()
                                     .border_color(p.border)
                                     .truncate()
-                                    .child(val.clone()),
+                                    .child(cell_el),
                             );
                         }
                         table_scroll = table_scroll.child(tr);
@@ -3318,6 +3347,9 @@ impl WorkspaceApp {
                         .child(table_scroll);
                 }
 
+                let is_editor_read_only = editor
+                    .as_ref()
+                    .is_some_and(|ed| ed.read(cx).is_read_only());
                 let line_count_display = editor
                     .as_ref()
                     .map(|ed| ed.read(cx).line_count())
@@ -3360,7 +3392,7 @@ impl WorkspaceApp {
                         )
                         .child(if cur_wrap { "折行: 开" } else { "折行: 关" })
                 });
-                let save_btn = editor.is_some().then(|| {
+                let save_btn = (editor.is_some() && !is_editor_read_only).then(|| {
                     div()
                         .id(SharedString::from(format!("code-save-btn-{pane_tag}-{tab_id}")))
                         .flex()
@@ -3552,6 +3584,9 @@ impl WorkspaceApp {
                 let has_toc = !doc.toc.is_empty();
                 let show_toc = has_toc && markdown_toc_open && markdown_mode != MarkdownViewMode::Source;
                 let raw_for_copy = raw_text.clone();
+                let is_md_editor_read_only = editor
+                    .as_ref()
+                    .is_some_and(|ed| ed.read(cx).is_read_only());
 
                 let mode_pill = |id_suffix: &'static str,
                                  icon: UiIcon,
@@ -3745,7 +3780,7 @@ impl WorkspaceApp {
                                     .child(if cur_wrap { "折行: 开" } else { "折行: 关" }),
                             )
                         })
-                        .when(editor.is_some(), |this| {
+                        .when(editor.is_some() && !is_md_editor_read_only, |this| {
                             this.child(
                                 div()
                                     .id(SharedString::from(format!("md-save-btn-{pane_tag}-{tab_id}")))
@@ -3834,65 +3869,83 @@ impl WorkspaceApp {
                     }
                 };
 
-                let mut render_reading_pane = |scroll_id: SharedString| {
-                    self.render_markdown_reading_article(scroll_id, doc, pane_tag, cx)
-                };
-
                 let main_body: gpui::AnyElement = match markdown_mode {
                     MarkdownViewMode::Source => render_source_pane(SharedString::from(format!(
                         "md-source-scroll-{pane_tag}"
                     ))),
-                    MarkdownViewMode::Split => div()
-                        .flex()
-                        .flex_1()
-                        .min_h_0()
-                        .min_w_0()
-                        .size_full()
-                        .child(
-                            div()
-                                .w(relative(0.48))
-                                .min_w(px(220.0))
-                                .h_full()
-                                .min_h_0()
-                                .border_r_1()
-                                .border_color(p.border)
-                                .child(render_source_pane(SharedString::from(format!(
-                                    "md-split-src-{pane_tag}"
-                                )))),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .min_h_0()
-                                .child(render_reading_pane(SharedString::from(format!(
-                                    "md-split-read-{pane_tag}"
-                                )))),
-                        )
-                        .into_any_element(),
-                    MarkdownViewMode::Reading => div()
-                        .flex()
-                        .flex_1()
-                        .min_h_0()
-                        .min_w_0()
-                        .size_full()
-                        .child(render_reading_pane(SharedString::from(format!(
-                            "md-read-scroll-{pane_tag}"
-                        ))))
-                        .when(show_toc, |this| {
-                            this.child(self.render_markdown_toc_sidebar(doc, pane_tag, cx))
-                        })
-                        .into_any_element(),
+                    MarkdownViewMode::Split => {
+                        let split_src = render_source_pane(SharedString::from(format!(
+                            "md-split-src-{pane_tag}"
+                        )));
+                        let split_read = self.render_markdown_reading_article(
+                            tab_id,
+                            root_dir,
+                            rel_path,
+                            raw_text,
+                            SharedString::from(format!("md-split-read-{pane_tag}")),
+                            doc,
+                            pane_tag,
+                            cx,
+                        );
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .size_full()
+                            .child(
+                                div()
+                                    .w(relative(0.48))
+                                    .min_w(px(220.0))
+                                    .h_full()
+                                    .min_h_0()
+                                    .border_r_1()
+                                    .border_color(p.border)
+                                    .child(split_src),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .min_h_0()
+                                    .child(split_read),
+                            )
+                            .into_any_element()
+                    }
+                    MarkdownViewMode::Reading => {
+                        let read_el = self.render_markdown_reading_article(
+                            tab_id,
+                            root_dir,
+                            rel_path,
+                            raw_text,
+                            SharedString::from(format!("md-read-scroll-{pane_tag}")),
+                            doc,
+                            pane_tag,
+                            cx,
+                        );
+                        let toc_el = show_toc
+                            .then(|| self.render_markdown_toc_sidebar(doc, pane_tag, cx));
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .size_full()
+                            .child(read_el)
+                            .when_some(toc_el, |this, toc| this.child(toc))
+                            .into_any_element()
+                    }
                 };
 
-                let format_toolbar = if markdown_mode != MarkdownViewMode::Reading {
-                    editor
-                        .clone()
-                        .map(|ed| render_markdown_editor_toolbar(tab_id, pane_tag, ed, p, cx))
-                } else {
-                    None
-                };
+                let format_toolbar =
+                    if markdown_mode != MarkdownViewMode::Reading && !is_md_editor_read_only {
+                        editor
+                            .clone()
+                            .map(|ed| render_markdown_editor_toolbar(tab_id, pane_tag, ed, p, cx))
+                    } else {
+                        None
+                    };
 
                 div()
                     .flex()
@@ -4287,7 +4340,7 @@ impl WorkspaceApp {
     }
 
     fn render_diff_preview(
-        &self,
+        &mut self,
         tab_id: u64,
         rel_path: &str,
         work_dir: &str,
@@ -4519,19 +4572,35 @@ impl WorkspaceApp {
             } else {
                 Some(split_hit_indices[self.find_match_index % split_hit_indices.len()])
             };
-            let mut body = div()
-                .id(SharedString::from(format!("diff-split-scroll-{pane_tag}")))
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .when(pane_tag == "primary", |this| {
-                    this.track_scroll(self.diff_scroll_handle())
-                })
-                .py_1()
-                .font_family(SharedString::from("Menlo"))
-                .text_size(crate::theme::ui_px(11.5));
+            let diff_surface: PreviewSurfaceId = (tab_id, pane_tag, "diff");
+            let diff_fh = self.ensure_preview_surface(diff_surface, cx);
+            let mut diff_rec = self.begin_preview_recorder(diff_surface, p.term_selection);
+            let full_diff_copy: String = lines
+                .iter()
+                .map(|dl| dl.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut body = attach_preview_selection_handlers(
+                div()
+                    .id(SharedString::from(format!("diff-split-scroll-{pane_tag}")))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .when(pane_tag == "primary", |this| {
+                        this.track_scroll(self.diff_scroll_handle())
+                    })
+                    .py_1()
+                    .font_family(SharedString::from("Menlo"))
+                    .text_size(crate::theme::ui_px(11.5)),
+                diff_surface,
+                diff_fh,
+                pane_tag == "secondary",
+                Some(full_diff_copy),
+                None,
+                cx,
+            );
 
             for (row_idx, row) in split_rows.into_iter().enumerate() {
                 if row.is_header {
@@ -4540,6 +4609,7 @@ impl WorkspaceApp {
                     } else {
                         (p.bg_sidebar, p.text_muted)
                     };
+                    let hdr_el = diff_rec.push_plain(row.header_text, "\n", String::new());
                     body = body.child(
                         div()
                             .w_full()
@@ -4547,7 +4617,7 @@ impl WorkspaceApp {
                             .py(px(1.5))
                             .bg(bg)
                             .text_color(fg)
-                            .child(row.header_text),
+                            .child(hdr_el),
                     );
                     continue;
                 }
@@ -4663,6 +4733,7 @@ impl WorkspaceApp {
                                     window,
                                     cx,
                                 );
+                                cx.stop_propagation();
                             }),
                         )
                         .child(if cnt > 0 {
@@ -4724,6 +4795,7 @@ impl WorkspaceApp {
                                     window,
                                     cx,
                                 );
+                                cx.stop_propagation();
                             }),
                         )
                         .child(if cnt > 0 {
@@ -4736,6 +4808,9 @@ impl WorkspaceApp {
                     div().w(px(20.0)).min_w(px(20.0)).into_any_element()
                 };
 
+                let left_sep = if row.right_text.is_empty() { "\n" } else { "\t" };
+                let left_el = diff_rec.push_plain(row.left_text, left_sep, String::new());
+                let right_el = diff_rec.push_plain(row.right_text, "\n", String::new());
                 body = body.child(
                     div()
                         .flex()
@@ -4769,7 +4844,7 @@ impl WorkspaceApp {
                                                 .unwrap_or_default(),
                                         ),
                                 )
-                                .child(div().flex_1().min_w_0().truncate().child(row.left_text)),
+                                .child(div().flex_1().min_w_0().truncate().child(left_el)),
                         )
                         .child(
                             div()
@@ -4794,7 +4869,7 @@ impl WorkspaceApp {
                                                 .unwrap_or_default(),
                                         ),
                                 )
-                                .child(div().flex_1().min_w_0().truncate().child(row.right_text)),
+                                .child(div().flex_1().min_w_0().truncate().child(right_el)),
                         ),
                 );
 
@@ -4873,19 +4948,36 @@ impl WorkspaceApp {
             Some(match_indices[self.find_match_index % match_indices.len()])
         };
 
-        let mut body = div()
-            .id(SharedString::from(format!("diff-preview-scroll-{pane_tag}")))
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .when(pane_tag == "primary", |this| {
-                this.track_scroll(self.diff_scroll_handle())
-            })
-            .py_1()
-            .font_family(SharedString::from("Menlo"))
-            .text_size(crate::theme::ui_px(12.0));
+        let diff_surface: PreviewSurfaceId = (tab_id, pane_tag, "diff");
+        let diff_fh = self.ensure_preview_surface(diff_surface, cx);
+        let mut diff_rec = self.begin_preview_recorder(diff_surface, p.term_selection);
+        let full_diff_copy: String = lines
+            .iter()
+            .map(|dl| dl.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut body = attach_preview_selection_handlers(
+            div()
+                .id(SharedString::from(format!("diff-preview-scroll-{pane_tag}")))
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .when(pane_tag == "primary", |this| {
+                    this.track_scroll(self.diff_scroll_handle())
+                })
+                .py_1()
+                .font_family(SharedString::from("Menlo"))
+                .text_size(crate::theme::ui_px(12.0)),
+            diff_surface,
+            diff_fh,
+            pane_tag == "secondary",
+            Some(full_diff_copy),
+            None,
+            cx,
+        );
 
         for (i, row) in unified_rows.into_iter().enumerate() {
             let is_active_hit = active_match_idx == Some(i);
@@ -5036,6 +5128,7 @@ impl WorkspaceApp {
                                 window,
                                 cx,
                             );
+                            cx.stop_propagation();
                         }),
                     )
                     .child(if cnt > 0 {
@@ -5048,6 +5141,7 @@ impl WorkspaceApp {
                 div().w(px(20.0)).min_w(px(20.0)).into_any_element()
             };
 
+            let row_text_el = diff_rec.push_plain(row.text, "\n", String::new());
             body = body.child(
                 div()
                     .flex()
@@ -5087,7 +5181,7 @@ impl WorkspaceApp {
                                     .unwrap_or_default(),
                             ),
                     )
-                    .child(div().flex_1().min_w_0().child(row.text)),
+                    .child(div().flex_1().min_w_0().child(row_text_el)),
             );
 
             if !row_comments.is_empty() {
@@ -5282,8 +5376,32 @@ impl WorkspaceApp {
             )
     }
 
-    fn render_markdown_reading_article(
+    fn begin_preview_recorder(
         &self,
+        surface: PreviewSurfaceId,
+        sel_bg: gpui::Hsla,
+    ) -> PreviewSegmentRecorder {
+        let (segments, selection) = match self.preview_surfaces.get(&surface) {
+            Some(st) => {
+                st.segments.borrow_mut().clear();
+                (st.segments.clone(), st.normalized_selection())
+            }
+            None => (Rc::new(RefCell::new(Vec::new())), None),
+        };
+        PreviewSegmentRecorder {
+            segments,
+            selection,
+            sel_bg,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_markdown_reading_article(
+        &mut self,
+        tab_id: u64,
+        root_dir: &str,
+        rel_path: &str,
+        raw_text: &str,
         scroll_id: SharedString,
         doc: &MarkdownDocument,
         pane_tag: &'static str,
@@ -5291,22 +5409,44 @@ impl WorkspaceApp {
     ) -> gpui::Stateful<gpui::Div> {
         let p = self.palette;
         let max_w_opt = self.prefs.markdown_content_width.max_width_px();
-        let mut container = div()
-            .id(scroll_id)
-            .flex()
-            .flex_col()
-            .items_center()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .when(pane_tag == "primary", |this| {
-                this.track_scroll(&self.md_scroll_handle)
-            })
-            .px_8()
-            .py_6()
-            .gap_3();
+        let md_surface: PreviewSurfaceId = (tab_id, pane_tag, "md-read");
+        let md_fh = self.ensure_preview_surface(md_surface, cx);
+        let mut rec = self.begin_preview_recorder(md_surface, p.term_selection);
+        let toc_anchors: Vec<(String, usize)> = doc
+            .toc
+            .iter()
+            .map(|e| (e.text.clone(), e.block_index))
+            .collect();
+        let link_ctx = MarkdownLinkClickContext {
+            root_dir: root_dir.to_string(),
+            rel_path: rel_path.to_string(),
+            toc_anchors,
+        };
+
+        let mut container = attach_preview_selection_handlers(
+            div()
+                .id(scroll_id)
+                .flex()
+                .flex_col()
+                .items_center()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scroll()
+                .when(pane_tag == "primary", |this| {
+                    this.track_scroll(&self.md_scroll_handle)
+                })
+                .px_8()
+                .py_6()
+                .gap_3(),
+            md_surface,
+            md_fh,
+            pane_tag == "secondary",
+            Some(raw_text.to_string()),
+            Some(link_ctx),
+            cx,
+        );
 
         if doc.blocks.is_empty() {
             return container.child(
@@ -5324,6 +5464,7 @@ impl WorkspaceApp {
                 MarkdownBlock::Frontmatter(pairs) => {
                     let mut tags = div().flex().flex_wrap().gap_1p5();
                     for (k, v) in pairs {
+                        let kv_el = rec.push_plain(format!("{k}: {v}"), "\n", String::new());
                         tags = tags.child(
                             div()
                                 .flex()
@@ -5336,13 +5477,8 @@ impl WorkspaceApp {
                                 .border_1()
                                 .border_color(p.border)
                                 .text_size(crate::theme::ui_px(11.0))
-                                .child(div().text_color(p.text_muted).child(format!("{k}:")))
-                                .child(
-                                    div()
-                                        .text_color(p.text_secondary)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(v.clone()),
-                                ),
+                                .text_color(p.text_secondary)
+                                .child(kv_el),
                         );
                     }
                     div()
@@ -5381,10 +5517,12 @@ impl WorkspaceApp {
                             FontWeight::SEMIBOLD
                         })
                         .text_color(color)
-                        .child(render_md_inline(
+                        .child(rec.push_md_inline(
                             content,
                             &format!("md-h-{pane_tag}-{blk_idx}"),
                             &p,
+                            "\n\n",
+                            String::new(),
                         ))
                         .into_any_element()
                 }
@@ -5394,17 +5532,29 @@ impl WorkspaceApp {
                     .text_size(crate::theme::ui_px(14.0))
                     .line_height(px(23.0))
                     .text_color(p.text_primary)
-                    .child(render_md_inline(
+                    .child(rec.push_md_inline(
                         inline,
                         &format!("md-p-{pane_tag}-{blk_idx}"),
                         &p,
+                        "\n\n",
+                        String::new(),
                     ))
                     .into_any_element(),
 
                 MarkdownBlock::List(items) => {
                     let mut list_box = div().flex().flex_col().gap_1p5().w_full();
+                    let items_len = items.len();
                     for (item_idx, item) in items.iter().enumerate() {
                         let indent_px = (item.indent as f32) * 18.0;
+                        let indent_spaces = "  ".repeat(item.indent);
+                        let copy_prefix = if let Some(checked) = item.checked {
+                            format!("{indent_spaces}- [{}] ", if checked { "x" } else { " " })
+                        } else if item.ordered {
+                            format!("{indent_spaces}{}. ", item.number)
+                        } else {
+                            format!("{indent_spaces}- ")
+                        };
+                        let sep = if item_idx + 1 < items_len { "\n" } else { "\n\n" };
                         let marker: gpui::AnyElement = if let Some(checked) = item.checked {
                             div()
                                 .mt(px(4.0))
@@ -5462,10 +5612,12 @@ impl WorkspaceApp {
                                     p.text_primary
                                 })
                                 .child(marker)
-                                .child(div().flex_1().min_w_0().child(render_md_inline(
+                                .child(div().flex_1().min_w_0().child(rec.push_md_inline(
                                     &item.content,
                                     &format!("md-li-{pane_tag}-{blk_idx}-{item_idx}"),
                                     &p,
+                                    sep,
+                                    copy_prefix,
                                 ))),
                         );
                     }
@@ -5502,6 +5654,7 @@ impl WorkspaceApp {
                         .bg(bg_color);
 
                     if let Some(kind) = callout {
+                        let lbl_el = rec.push_plain(kind.label().to_string(), "\n", String::new());
                         qbox = qbox.child(
                             div()
                                 .flex()
@@ -5513,20 +5666,24 @@ impl WorkspaceApp {
                                 .when_some(callout_icon, |this, ic| {
                                     this.child(ui_icon(ic, 13.0, bar_color))
                                 })
-                                .child(kind.label()),
+                                .child(lbl_el),
                         );
                     }
 
+                    let q_len = lines.len();
                     for (li, line_in) in lines.iter().enumerate() {
+                        let sep = if li + 1 < q_len { "\n" } else { "\n\n" };
                         qbox = qbox.child(
                             div()
                                 .text_size(crate::theme::ui_px(13.5))
                                 .line_height(px(21.5))
                                 .text_color(p.text_secondary)
-                                .child(render_md_inline(
+                                .child(rec.push_md_inline(
                                     line_in,
                                     &format!("md-q-{pane_tag}-{blk_idx}-{li}"),
                                     &p,
+                                    sep,
+                                    String::new(),
                                 )),
                         );
                     }
@@ -5559,6 +5716,7 @@ impl WorkspaceApp {
 
                     for (c_idx, h_in) in headers.iter().enumerate() {
                         let align = alignments.get(c_idx).copied().unwrap_or(TableAlign::Left);
+                        let sep = if c_idx + 1 < col_count { "\t" } else { "\n" };
                         let mut cell = div()
                             .flex_1()
                             .min_w(px(100.0))
@@ -5575,14 +5733,17 @@ impl WorkspaceApp {
                             TableAlign::Right => cell.text_right(),
                             TableAlign::Left => cell,
                         };
-                        hdr_row = hdr_row.child(cell.child(render_md_inline(
+                        hdr_row = hdr_row.child(cell.child(rec.push_md_inline(
                             h_in,
                             &format!("md-th-{pane_tag}-{blk_idx}-{c_idx}"),
                             &p,
+                            sep,
+                            String::new(),
                         )));
                     }
                     tbl = tbl.child(hdr_row);
 
+                    let total_rows = rows.len();
                     for (r_idx, row_cells) in rows.iter().enumerate() {
                         let mut tr = div()
                             .flex()
@@ -5593,11 +5754,18 @@ impl WorkspaceApp {
                             } else {
                                 p.bg_canvas
                             })
-                            .when(r_idx + 1 < rows.len(), |this| {
+                            .when(r_idx + 1 < total_rows, |this| {
                                 this.border_b_1().border_color(p.border)
                             });
                         for c_idx in 0..col_count {
                             let align = alignments.get(c_idx).copied().unwrap_or(TableAlign::Left);
+                            let sep = if c_idx + 1 < col_count {
+                                "\t"
+                            } else if r_idx + 1 < total_rows {
+                                "\n"
+                            } else {
+                                "\n\n"
+                            };
                             let mut cell = div()
                                 .flex_1()
                                 .min_w(px(100.0))
@@ -5615,10 +5783,12 @@ impl WorkspaceApp {
                                 TableAlign::Left => cell,
                             };
                             if let Some(cell_in) = row_cells.get(c_idx) {
-                                cell = cell.child(render_md_inline(
+                                cell = cell.child(rec.push_md_inline(
                                     cell_in,
                                     &format!("md-td-{pane_tag}-{blk_idx}-{r_idx}-{c_idx}"),
                                     &p,
+                                    sep,
+                                    String::new(),
                                 ));
                             }
                             tr = tr.child(cell);
@@ -5657,8 +5827,39 @@ impl WorkspaceApp {
                         .font_family(SharedString::from("Menlo"))
                         .text_size(crate::theme::ui_px(12.0));
 
-                    for l in lines.iter().take(240) {
-                        let mut lrow = div()
+                    let code_line_total = lines.len();
+                    for (li, l) in lines.iter().enumerate() {
+                        let sep = if li + 1 < code_line_total { "\n" } else { "\n\n" };
+                        let mut line_text = String::new();
+                        let mut line_hls: Vec<(std::ops::Range<usize>, HighlightStyle)> =
+                            Vec::with_capacity(l.spans.len());
+                        for sp in &l.spans {
+                            let start = line_text.len();
+                            line_text.push_str(&sp.text);
+                            let end = line_text.len();
+                            if start < end {
+                                line_hls.push((
+                                    start..end,
+                                    HighlightStyle {
+                                        color: Some(sp.color),
+                                        ..Default::default()
+                                    },
+                                ));
+                            }
+                        }
+                        let code_el = if line_text.is_empty() {
+                            div().child(" ").into_any_element()
+                        } else {
+                            rec.push_highlighted(
+                                line_text,
+                                line_hls,
+                                Vec::new(),
+                                Vec::new(),
+                                sep,
+                                String::new(),
+                            )
+                        };
+                        let lrow = div()
                             .flex()
                             .items_start()
                             .gap_2p5()
@@ -5671,17 +5872,8 @@ impl WorkspaceApp {
                                     .text_size(crate::theme::ui_px(11.0))
                                     .text_color(p.text_muted)
                                     .child(format!("{}", l.line_no)),
-                            );
-                        let mut sp_row = div().flex().flex_wrap().flex_1().min_w_0();
-                        if l.spans.is_empty() {
-                            sp_row = sp_row.child(" ");
-                        } else {
-                            for sp in &l.spans {
-                                sp_row = sp_row
-                                    .child(div().text_color(sp.color).child(sp.text.clone()));
-                            }
-                        }
-                        lrow = lrow.child(sp_row);
+                            )
+                            .child(div().flex_1().min_w_0().child(code_el));
                         code_body = code_body.child(lrow);
                     }
 
@@ -5731,6 +5923,7 @@ impl WorkspaceApp {
                                                     code_for_copy.clone(),
                                                 ));
                                                 app.set_toast("已复制代码片段", false, cx);
+                                                cx.stop_propagation();
                                             }),
                                         )
                                         .child(ui_icon(UiIcon::Copy, 11.5, p.text_muted))
@@ -5805,8 +5998,9 @@ impl WorkspaceApp {
                             .when(is_remote, |this| {
                                 this.cursor(CursorStyle::PointingHand)
                                     .hover(move |s| s.bg(p.bg_hover))
-                                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                         let _ = open_external_url(&url_open);
+                                        cx.stop_propagation();
                                     })
                             })
                             .child(ui_icon(UiIcon::Image, 14.0, p.text_muted))
@@ -5934,6 +6128,518 @@ impl WorkspaceApp {
     }
 }
 
+#[derive(Clone)]
+struct MarkdownLinkClickContext {
+    root_dir: String,
+    rel_path: String,
+    toc_anchors: Vec<(String, usize)>,
+}
+
+/// Splits `base_highlights`, `font_overrides`, and an optional selection range `sel_range`
+/// across sorted, deduplicated UTF-8 character boundaries so every output `(Range<usize>, HighlightStyle)`
+/// is strictly increasing and non-overlapping (required by GPUI `StyledText::compute_runs`),
+/// and every font override matches run boundaries cleanly.
+pub(crate) fn build_selectable_highlights_and_fonts(
+    text: &str,
+    base_highlights: &[(std::ops::Range<usize>, HighlightStyle)],
+    font_overrides: &[(std::ops::Range<usize>, SharedString)],
+    sel_range: Option<std::ops::Range<usize>>,
+    sel_bg: gpui::Hsla,
+) -> (
+    Vec<(std::ops::Range<usize>, HighlightStyle)>,
+    Vec<(std::ops::Range<usize>, SharedString)>,
+) {
+    let len = text.len();
+    if len == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut cuts: Vec<usize> = Vec::with_capacity(base_highlights.len() * 2 + font_overrides.len() * 2 + 4);
+    cuts.push(0);
+    cuts.push(len);
+
+    let mut clean_hls: Vec<(std::ops::Range<usize>, HighlightStyle)> =
+        Vec::with_capacity(base_highlights.len());
+    for (r, st) in base_highlights {
+        let s = clamp_str_char_boundary(text, r.start);
+        let e = clamp_str_char_boundary(text, r.end);
+        if s < e {
+            cuts.push(s);
+            cuts.push(e);
+            clean_hls.push((s..e, *st));
+        }
+    }
+
+    let mut clean_fonts: Vec<(std::ops::Range<usize>, SharedString)> =
+        Vec::with_capacity(font_overrides.len());
+    for (r, fam) in font_overrides {
+        let s = clamp_str_char_boundary(text, r.start);
+        let e = clamp_str_char_boundary(text, r.end);
+        if s < e {
+            cuts.push(s);
+            cuts.push(e);
+            clean_fonts.push((s..e, fam.clone()));
+        }
+    }
+
+    let clean_sel = sel_range.and_then(|r| {
+        let s = clamp_str_char_boundary(text, r.start);
+        let e = clamp_str_char_boundary(text, r.end);
+        if s < e {
+            cuts.push(s);
+            cuts.push(e);
+            Some(s..e)
+        } else {
+            None
+        }
+    });
+
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut out_hls: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+    let mut out_fonts: Vec<(std::ops::Range<usize>, SharedString)> = Vec::new();
+
+    for w in cuts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if a >= b {
+            continue;
+        }
+        let mut merged = HighlightStyle::default();
+        let mut has_style = false;
+        for (r, st) in &clean_hls {
+            if r.start <= a && b <= r.end {
+                if st.color.is_some() {
+                    merged.color = st.color;
+                }
+                if st.font_weight.is_some() {
+                    merged.font_weight = st.font_weight;
+                }
+                if st.font_style.is_some() {
+                    merged.font_style = st.font_style;
+                }
+                if st.background_color.is_some() {
+                    merged.background_color = st.background_color;
+                }
+                if st.underline.is_some() {
+                    merged.underline = st.underline;
+                }
+                if st.strikethrough.is_some() {
+                    merged.strikethrough = st.strikethrough;
+                }
+                if st.fade_out.is_some() {
+                    merged.fade_out = st.fade_out;
+                }
+                has_style = true;
+            }
+        }
+        if let Some(ref sr) = clean_sel {
+            if sr.start <= a && b <= sr.end {
+                merged.background_color = Some(sel_bg);
+                has_style = true;
+            }
+        }
+        if has_style {
+            out_hls.push((a..b, merged));
+        }
+
+        if let Some((_, fam)) = clean_fonts.iter().rfind(|(r, _)| r.start <= a && b <= r.end) {
+            out_fonts.push((a..b, fam.clone()));
+        }
+    }
+
+    (out_hls, out_fonts)
+}
+
+struct PreviewSegmentRecorder {
+    segments: Rc<RefCell<Vec<PreviewTextSegment>>>,
+    selection: Option<(PreviewTextPos, PreviewTextPos)>,
+    sel_bg: gpui::Hsla,
+}
+
+impl PreviewSegmentRecorder {
+    fn selection_for_segment(&self, seg_idx: usize, text: &str) -> Option<std::ops::Range<usize>> {
+        let (start, end) = self.selection?;
+        if seg_idx < start.seg_idx || seg_idx > end.seg_idx {
+            return None;
+        }
+        let lo = if seg_idx == start.seg_idx {
+            clamp_str_char_boundary(text, start.byte_offset)
+        } else {
+            0
+        };
+        let hi = if seg_idx == end.seg_idx {
+            clamp_str_char_boundary(text, end.byte_offset)
+        } else {
+            text.len()
+        };
+        if lo < hi { Some(lo..hi) } else { None }
+    }
+
+    fn push_plain(
+        &mut self,
+        text: String,
+        sep_after: &'static str,
+        copy_prefix: String,
+    ) -> gpui::AnyElement {
+        self.push_highlighted(text, Vec::new(), Vec::new(), Vec::new(), sep_after, copy_prefix)
+    }
+
+    fn push_highlighted(
+        &mut self,
+        text: String,
+        base_highlights: Vec<(std::ops::Range<usize>, HighlightStyle)>,
+        font_overrides: Vec<(std::ops::Range<usize>, SharedString)>,
+        links: Vec<(std::ops::Range<usize>, String)>,
+        sep_after: &'static str,
+        copy_prefix: String,
+    ) -> gpui::AnyElement {
+        if text.is_empty() {
+            return div().into_any_element();
+        }
+        let seg_idx = self.segments.borrow().len();
+        let sel_range = self.selection_for_segment(seg_idx, &text);
+        let (merged_hls, merged_fonts) = build_selectable_highlights_and_fonts(
+            &text,
+            &base_highlights,
+            &font_overrides,
+            sel_range,
+            self.sel_bg,
+        );
+        let mut styled = StyledText::new(text.clone());
+        if !merged_hls.is_empty() {
+            styled = styled.with_highlights(merged_hls);
+        }
+        if !merged_fonts.is_empty() {
+            styled = styled.with_font_family_overrides(merged_fonts);
+        }
+        let layout = styled.layout().clone();
+        self.segments.borrow_mut().push(PreviewTextSegment {
+            text,
+            layout,
+            sep_after,
+            copy_prefix,
+            links,
+        });
+        div().child(styled).into_any_element()
+    }
+
+    fn push_md_inline(
+        &mut self,
+        inline: &MarkdownInline,
+        id_prefix: &str,
+        p: &ThemePalette,
+        sep_after: &'static str,
+        copy_prefix: String,
+    ) -> gpui::AnyElement {
+        if inline.text.is_empty() {
+            return div().into_any_element();
+        }
+        let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> =
+            Vec::with_capacity(inline.spans.len());
+        let mut font_overrides: Vec<(std::ops::Range<usize>, SharedString)> = Vec::new();
+        let mut clickable_links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        let mut ext_chips: Vec<(String, String)> = Vec::new();
+
+        for sp in &inline.spans {
+            if sp.range.start >= sp.range.end
+                || sp.range.end > inline.text.len()
+                || !inline.text.is_char_boundary(sp.range.start)
+                || !inline.text.is_char_boundary(sp.range.end)
+            {
+                continue;
+            }
+            let style = match &sp.kind {
+                InlineSpanKind::Bold => HighlightStyle {
+                    font_weight: Some(FontWeight::BOLD),
+                    ..Default::default()
+                },
+                InlineSpanKind::Italic => HighlightStyle {
+                    font_style: Some(FontStyle::Italic),
+                    ..Default::default()
+                },
+                InlineSpanKind::BoldItalic => HighlightStyle {
+                    font_weight: Some(FontWeight::BOLD),
+                    font_style: Some(FontStyle::Italic),
+                    ..Default::default()
+                },
+                InlineSpanKind::Strikethrough => HighlightStyle {
+                    color: Some(p.text_muted),
+                    strikethrough: Some(StrikethroughStyle {
+                        thickness: px(1.0),
+                        color: Some(p.text_muted),
+                    }),
+                    ..Default::default()
+                },
+                InlineSpanKind::Code => {
+                    font_overrides.push((sp.range.clone(), SharedString::from("Menlo")));
+                    HighlightStyle {
+                        color: Some(p.accent),
+                        background_color: Some(p.bg_elevated),
+                        ..Default::default()
+                    }
+                }
+                InlineSpanKind::Link { url } => {
+                    clickable_links.push((sp.range.clone(), url.clone()));
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        let label = inline.text[sp.range.clone()].to_string();
+                        ext_chips.push((label, url.clone()));
+                    }
+                    HighlightStyle {
+                        color: Some(p.accent),
+                        underline: Some(UnderlineStyle {
+                            thickness: px(1.0),
+                            color: Some(p.accent),
+                            wavy: false,
+                        }),
+                        ..Default::default()
+                    }
+                }
+            };
+            highlights.push((sp.range.clone(), style));
+        }
+
+        let styled_el = self.push_highlighted(
+            inline.text.clone(),
+            highlights,
+            font_overrides,
+            clickable_links,
+            sep_after,
+            copy_prefix,
+        );
+
+        if ext_chips.is_empty() {
+            return styled_el;
+        }
+
+        let mut link_row = div().flex().flex_wrap().items_center().gap_1p5().pt_1();
+        for (li, (label, url)) in ext_chips.into_iter().take(4).enumerate() {
+            let short_lbl: String = label.chars().take(28).collect();
+            let u_open = url.clone();
+            let pal = *p;
+            link_row = link_row.child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-lnk-{li}")))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py(px(1.5))
+                    .rounded(px(4.0))
+                    .bg(pal.bg_sidebar)
+                    .border_1()
+                    .border_color(pal.border)
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(move |s| s.bg(pal.bg_hover))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = open_external_url(&u_open);
+                        cx.stop_propagation();
+                    })
+                    .child(ui_icon(UiIcon::ExternalLink, 10.5, pal.text_muted))
+                    .child(
+                        div()
+                            .text_size(crate::theme::ui_px(10.5))
+                            .text_color(pal.accent)
+                            .child(short_lbl),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .child(styled_el)
+            .child(link_row)
+            .into_any_element()
+    }
+}
+
+fn attach_preview_selection_handlers(
+    el: gpui::Stateful<gpui::Div>,
+    surface: PreviewSurfaceId,
+    focus_handle: gpui::FocusHandle,
+    is_secondary_pane: bool,
+    full_text_for_menu: Option<String>,
+    md_link_ctx: Option<MarkdownLinkClickContext>,
+    cx: &mut Context<WorkspaceApp>,
+) -> gpui::Stateful<gpui::Div> {
+    let fh_down = focus_handle.clone();
+    let fh_right = focus_handle.clone();
+    el.cursor(CursorStyle::IBeam)
+        .track_focus(&focus_handle)
+        .on_action(cx.listener(move |app, _: &crate::EditCopy, _window, cx| {
+            app.copy_preview_selection(surface, false, cx);
+        }))
+        .on_action(cx.listener(move |app, _: &crate::EditSelectAll, _window, cx| {
+            app.select_all_preview(surface, cx);
+        }))
+        .on_key_down(
+            cx.listener(move |app, ev: &KeyDownEvent, _window, cx| {
+                let ks = &ev.keystroke;
+                let primary = ks.modifiers.platform || ks.modifiers.control;
+                match ks.key.as_str() {
+                    "c" if primary => {
+                        app.copy_preview_selection(surface, false, cx);
+                        cx.stop_propagation();
+                    }
+                    "a" if primary => {
+                        app.select_all_preview(surface, cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        if app.preview_selection_bounds(surface).is_some() {
+                            app.clear_preview_selection(surface, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    _ => {}
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
+                app.mark_pane_focused(is_secondary_pane, cx);
+                window.focus(&fh_down, cx);
+                let hit = app
+                    .preview_surfaces
+                    .get(&surface)
+                    .and_then(|st| hit_test_preview_segments(&st.segments.borrow(), ev.position));
+                if let Some(pos) = hit {
+                    if let Some(st) = app.preview_surfaces.get_mut(&surface) {
+                        if ev.click_count >= 3 {
+                            let seg_len = st
+                                .segments
+                                .borrow()
+                                .get(pos.seg_idx)
+                                .map(|s| s.text.len())
+                                .unwrap_or(0);
+                            st.anchor = Some(PreviewTextPos {
+                                seg_idx: pos.seg_idx,
+                                byte_offset: 0,
+                            });
+                            st.head = Some(PreviewTextPos {
+                                seg_idx: pos.seg_idx,
+                                byte_offset: seg_len,
+                            });
+                            st.is_dragging = false;
+                            st.mouse_down_pos = None;
+                        } else if ev.click_count == 2 {
+                            let word_range = st
+                                .segments
+                                .borrow()
+                                .get(pos.seg_idx)
+                                .map(|s| select_word_range_in_str(&s.text, pos.byte_offset))
+                                .unwrap_or(pos.byte_offset..pos.byte_offset);
+                            st.anchor = Some(PreviewTextPos {
+                                seg_idx: pos.seg_idx,
+                                byte_offset: word_range.start,
+                            });
+                            st.head = Some(PreviewTextPos {
+                                seg_idx: pos.seg_idx,
+                                byte_offset: word_range.end,
+                            });
+                            st.is_dragging = false;
+                            st.mouse_down_pos = None;
+                        } else {
+                            if ev.modifiers.shift && st.anchor.is_some() {
+                                st.head = Some(pos);
+                            } else {
+                                st.anchor = Some(pos);
+                                st.head = Some(pos);
+                            }
+                            st.is_dragging = true;
+                            st.mouse_down_pos = Some(ev.position);
+                        }
+                    }
+                    cx.notify();
+                } else {
+                    app.clear_preview_selection(surface, cx);
+                }
+                cx.stop_propagation();
+            }),
+        )
+        .on_mouse_move(cx.listener(move |app, ev: &MouseMoveEvent, _window, cx| {
+            let is_drag = app
+                .preview_surfaces
+                .get(&surface)
+                .is_some_and(|st| st.is_dragging);
+            if !is_drag {
+                return;
+            }
+            let hit = app
+                .preview_surfaces
+                .get(&surface)
+                .and_then(|st| hit_test_preview_segments(&st.segments.borrow(), ev.position));
+            if let Some(pos) = hit {
+                if let Some(st) = app.preview_surfaces.get_mut(&surface) {
+                    if st.head != Some(pos) {
+                        st.head = Some(pos);
+                        cx.notify();
+                    }
+                }
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |app, ev: &MouseUpEvent, _window, cx| {
+                let mut clicked_url: Option<String> = None;
+                if let Some(st) = app.preview_surfaces.get_mut(&surface) {
+                    let down_pt = st.mouse_down_pos.take();
+                    st.is_dragging = false;
+                    let is_tiny_click = down_pt.is_some_and(|p0| {
+                        let dx = f32::from(ev.position.x - p0.x).abs();
+                        let dy = f32::from(ev.position.y - p0.y).abs();
+                        dx < 4.0 && dy < 4.0
+                    });
+                    if is_tiny_click && st.normalized_selection().is_none() && md_link_ctx.is_some()
+                    {
+                        let segs = st.segments.borrow();
+                        if let Some(hit) = hit_test_preview_segments(&segs, ev.position) {
+                            if let Some(seg) = segs.get(hit.seg_idx) {
+                                if let Some((_, url)) = seg
+                                    .links
+                                    .iter()
+                                    .find(|(r, _)| hit.byte_offset >= r.start && hit.byte_offset < r.end)
+                                {
+                                    clicked_url = Some(url.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(url), Some(ctx)) = (clicked_url, md_link_ctx.as_ref()) {
+                    app.open_markdown_inline_link(
+                        &ctx.root_dir,
+                        &ctx.rel_path,
+                        &url,
+                        &ctx.toc_anchors,
+                        cx,
+                    );
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
+                app.mark_pane_focused(is_secondary_pane, cx);
+                window.focus(&fh_right, cx);
+                let has_selection = app.preview_selection_bounds(surface).is_some();
+                app.open_context_menu(
+                    ContextMenuKind::PreviewSelection {
+                        surface,
+                        has_selection,
+                        full_text: full_text_for_menu.clone(),
+                    },
+                    f32::from(ev.position.x),
+                    f32::from(ev.position.y),
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
+}
+
+#[allow(dead_code)]
 pub(crate) fn render_md_inline(
     inline: &MarkdownInline,
     id_prefix: &str,
@@ -7288,5 +7994,105 @@ mod tests {
         assert!(s_empty[0].is_header);
         assert_eq!(s_empty[0].left_line_no, None);
         assert_eq!(s_empty[0].right_line_no, None);
+    }
+
+    #[test]
+    fn test_build_selectable_highlights_and_fonts_overlapping_and_cjk() {
+        let p = crate::theme::ThemeId::HiveDark.resolve(gpui::WindowAppearance::Dark);
+        let text = "前缀 bold 与 `code片段` 和 link结尾";
+        let bold_s = text.find("bold").unwrap();
+        let bold_e = bold_s + "bold".len();
+        let code_s = text.find("code片段").unwrap();
+        let code_e = code_s + "code片段".len();
+        let link_s = text.find("link结尾").unwrap();
+        let link_e = link_s + "link结尾".len();
+
+        let base_hls = vec![
+            (
+                bold_s..bold_e,
+                HighlightStyle {
+                    font_weight: Some(FontWeight::BOLD),
+                    ..Default::default()
+                },
+            ),
+            (
+                code_s..code_e,
+                HighlightStyle {
+                    color: Some(p.accent),
+                    background_color: Some(p.bg_elevated),
+                    ..Default::default()
+                },
+            ),
+            (
+                link_s..link_e,
+                HighlightStyle {
+                    color: Some(p.accent),
+                    ..Default::default()
+                },
+            ),
+        ];
+        let font_overrides = vec![(code_s..code_e, SharedString::from("Menlo"))];
+
+        // Selection starts inside "bold" and ends inside "code片段" (overlapping multiple spans & CJK!)
+        let sel_start = bold_s + 2;
+        let sel_end = code_s + "code片".len();
+        let (hls, fonts) = build_selectable_highlights_and_fonts(
+            text,
+            &base_hls,
+            &font_overrides,
+            Some(sel_start..sel_end),
+            p.term_selection,
+        );
+
+        // 1. Every highlight range must be strictly increasing, non-overlapping, and UTF-8 char-aligned.
+        let mut prev_end = 0usize;
+        for (r, _) in &hls {
+            assert!(r.start < r.end);
+            assert!(r.start >= prev_end, "overlapping highlight runs: {hls:?}");
+            assert!(text.is_char_boundary(r.start) && text.is_char_boundary(r.end));
+            prev_end = r.end;
+        }
+        // 2. Selected portion inside `code片段` keeps font override AND switches background to selection.
+        let sel_code = hls
+            .iter()
+            .find(|(r, _)| r.start == code_s && r.end == sel_end)
+            .expect("expected split selected code sub-run");
+        assert_eq!(sel_code.1.background_color, Some(p.term_selection));
+        assert_eq!(sel_code.1.color, Some(p.accent));
+        // 3. Font overrides are split cleanly at selection boundary so GPUI apply_font_family_overrides matches.
+        assert_eq!(fonts.len(), 2);
+        assert_eq!(fonts[0].0, code_s..sel_end);
+        assert_eq!(fonts[1].0, sel_end..code_e);
+    }
+
+    #[test]
+    fn test_extract_selected_text_from_slices_cross_block_and_prefix() {
+        let segs: Vec<(&str, &str, &str)> = vec![
+            ("标题行", "\n\n", ""),
+            ("第一段正文内容", "\n\n", ""),
+            ("列表项一", "\n", "- "),
+            ("列表项二", "\n\n", "- "),
+            ("colA", "\t", ""),
+            ("colB", "\n", ""),
+        ];
+
+        // Single-segment partial selection (should NOT prepend list prefix)
+        let s1 = crate::workspace::extract_selected_text_from_slices(
+            &segs,
+            PreviewTextPos { seg_idx: 2, byte_offset: 0 },
+            PreviewTextPos { seg_idx: 2, byte_offset: "列表".len() },
+        );
+        assert_eq!(s1.as_deref(), Some("列表"));
+
+        // Reverse drag across paragraph -> two list items -> table row
+        let s2 = crate::workspace::extract_selected_text_from_slices(
+            &segs,
+            PreviewTextPos { seg_idx: 5, byte_offset: 4 },
+            PreviewTextPos { seg_idx: 1, byte_offset: "第一段".len() },
+        );
+        assert_eq!(
+            s2.as_deref(),
+            Some("正文内容\n\n- 列表项一\n- 列表项二\n\ncolA\tcolB")
+        );
     }
 }

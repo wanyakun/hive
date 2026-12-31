@@ -166,6 +166,268 @@ pub enum ContextMenuKind {
         title: String,
         work_dir: String,
     },
+    PreviewSelection {
+        surface: PreviewSurfaceId,
+        has_selection: bool,
+        full_text: Option<String>,
+    },
+}
+
+/// Identifies a selectable read-only preview surface (`(tab_id, pane_tag, surface_kind)`),
+/// where `surface_kind` is `"md-read"`, `"diff"`, or `"csv"`.
+pub type PreviewSurfaceId = (u64, &'static str, &'static str);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PreviewTextPos {
+    pub seg_idx: usize,
+    pub byte_offset: usize,
+}
+
+#[derive(Clone)]
+pub struct PreviewTextSegment {
+    pub text: String,
+    pub layout: gpui::TextLayout,
+    pub sep_after: &'static str,
+    pub copy_prefix: String,
+    pub links: Vec<(std::ops::Range<usize>, String)>,
+}
+
+pub struct PreviewSurfaceState {
+    pub focus_handle: FocusHandle,
+    pub anchor: Option<PreviewTextPos>,
+    pub head: Option<PreviewTextPos>,
+    pub is_dragging: bool,
+    pub mouse_down_pos: Option<gpui::Point<gpui::Pixels>>,
+    pub segments: Rc<RefCell<Vec<PreviewTextSegment>>>,
+}
+
+impl PreviewSurfaceState {
+    pub fn new(focus_handle: FocusHandle) -> Self {
+        Self {
+            focus_handle,
+            anchor: None,
+            head: None,
+            is_dragging: false,
+            mouse_down_pos: None,
+            segments: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    pub fn normalized_selection(&self) -> Option<(PreviewTextPos, PreviewTextPos)> {
+        let (a, h) = (self.anchor?, self.head?);
+        if a == h {
+            None
+        } else if a < h {
+            Some((a, h))
+        } else {
+            Some((h, a))
+        }
+    }
+}
+
+pub(crate) fn clamp_str_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Pure multi-segment text extraction shared by preview selection copy and unit tests.
+pub(crate) fn extract_selected_text_from_slices(
+    segments: &[(&str, &str, &str)],
+    anchor: PreviewTextPos,
+    head: PreviewTextPos,
+) -> Option<String> {
+    if segments.is_empty() || anchor == head {
+        return None;
+    }
+    let (start, end) = if anchor < head {
+        (anchor, head)
+    } else {
+        (head, anchor)
+    };
+    let max_idx = segments.len() - 1;
+    let s_idx = start.seg_idx.min(max_idx);
+    let e_idx = end.seg_idx.min(max_idx);
+    if s_idx > e_idx {
+        return None;
+    }
+
+    let multi_seg = s_idx < e_idx;
+    let mut out = String::new();
+    for idx in s_idx..=e_idx {
+        let (text, sep_after, copy_prefix) = segments[idx];
+        let lo = if idx == s_idx {
+            clamp_str_char_boundary(text, start.byte_offset)
+        } else {
+            0
+        };
+        let hi = if idx == e_idx {
+            clamp_str_char_boundary(text, end.byte_offset)
+        } else {
+            text.len()
+        };
+        if lo < hi {
+            if multi_seg && lo == 0 && !copy_prefix.is_empty() {
+                out.push_str(copy_prefix);
+            }
+            out.push_str(&text[lo..hi]);
+        }
+        if idx < e_idx {
+            out.push_str(sep_after);
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+pub(crate) fn select_word_range_in_str(text: &str, byte_offset: usize) -> std::ops::Range<usize> {
+    let off = clamp_str_char_boundary(text, byte_offset);
+    if text.is_empty() {
+        return 0..0;
+    }
+    let is_cjk = |c: char| {
+        ('\u{4E00}'..='\u{9FFF}').contains(&c)
+            || ('\u{3400}'..='\u{4DBF}').contains(&c)
+            || ('\u{3040}'..='\u{30FF}').contains(&c)
+            || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+    };
+    let char_class = |c: char| -> u8 {
+        if c.is_whitespace() {
+            0
+        } else if is_cjk(c) {
+            1
+        } else if c.is_alphanumeric() || c == '_' || c == '-' {
+            2
+        } else {
+            3
+        }
+    };
+
+    let target_char = text[off..]
+        .chars()
+        .next()
+        .or_else(|| text[..off].chars().next_back());
+    let Some(pivot) = target_char else {
+        return off..off;
+    };
+    let cls = char_class(pivot);
+
+    let mut s = off;
+    for (bi, ch) in text[..off].char_indices().rev() {
+        if char_class(ch) == cls {
+            s = bi;
+        } else {
+            break;
+        }
+    }
+    let mut e = off;
+    for (bi, ch) in text[off..].char_indices() {
+        if char_class(ch) == cls {
+            e = off + bi + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    s..e
+}
+
+pub(crate) fn hit_test_preview_segments(
+    segments: &[PreviewTextSegment],
+    pos: gpui::Point<gpui::Pixels>,
+) -> Option<PreviewTextPos> {
+    if segments.is_empty() {
+        return None;
+    }
+
+    // 1. Direct bounding-box hit test.
+    for (idx, seg) in segments.iter().enumerate() {
+        let b = seg.layout.bounds();
+        if b.contains(&pos) {
+            let raw = match seg.layout.index_for_position(pos) {
+                Ok(i) | Err(i) => i,
+            };
+            return Some(PreviewTextPos {
+                seg_idx: idx,
+                byte_offset: clamp_str_char_boundary(&seg.text, raw),
+            });
+        }
+    }
+
+    // 2. Horizontal row-band match (e.g. clicking in left/right page margin or table padding).
+    let mut best_row: Option<(usize, f32, gpui::Bounds<gpui::Pixels>)> = None;
+    for (idx, seg) in segments.iter().enumerate() {
+        let b = seg.layout.bounds();
+        if pos.y >= b.top() && pos.y <= b.bottom() {
+            let dx = if pos.x < b.left() {
+                f32::from(b.left() - pos.x)
+            } else if pos.x > b.right() {
+                f32::from(pos.x - b.right())
+            } else {
+                0.0
+            };
+            if best_row.as_ref().is_none_or(|(_, best_dx, _)| dx < *best_dx) {
+                best_row = Some((idx, dx, b));
+            }
+        }
+    }
+    if let Some((idx, _, b)) = best_row {
+        let seg = &segments[idx];
+        let byte_offset = if pos.x <= b.left() {
+            0
+        } else if pos.x >= b.right() {
+            seg.text.len()
+        } else {
+            let raw = match seg.layout.index_for_position(pos) {
+                Ok(i) | Err(i) => i,
+            };
+            clamp_str_char_boundary(&seg.text, raw)
+        };
+        return Some(PreviewTextPos {
+            seg_idx: idx,
+            byte_offset,
+        });
+    }
+
+    // 3. Vertical gap between blocks or above/below the entire document.
+    let first_b = segments[0].layout.bounds();
+    if pos.y < first_b.top() {
+        return Some(PreviewTextPos {
+            seg_idx: 0,
+            byte_offset: 0,
+        });
+    }
+    let last_idx = segments.len() - 1;
+    let last_b = segments[last_idx].layout.bounds();
+    if pos.y > last_b.bottom() {
+        return Some(PreviewTextPos {
+            seg_idx: last_idx,
+            byte_offset: segments[last_idx].text.len(),
+        });
+    }
+
+    // Snap to the end of the last segment ending above `pos.y` (browser DOM drag behavior).
+    let mut above_best: Option<(usize, f32)> = None;
+    for (idx, seg) in segments.iter().enumerate() {
+        let b = seg.layout.bounds();
+        if b.bottom() <= pos.y {
+            let dy = f32::from(pos.y - b.bottom());
+            if above_best.as_ref().is_none_or(|(_, best_dy)| dy <= *best_dy) {
+                above_best = Some((idx, dy));
+            }
+        }
+    }
+    if let Some((idx, _)) = above_best {
+        return Some(PreviewTextPos {
+            seg_idx: idx,
+            byte_offset: segments[idx].text.len(),
+        });
+    }
+
+    Some(PreviewTextPos {
+        seg_idx: 0,
+        byte_offset: 0,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -1167,6 +1429,7 @@ pub struct WorkspaceApp {
     pub hibernated_snapshots: HashMap<u64, String>,
     pub highlighted_file_line: Option<(String, usize)>,
     pub pending_focus_active_pane: bool,
+    pub preview_surfaces: HashMap<PreviewSurfaceId, PreviewSurfaceState>,
     code_scroll_handle: ScrollHandle,
     diff_scroll_handle: ScrollHandle,
     pub md_scroll_handle: ScrollHandle,
@@ -1645,6 +1908,7 @@ impl WorkspaceApp {
             hibernated_snapshots: HashMap::new(),
             highlighted_file_line: None,
             pending_focus_active_pane: false,
+            preview_surfaces: HashMap::new(),
             code_scroll_handle: ScrollHandle::new(),
             diff_scroll_handle: ScrollHandle::new(),
             md_scroll_handle: ScrollHandle::new(),
@@ -4036,7 +4300,7 @@ impl WorkspaceApp {
     /// Restores macOS AppKit `firstResponder` back to GPUI's root view (if a child `WKWebView`
     /// is mounted) and focuses the active center terminal or code editor so keyboard input works
     /// immediately without extra clicks.
-    pub fn focus_active_center_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn focus_active_center_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.webview_host.borrow().yield_focus_to_parent();
         restore_gpui_first_responder(window);
         if self.modal.is_some()
@@ -4047,40 +4311,313 @@ impl WorkspaceApp {
             return;
         }
         let key = self.active_tab_key();
-        if let Some(tab) = self.session_tabs.get(&key).and_then(|s| s.active_tab()) {
-            if !self.hibernated_tabs.contains(&tab.id) {
-                match &tab.kind {
-                    TabKind::AgentCli {
-                        terminal: Some(tv), ..
+        let target_info = self.session_tabs.get(&key).and_then(|s| {
+            let (idx, pane_tag) = if s.focused_pane_is_secondary {
+                if let Some(sec) = s.resolved_split_right_index() {
+                    (sec, "secondary")
+                } else {
+                    (s.resolved_primary_index().unwrap_or(s.active_index), "primary")
+                }
+            } else {
+                (s.resolved_primary_index().unwrap_or(s.active_index), "primary")
+            };
+            let tab = s.tabs.get(idx)?;
+            if self.hibernated_tabs.contains(&tab.id) {
+                return None;
+            }
+            match &tab.kind {
+                TabKind::AgentCli {
+                    terminal: Some(tv), ..
+                }
+                | TabKind::Shell { terminal: tv, .. } => Some((
+                    Some(tv.read(cx).focus_handle(cx)),
+                    None::<PreviewSurfaceId>,
+                )),
+                TabKind::FilePreview {
+                    ext,
+                    content,
+                    editor,
+                    markdown_raw,
+                    markdown_mode,
+                    ..
+                } => match content {
+                    FilePreviewContent::Markdown { .. }
+                        if *markdown_mode == MarkdownViewMode::Reading =>
+                    {
+                        Some((None, Some((tab.id, pane_tag, "md-read"))))
                     }
-                    | TabKind::Shell { terminal: tv, .. } => {
-                        let fh = tv.read(cx).focus_handle(cx);
-                        window.focus(&fh, cx);
-                        return;
+                    FilePreviewContent::Code { .. }
+                        if (ext == "csv" || ext == "tsv") && !*markdown_raw =>
+                    {
+                        Some((None, Some((tab.id, pane_tag, "csv"))))
                     }
-                    TabKind::FilePreview {
-                        editor: Some(ed),
-                        content,
-                        markdown_mode,
-                        ..
-                    } => {
-                        let editable_visible = match content {
-                            FilePreviewContent::Markdown { .. } => {
-                                *markdown_mode != MarkdownViewMode::Reading
-                            }
-                            _ => true,
-                        };
-                        if editable_visible {
-                            let fh = ed.read(cx).focus_handle(cx);
-                            window.focus(&fh, cx);
-                            return;
-                        }
+                    _ => editor
+                        .as_ref()
+                        .map(|ed| (Some(ed.read(cx).focus_handle(cx)), None)),
+                },
+                TabKind::Diff { .. } => Some((None, Some((tab.id, pane_tag, "diff")))),
+                _ => None,
+            }
+        });
+
+        if let Some((Some(fh), _)) = target_info {
+            window.focus(&fh, cx);
+            return;
+        }
+        if let Some((_, Some(surface))) = target_info {
+            let fh = self.ensure_preview_surface(surface, cx);
+            window.focus(&fh, cx);
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
+    }
+
+    pub fn ensure_preview_surface(
+        &mut self,
+        surface: PreviewSurfaceId,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        self.preview_surfaces
+            .entry(surface)
+            .or_insert_with(|| PreviewSurfaceState::new(cx.focus_handle()))
+            .focus_handle
+            .clone()
+    }
+
+    pub fn preview_selection_bounds(
+        &self,
+        surface: PreviewSurfaceId,
+    ) -> Option<(PreviewTextPos, PreviewTextPos)> {
+        self.preview_surfaces
+            .get(&surface)
+            .and_then(|st| st.normalized_selection())
+    }
+
+    pub fn preview_selected_text(&self, surface: PreviewSurfaceId) -> Option<String> {
+        let st = self.preview_surfaces.get(&surface)?;
+        let (a, h) = st.normalized_selection()?;
+        let segs = st.segments.borrow();
+        let slices: Vec<(&str, &str, &str)> = segs
+            .iter()
+            .map(|s| (s.text.as_str(), s.sep_after, s.copy_prefix.as_str()))
+            .collect();
+        extract_selected_text_from_slices(&slices, a, h)
+    }
+
+    pub fn copy_preview_selection(
+        &mut self,
+        surface: PreviewSurfaceId,
+        with_toast: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(txt) = self.preview_selected_text(surface) else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+        if with_toast {
+            self.set_toast("已复制选中内容", false, cx);
+        }
+        true
+    }
+
+    pub fn select_all_preview(&mut self, surface: PreviewSurfaceId, cx: &mut Context<Self>) {
+        if let Some(st) = self.preview_surfaces.get_mut(&surface) {
+            let segs = st.segments.borrow();
+            if let Some(last) = segs.last() {
+                let last_idx = segs.len() - 1;
+                let last_len = last.text.len();
+                drop(segs);
+                st.anchor = Some(PreviewTextPos {
+                    seg_idx: 0,
+                    byte_offset: 0,
+                });
+                st.head = Some(PreviewTextPos {
+                    seg_idx: last_idx,
+                    byte_offset: last_len,
+                });
+                st.is_dragging = false;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn clear_preview_selection(&mut self, surface: PreviewSurfaceId, cx: &mut Context<Self>) {
+        if let Some(st) = self.preview_surfaces.get_mut(&surface) {
+            if st.anchor.is_some() || st.head.is_some() || st.is_dragging {
+                st.anchor = None;
+                st.head = None;
+                st.is_dragging = false;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn active_focused_preview_surface(&self) -> Option<PreviewSurfaceId> {
+        let key = self.active_tab_key();
+        let set = self.session_tabs.get(&key)?;
+        let (idx, pane_tag) = if set.focused_pane_is_secondary {
+            if let Some(sec) = set.resolved_split_right_index() {
+                (sec, "secondary")
+            } else {
+                (set.resolved_primary_index().unwrap_or(set.active_index), "primary")
+            }
+        } else {
+            (set.resolved_primary_index().unwrap_or(set.active_index), "primary")
+        };
+        let tab = set.tabs.get(idx)?;
+        match &tab.kind {
+            TabKind::FilePreview {
+                ext,
+                content,
+                markdown_raw,
+                markdown_mode,
+                ..
+            } => match content {
+                FilePreviewContent::Markdown { .. }
+                    if *markdown_mode == MarkdownViewMode::Reading =>
+                {
+                    Some((tab.id, pane_tag, "md-read"))
+                }
+                FilePreviewContent::Markdown { .. }
+                    if *markdown_mode == MarkdownViewMode::Split =>
+                {
+                    let surf = (tab.id, pane_tag, "md-read");
+                    if self.preview_selection_bounds(surf).is_some() {
+                        Some(surf)
+                    } else {
+                        None
                     }
-                    _ => {}
+                }
+                FilePreviewContent::Code { .. }
+                    if (ext == "csv" || ext == "tsv") && !*markdown_raw =>
+                {
+                    Some((tab.id, pane_tag, "csv"))
+                }
+                _ => None,
+            },
+            TabKind::Diff { .. } => Some((tab.id, pane_tag, "diff")),
+            _ => None,
+        }
+    }
+
+    /// Opens an inline link clicked inside a Markdown reading view:
+    /// - `http://` / `https://` opens externally;
+    /// - `#anchor` scrolls to the matching heading in the TOC;
+    /// - relative / `file://` workspace links open the target file (and line if `#L<n>` or `:<n>`).
+    pub fn open_markdown_inline_link(
+        &mut self,
+        root_dir: &str,
+        current_rel_path: &str,
+        raw_url: &str,
+        toc_anchors: &[(String, usize)],
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            open_external_url(trimmed);
+            return;
+        }
+        if let Some(frag) = trimmed.strip_prefix('#') {
+            let norm_frag = frag.trim().to_ascii_lowercase();
+            if let Some((_, blk_idx)) = toc_anchors.iter().find(|(a, _)| {
+                let al = a.to_ascii_lowercase();
+                al == norm_frag || al.replace(' ', "-") == norm_frag
+            }) {
+                self.md_scroll_handle.scroll_to_top_of_item(*blk_idx);
+                cx.notify();
+            }
+            return;
+        }
+
+        // Split optional `#L123` / `#123` or `:123` line specifier.
+        let mut path_part = trimmed;
+        let mut line_opt: Option<usize> = None;
+        if let Some((before_hash, frag)) = path_part.split_once('#') {
+            path_part = before_hash;
+            let digits = frag
+                .trim_start_matches(['L', 'l'])
+                .split(['-', ':', ','])
+                .next()
+                .unwrap_or("");
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                line_opt = digits.parse::<usize>().ok();
+            }
+        }
+        if line_opt.is_none() {
+            if let Some((before_colon, after_colon)) = path_part.rsplit_once(':') {
+                if !after_colon.is_empty()
+                    && after_colon.chars().all(|c| c.is_ascii_digit())
+                    && !before_colon.ends_with("file")
+                {
+                    line_opt = after_colon.parse::<usize>().ok();
+                    path_part = before_colon;
                 }
             }
         }
-        window.focus(&self.focus_handle, cx);
+        let decoded = if let Some(rest) = path_part.strip_prefix("file://") {
+            url::Url::parse(path_part)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| rest.to_string())
+        } else {
+            path_part.replace("%20", " ")
+        };
+        if decoded.trim().is_empty() {
+            return;
+        }
+
+        let candidate_abs = if Path::new(&decoded).is_absolute() {
+            PathBuf::from(&decoded)
+        } else {
+            let base_dir = Path::new(root_dir)
+                .join(current_rel_path)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(root_dir));
+            let rel_from_doc = base_dir.join(&decoded);
+            if rel_from_doc.exists() {
+                rel_from_doc
+            } else {
+                Path::new(root_dir).join(decoded.trim_start_matches("./"))
+            }
+        };
+
+        let root_canon = std::fs::canonicalize(root_dir).unwrap_or_else(|_| PathBuf::from(root_dir));
+        let target_canon = match std::fs::canonicalize(&candidate_abs) {
+            Ok(c) => c,
+            Err(_) => {
+                self.set_toast(format!("未找到链接目标文件: {raw_url}"), true, cx);
+                return;
+            }
+        };
+        if let Ok(rel) = target_canon.strip_prefix(&root_canon) {
+            let rel_str = rel.to_string_lossy().to_string();
+            if let Some(ln) = line_opt {
+                self.open_file_at_line(root_dir.to_string(), rel_str, ln, cx);
+            } else {
+                self.open_file_tab(root_dir.to_string(), rel_str, cx);
+            }
+        } else if target_canon.is_file() {
+            let parent = target_canon
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| root_dir.to_string());
+            let fname = target_canon
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !fname.is_empty() {
+                if let Some(ln) = line_opt {
+                    self.open_file_at_line(parent, fname, ln, cx);
+                } else {
+                    self.open_file_tab(parent, fname, cx);
+                }
+            }
+        }
     }
 
     pub fn is_current_split_open(&self) -> bool {
@@ -8573,6 +9110,7 @@ impl WorkspaceApp {
                 set.active_index = pos;
                 set.rebalance_pane_groups();
                 self.new_tab_target_secondary = false;
+                self.pending_focus_active_pane = true;
                 cx.notify();
                 return;
             }
@@ -8619,6 +9157,7 @@ impl WorkspaceApp {
             set.active_index = set.tabs.len() - 1;
             set.rebalance_pane_groups();
         }
+        self.pending_focus_active_pane = true;
         self.save_prefs();
         cx.notify();
     }
@@ -8632,17 +9171,17 @@ impl WorkspaceApp {
         content: &FilePreviewContent,
         cx: &mut Context<Self>,
     ) -> Option<Entity<CodeEditorView>> {
-        let initial_text = match content {
+        let (initial_text, read_only) = match content {
             FilePreviewContent::Code {
                 raw_text,
-                truncated: false,
+                truncated,
                 ..
-            } => raw_text.as_str(),
+            } => (raw_text.as_str(), *truncated),
             FilePreviewContent::Markdown {
                 raw_text,
-                truncated: false,
+                truncated,
                 ..
-            } => raw_text.as_str(),
+            } => (raw_text.as_str(), *truncated),
             _ => return None,
         };
         let pal = self.palette;
@@ -8653,7 +9192,9 @@ impl WorkspaceApp {
         };
         let word_wrap = self.prefs.editor_word_wrap;
         let ed = cx.new(|cx| {
-            CodeEditorView::new(initial_text, ext_owned, pal, cx).with_word_wrap(word_wrap)
+            CodeEditorView::new(initial_text, ext_owned, pal, cx)
+                .with_word_wrap(word_wrap)
+                .with_read_only(read_only)
         });
         let rd_owned = root_dir.to_string();
         let rp_owned = rel_path.to_string();
@@ -8722,6 +9263,10 @@ impl WorkspaceApp {
         let Some((root_dir, rel_path, ed)) = target else {
             return;
         };
+        if ed.read(cx).is_read_only() {
+            self.set_toast("当前为大文件只读截断视图，不支持直接保存", true, cx);
+            return;
+        }
         let (safe_abs, _) =
             match crate::fs_browser::resolve_safe_path(Path::new(&root_dir), &rel_path) {
                 Ok(v) => v,
@@ -8816,6 +9361,7 @@ impl WorkspaceApp {
                 set.active_index = pos;
                 set.rebalance_pane_groups();
                 self.new_tab_target_secondary = false;
+                self.pending_focus_active_pane = true;
                 cx.notify();
                 return;
             }
@@ -8860,6 +9406,7 @@ impl WorkspaceApp {
             set.active_index = set.tabs.len() - 1;
             set.rebalance_pane_groups();
         }
+        self.pending_focus_active_pane = true;
         self.save_prefs();
         cx.notify();
     }
@@ -8988,6 +9535,7 @@ impl WorkspaceApp {
             self.last_seen_pty_turn_seq.remove(&rid);
             self.last_seen_pty_attention_seq.remove(&rid);
             self.unread_tab_ids.remove(&rid);
+            self.preview_surfaces.retain(|(tid, _, _), _| *tid != rid);
             if self.attachments_popover_tab == Some(rid) {
                 self.attachments_popover_tab = None;
             }
@@ -12188,6 +12736,27 @@ impl WorkspaceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dragging_splitter.is_none() {
+            let mut updated_preview = false;
+            for st in self.preview_surfaces.values_mut() {
+                if st.is_dragging {
+                    let hit = {
+                        let segs = st.segments.borrow();
+                        hit_test_preview_segments(&segs, event.position)
+                    };
+                    if let Some(pos) = hit {
+                        if st.head != Some(pos) {
+                            st.head = Some(pos);
+                            updated_preview = true;
+                        }
+                    }
+                }
+            }
+            if updated_preview {
+                cx.notify();
+            }
+            return;
+        }
         let Some(splitter) = self.dragging_splitter else {
             return;
         };
@@ -12256,8 +12825,17 @@ impl WorkspaceApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut stopped_preview_drag = false;
+        for st in self.preview_surfaces.values_mut() {
+            if st.is_dragging {
+                st.is_dragging = false;
+                stopped_preview_drag = true;
+            }
+        }
         if self.dragging_splitter.take().is_some() {
             self.save_prefs();
+            cx.notify();
+        } else if stopped_preview_drag {
             cx.notify();
         }
     }
@@ -12284,15 +12862,11 @@ impl WorkspaceApp {
         };
         if set.focused_pane_is_secondary {
             if let Some(sec_idx) = set.resolved_split_right_index() {
-                if let Some(tv) = extract(sec_idx) {
-                    return Some(tv);
-                }
+                return extract(sec_idx);
             }
         }
         if let Some(pri_idx) = set.resolved_primary_index() {
-            if let Some(tv) = extract(pri_idx) {
-                return Some(tv);
-            }
+            return extract(pri_idx);
         }
         set.tabs.get(set.active_index).and_then(|t| match &t.kind {
             TabKind::AgentCli {
@@ -12765,10 +13339,20 @@ impl Render for WorkspaceApp {
                 }
             }))
             .on_action(cx.listener(|app, _: &crate::EditCopy, window, cx| {
+                if let Some(surface) = app.active_focused_preview_surface() {
+                    if app.copy_preview_selection(surface, false, cx) {
+                        return;
+                    }
+                }
                 if let Some(tv) = app.active_focused_terminal() {
                     let fh = tv.read(cx).focus_handle(cx);
                     window.focus(&fh, cx);
                     tv.update(cx, |v, cx| v.copy_selection_to_clipboard(cx));
+                }
+            }))
+            .on_action(cx.listener(|app, _: &crate::EditSelectAll, _window, cx| {
+                if let Some(surface) = app.active_focused_preview_surface() {
+                    app.select_all_preview(surface, cx);
                 }
             }))
             .on_key_down(cx.listener(Self::on_global_key_down))
