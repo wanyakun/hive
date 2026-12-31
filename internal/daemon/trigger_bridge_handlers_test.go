@@ -708,3 +708,184 @@ func TestNotifyConfigGetSaveHotReloadInboundAndTestRPC(t *testing.T) {
 		t.Fatalf("unexpected notify.get_config after save: %+v", getAfter)
 	}
 }
+
+func TestTriggersAndAlertsWakeLiveAgyCoordViaTerminalBridge(t *testing.T) {
+	ctx := context.Background()
+	_, srv, cli := startTestDaemon(t)
+	repo := initGitRepoForDaemon(t)
+
+	var created store.CreateSessionResult
+	if err := cli.Call(ctx, "session.create", CreateSessionParams{
+		Name:        "coord-wake-triggers",
+		RepoRoot:    repo,
+		CoordDriver: "agy",
+		Empty:       true,
+	}, &created); err != nil {
+		t.Fatalf("session.create: %v", err)
+	}
+	sid := created.Session.ID
+
+	// Register a live TerminalBridge for @coord (simulating Hive Desktop / interactive agy PTY).
+	_, wakeCh, unregister := srv.termBridge.Register(sid, "coord", "desktop-pty", 4242)
+	defer unregister()
+
+	drainWake := func(t *testing.T, label string) TerminalWakeEvent {
+		t.Helper()
+		select {
+		case ev := <-wakeCh:
+			return ev
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for @coord TerminalBridge wake (%s)", label)
+			return TerminalWakeEvent{}
+		}
+	}
+
+	// Register a continuous condition trigger (Repeat=true => MaxRuns=0).
+	condResp := srv.handleTriggerAdd(ctx, RPCRequest{
+		ID:     "cond-repeat",
+		Method: "trigger.add",
+		Params: mustMarshalParams(t, TriggerAddParams{
+			SessionID:    sid,
+			Kind:         "condition",
+			Name:         "feishu-bug-watcher",
+			Expr:         "probe-feishu",
+			IntervalSecs: 60,
+			WakeMember:   "coord",
+			WakePrompt:   "检测到新 BUG，请安排修复",
+			Repeat:       true,
+		}),
+	})
+	if !condResp.OK {
+		t.Fatalf("add continuous condition trigger failed: %+v", condResp.Error)
+	}
+	var condTrg store.Trigger
+	if err := json.Unmarshal(condResp.Result, &condTrg); err != nil {
+		t.Fatal(err)
+	}
+	if condTrg.MaxRuns != 0 {
+		t.Fatalf("expected Repeat=true to persist MaxRuns=0, got %d", condTrg.MaxRuns)
+	}
+
+	// Register an expiring trigger and a cron trigger targeting @coord.
+	expResp := srv.handleTriggerAdd(ctx, RPCRequest{
+		ID:     "exp-coord",
+		Method: "trigger.add",
+		Params: mustMarshalParams(t, TriggerAddParams{
+			SessionID:    sid,
+			Kind:         "condition",
+			Name:         "expiring-check",
+			Expr:         "probe-fail",
+			IntervalSecs: 10,
+			TimeoutSecs:  15,
+			WakeMember:   "coord",
+		}),
+	})
+	if !expResp.OK {
+		t.Fatalf("add expiring trigger failed: %+v", expResp.Error)
+	}
+
+	cronResp := srv.handleTriggerAdd(ctx, RPCRequest{
+		ID:     "cron-coord",
+		Method: "trigger.add",
+		Params: mustMarshalParams(t, TriggerAddParams{
+			SessionID:  sid,
+			Kind:       "cron",
+			Name:       "minute-patrol",
+			Expr:       "@every 30s",
+			WakeMember: "coord",
+			MaxRuns:    1,
+		}),
+	})
+	if !cronResp.OK {
+		t.Fatalf("add cron trigger failed: %+v", cronResp.Error)
+	}
+
+	srv.SetTriggerEngineOptions(trigger.Options{
+		TickInterval: time.Hour,
+		Runner: func(ctx context.Context, workDir, expr string) (int, string, error) {
+			if expr == "probe-feishu" {
+				return 0, "NEW_BUG: NB1026", nil
+			}
+			return 1, "", nil
+		},
+	})
+	srv.startTriggerAndBridge(ctx)
+	defer srv.stopTriggerAndBridge()
+	eng := srv.TriggerEngine()
+
+	baseNow := time.Unix(condTrg.CreatedAt, 0)
+
+	// 1. First tick: continuous condition trigger fires -> must wake agy @coord via TerminalBridge and stay active!
+	if err := eng.Tick(ctx, baseNow); err != nil {
+		t.Fatalf("Tick 1: %v", err)
+	}
+	ev1 := drainWake(t, "condition fire #1")
+	if ev1.MemberName != "coord" || !strings.Contains(ev1.Prompt, "feishu-bug-watcher") || !strings.Contains(ev1.Prompt, "hive_read") {
+		t.Fatalf("unexpected condition wake #1 event: %+v", ev1)
+	}
+	after1, _ := srv.store.GetTrigger(ctx, sid, condTrg.ID)
+	if after1.Status != "active" || after1.RunCount != 1 {
+		t.Fatalf("expected continuous condition trigger to remain active with run_count=1, got %+v", after1)
+	}
+
+	// 2. Tick at +20s: expiring trigger times out -> must wake agy @coord via TerminalBridge!
+	if err := eng.Tick(ctx, baseNow.Add(20*time.Second)); err != nil {
+		t.Fatalf("Tick 2: %v", err)
+	}
+	evExp := drainWake(t, "trigger expired")
+	if evExp.MemberName != "coord" || !strings.Contains(evExp.Prompt, "超时告警") || !strings.Contains(evExp.Prompt, "expiring-check") {
+		t.Fatalf("unexpected expired wake event: %+v", evExp)
+	}
+
+	// 3. Tick at +35s: cron trigger fires -> must wake agy @coord via TerminalBridge!
+	if err := eng.Tick(ctx, baseNow.Add(35*time.Second)); err != nil {
+		t.Fatalf("Tick 3: %v", err)
+	}
+	evCron := drainWake(t, "cron fire")
+	if evCron.MemberName != "coord" || !strings.Contains(evCron.Prompt, "定时触发器唤醒") || !strings.Contains(evCron.Prompt, "minute-patrol") {
+		t.Fatalf("unexpected cron wake event: %+v", evCron)
+	}
+
+	// 4. Tick at +65s: continuous condition trigger fires a SECOND time -> must wake agy @coord again!
+	if err := eng.Tick(ctx, baseNow.Add(65*time.Second)); err != nil {
+		t.Fatalf("Tick 4: %v", err)
+	}
+	ev2 := drainWake(t, "condition fire #2")
+	if ev2.MemberName != "coord" || !strings.Contains(ev2.Prompt, "第 2 次") {
+		t.Fatalf("unexpected condition wake #2 event: %+v", ev2)
+	}
+	after2, _ := srv.store.GetTrigger(ctx, sid, condTrg.ID)
+	if after2.Status != "active" || after2.RunCount != 2 {
+		t.Fatalf("expected continuous condition trigger run_count=2 and active, got %+v", after2)
+	}
+
+	// 5. Verify board.answer also wakes live agy @coord via TerminalBridge.
+	var qRes PostResult
+	if err := cli.Call(ctx, "board.post", PostParams{
+		SessionID: sid,
+		Author:    "coord",
+		Mentions:  []string{"human"},
+		Type:      "QUESTION",
+		Title:     "确认发布策略",
+		Ask:       "是否立即发版？",
+		Options: []store.DecisionOption{
+			{ID: "yes", Label: "立即发版", Recommended: true},
+			{ID: "no", Label: "暂缓"},
+		},
+	}, &qRes); err != nil {
+		t.Fatalf("board.post QUESTION: %v", err)
+	}
+	if err := cli.Call(ctx, "board.answer", AnswerDecisionParams{
+		SessionID: sid,
+		PostSeq:   qRes.Post.Seq,
+		Actor:     "human",
+		Choice:    "yes",
+		Comment:   "批准发版",
+	}, nil); err != nil {
+		t.Fatalf("board.answer: %v", err)
+	}
+	evAns := drainWake(t, "board.answer")
+	if evAns.MemberName != "coord" || !strings.Contains(evAns.Prompt, "人类指令") {
+		t.Fatalf("unexpected board.answer wake event: %+v", evAns)
+	}
+}

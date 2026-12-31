@@ -29,6 +29,7 @@ type TriggerAddParams struct {
 	WakeMember   string `json:"wake_member,omitempty"`
 	WakePrompt   string `json:"wake_prompt,omitempty"`
 	MaxRuns      int    `json:"max_runs,omitempty"`
+	Repeat       bool   `json:"repeat,omitempty"` // For kind="condition": true => continuous monitoring (max_runs=0)
 }
 
 // TriggerListParams is the RPC payload for `trigger.list`.
@@ -539,6 +540,12 @@ func (s *Server) createTriggerFromParams(ctx context.Context, p TriggerAddParams
 		expiresAt = nowUnix + int64(p.TimeoutSecs)
 	}
 
+	maxRuns := p.MaxRuns
+	if p.Kind == "condition" && (p.Repeat || maxRuns < 0) {
+		// Pass negative sentinel so store.CreateTrigger stores 0 (unlimited) while omitted 0 stays 1.
+		maxRuns = -1
+	}
+
 	return s.store.CreateTrigger(ctx, store.Trigger{
 		SessionID:    p.SessionID,
 		Kind:         p.Kind,
@@ -548,7 +555,7 @@ func (s *Server) createTriggerFromParams(ctx context.Context, p TriggerAddParams
 		TimeoutSecs:  p.TimeoutSecs,
 		WakeMember:   wakeMember,
 		WakePrompt:   strings.TrimSpace(p.WakePrompt),
-		MaxRuns:      p.MaxRuns,
+		MaxRuns:      maxRuns,
 		Status:       "active",
 		NextCheckAt:  nextCheckAt,
 		ExpiresAt:    expiresAt,
@@ -654,8 +661,8 @@ func (s *Server) handleInboundDecision(ctx context.Context, act bridge.DecideAct
 			_ = ExportBoardMarkdown(context.Background(), s.paths.ArchivesDir, s.store, sessionID)
 		}(sid)
 	}
-	if coordMember, cerr := s.store.GetMember(ctx, sid, "coord"); cerr == nil {
-		s.waker.WakeIfNeeded(ctx, sess, coordMember, ansPost)
+	if lead := s.findSessionLead(ctx, sess); lead != nil {
+		s.dispatchLeadWake(sess, lead, ansPost, "")
 	}
 	s.scheduler.NotifyPost(sid, ansPost, lease)
 	return AnswerDecisionResult{
@@ -738,9 +745,7 @@ func (s *Server) handleInboundUntrustedEvent(ctx context.Context, act bridge.Unt
 			_ = ExportBoardMarkdown(context.Background(), s.paths.ArchivesDir, s.store, sessionID)
 		}(sid)
 	}
-	if coordMember, cerr := s.store.GetMember(ctx, sid, "coord"); cerr == nil {
-		s.waker.WakeIfNeeded(ctx, sess, coordMember, post)
-	}
+	s.notifySessionLeadIfReady(ctx, sess, post)
 	s.scheduler.NotifyPost(sid, post, lease)
 	return PostResult{Post: *post, Lease: *lease}, nil
 }
@@ -795,24 +800,50 @@ func (s *Server) notifyExternalBridgeIfNeeded(ctx context.Context, sess *store.S
 	}()
 }
 
+func sanitizeTriggerWakeLabel(name, fallbackID string) string {
+	s := strings.TrimSpace(name)
+	if s == "" {
+		s = strings.TrimSpace(fallbackID)
+	}
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 80 {
+		s = s[:80]
+	}
+	if s == "" {
+		return "trigger"
+	}
+	return s
+}
+
 func (s *Server) onTriggerFired(ctx context.Context, ev trigger.FireEvent) error {
 	if ev.Session == nil {
 		return nil
 	}
 	wakeMember := strings.TrimPrefix(strings.TrimSpace(ev.Trigger.WakeMember), "@")
 	if wakeMember == "" {
-		wakeMember = "coord"
+		if lead := s.findSessionLead(ctx, ev.Session); lead != nil {
+			wakeMember = lead.Name
+		} else {
+			wakeMember = "coord"
+		}
 	}
 
-	// Ensure mention target exists in session; fallback to coord if member was retired.
-	var mentions []string
+	// Ensure mention target exists in session; fallback to session lead (coord / solo lead) if member was retired.
+	var (
+		mentions     []string
+		targetMember *store.Member
+	)
 	if wakeMember == "human" {
 		mentions = []string{"human"}
-	} else if _, err := s.store.GetMember(ctx, ev.Session.ID, wakeMember); err == nil {
-		mentions = []string{wakeMember}
-	} else if _, cerr := s.store.GetMember(ctx, ev.Session.ID, "coord"); cerr == nil {
-		wakeMember = "coord"
-		mentions = []string{"coord"}
+	} else if m, err := s.store.GetMember(ctx, ev.Session.ID, wakeMember); err == nil && m != nil {
+		targetMember = m
+		mentions = []string{m.Name}
+	} else if lead := s.findSessionLead(ctx, ev.Session); lead != nil {
+		targetMember = lead
+		wakeMember = lead.Name
+		mentions = []string{lead.Name}
 	}
 
 	label := strings.TrimSpace(ev.Trigger.Name)
@@ -822,9 +853,21 @@ func (s *Server) onTriggerFired(ctx context.Context, ev trigger.FireEvent) error
 	var title string
 	var bodyLines []string
 	if ev.Trigger.Kind == "condition" {
-		title = fmt.Sprintf("触发器满足（%s）", label)
+		if ev.Trigger.MaxRuns == 0 || ev.Trigger.MaxRuns > 1 {
+			title = fmt.Sprintf("触发器满足 #%d（%s）", ev.RunNum, label)
+		} else {
+			title = fmt.Sprintf("触发器满足（%s）", label)
+		}
+		runInfo := fmt.Sprintf("第 %d 次（持续监测中）", ev.RunNum)
+		if ev.Trigger.MaxRuns > 0 {
+			if ev.RunNum >= ev.Trigger.MaxRuns {
+				runInfo = fmt.Sprintf("第 %d/%d 次（已完结）", ev.RunNum, ev.Trigger.MaxRuns)
+			} else {
+				runInfo = fmt.Sprintf("第 %d/%d 次（继续监测中）", ev.RunNum, ev.Trigger.MaxRuns)
+			}
+		}
 		bodyLines = append(bodyLines,
-			fmt.Sprintf("- 触发器 ID: `%s`", ev.Trigger.ID),
+			fmt.Sprintf("- 触发器 ID: `%s`（%s）", ev.Trigger.ID, runInfo),
 			fmt.Sprintf("- 探测命令: `%s`（退出码 0）", ev.Trigger.Expr),
 		)
 		if strings.TrimSpace(ev.Output) != "" {
@@ -867,11 +910,22 @@ func (s *Server) onTriggerFired(ctx context.Context, ev trigger.FireEvent) error
 		Lease:     lease,
 	})
 
-	if wakeMember == "coord" {
-		if coordMember, cerr := s.store.GetMember(ctx, ev.Session.ID, "coord"); cerr == nil {
-			s.waker.WakeIfNeeded(ctx, ev.Session, coordMember, post)
+	if targetMember != nil && (targetMember.Role == "coordinator" || ev.Session.IsLeadMember(targetMember)) {
+		safeLabel := sanitizeTriggerWakeLabel(ev.Trigger.Name, ev.Trigger.ID)
+		var wakeMsg string
+		if ev.Trigger.Kind == "condition" {
+			wakeMsg = fmt.Sprintf(
+				"[HIVE 触发器唤醒 #%d] 条件触发器（%s）已满足（第 %d 次），请立即调用 MCP hive_read(session_id=%q, agent=%q, mark_read=true) 读取触发详情并执行处理。",
+				post.Seq, safeLabel, ev.RunNum, ev.Session.ID, targetMember.Name,
+			)
+		} else {
+			wakeMsg = fmt.Sprintf(
+				"[HIVE 定时触发器唤醒 #%d] 定时巡检触发器（%s，第 %d 次）已触发，请立即调用 MCP hive_read(session_id=%q, agent=%q, mark_read=true) 读取任务并执行。",
+				post.Seq, safeLabel, ev.RunNum, ev.Session.ID, targetMember.Name,
+			)
 		}
-	} else {
+		s.dispatchLeadWake(ev.Session, targetMember, post, wakeMsg)
+	} else if wakeMember != "human" {
 		s.scheduler.NotifyPost(ev.Session.ID, post, lease)
 	}
 	return nil
@@ -885,16 +939,21 @@ func (s *Server) onTriggerExpired(ctx context.Context, ev trigger.ExpireEvent) e
 	if label == "" {
 		label = ev.Trigger.ID
 	}
+	lead := s.findSessionLead(ctx, ev.Session)
+	mentions := []string{"coord", "human"}
+	if lead != nil && lead.Name != "" && lead.Name != "coord" {
+		mentions = []string{lead.Name, "human"}
+	}
 	title := fmt.Sprintf("触发器超时回查告警（%s）", label)
 	body := fmt.Sprintf(
-		"触发器 `%s`（kind=`%s`，expr=`%s`）已到达超时上限（%ds）仍未满足条件，内核已将其置为 `expired` 防止任务永久挂死。\n最后一次探测结果：`%s`\n请 `@coord` 与 `@human` 及时回查处理。",
-		ev.Trigger.ID, ev.Trigger.Kind, ev.Trigger.Expr, ev.Trigger.TimeoutSecs, ev.LastOutput,
+		"触发器 `%s`（kind=`%s`，expr=`%s`）已到达超时上限（%ds）仍未满足条件，内核已将其置为 `expired` 防止任务永久挂死。\n最后一次探测结果：`%s`\n请 `@%s` 与 `@human` 及时回查处理。",
+		ev.Trigger.ID, ev.Trigger.Kind, ev.Trigger.Expr, ev.Trigger.TimeoutSecs, ev.LastOutput, mentions[0],
 	)
 
 	post, lease, err := s.store.CreatePost(ctx, store.CreatePostInput{
 		SessionID:          ev.Session.ID,
 		Author:             "system",
-		Mentions:           []string{"coord", "human"},
+		Mentions:           mentions,
 		Type:               "SYSTEM_ALERT",
 		Title:              title,
 		Body:               body,
@@ -913,8 +972,13 @@ func (s *Server) onTriggerExpired(ctx context.Context, ev trigger.ExpireEvent) e
 		Post:      post,
 		Lease:     lease,
 	})
-	if coordMember, cerr := s.store.GetMember(ctx, ev.Session.ID, "coord"); cerr == nil {
-		s.waker.WakeIfNeeded(ctx, ev.Session, coordMember, post)
+	if lead != nil {
+		safeLabel := sanitizeTriggerWakeLabel(ev.Trigger.Name, ev.Trigger.ID)
+		wakeMsg := fmt.Sprintf(
+			"[HIVE 触发器超时告警 #%d] 触发器（%s）已到达超时上限，请立即调用 MCP hive_read(session_id=%q, agent=%q, mark_read=true) 回查处理。",
+			post.Seq, safeLabel, ev.Session.ID, lead.Name,
+		)
+		s.dispatchLeadWake(ev.Session, lead, post, wakeMsg)
 	}
 	s.notifyExternalBridgeIfNeeded(ctx, ev.Session, nil, post)
 	return nil

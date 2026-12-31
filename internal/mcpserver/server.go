@@ -645,6 +645,16 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		if v, ok := argInt(args, "timeout_secs"); ok && v >= 0 {
 			timeoutSecs = v
 		}
+		maxRuns := 1
+		repeat := argBool(args, "repeat", false)
+		if v, ok := argInt(args, "max_runs"); ok {
+			if v <= 0 {
+				repeat = true
+				maxRuns = 0
+			} else {
+				maxRuns = v
+			}
+		}
 		var trg store.Trigger
 		err = s.client.Call(ctx, "trigger.add", daemon.TriggerAddParams{
 			SessionID:    sid,
@@ -655,7 +665,8 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			TimeoutSecs:  timeoutSecs,
 			WakeMember:   wakeMember,
 			WakePrompt:   strings.TrimSpace(argString(args, "wake_prompt", "prompt")),
-			MaxRuns:      1,
+			MaxRuns:      maxRuns,
+			Repeat:       repeat,
 		}, &trg)
 		return trg, err
 
@@ -945,6 +956,8 @@ func toolDefinitions() []map[string]any {
 					"timeout_secs":  map[string]any{"type": "integer", "description": "超时告警秒数（默认 3600，0=不超时）"},
 					"wake_member":   map[string]any{"type": "string", "description": "条件满足时唤醒的目标成员（默认当前 agent 或 coord）"},
 					"wake_prompt":   map[string]any{"type": "string", "description": "唤醒时附带的说明或提示词"},
+					"max_runs":      map[string]any{"type": "integer", "description": "最大触发次数（默认 1=单次触发；0=持续监测直至取消或超时）"},
+					"repeat":        map[string]any{"type": "boolean", "description": "是否持续监测（true 等价于 max_runs=0，触发后继续按 interval_secs 轮询）"},
 				},
 				"required": []string{"cmd"},
 			},

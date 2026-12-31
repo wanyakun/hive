@@ -416,3 +416,123 @@ func TestEngineBackgroundStartStopWithFastTick(t *testing.T) {
 		t.Fatalf("timed out waiting for background trigger engine tick")
 	}
 }
+
+func TestConditionTriggerContinuousAndMultiRun(t *testing.T) {
+	ctx := context.Background()
+	st, sess := openTriggerTestStore(t)
+	t0 := time.Date(2026, 4, 2, 10, 0, 0, 0, time.UTC)
+
+	// 1. Continuous condition trigger (MaxRuns = -1 -> stored as 0 = unlimited).
+	contTrg, err := st.CreateTrigger(ctx, store.Trigger{
+		SessionID:    sess.ID,
+		Kind:         "condition",
+		Name:         "continuous-watcher",
+		Expr:         "probe-cont",
+		IntervalSecs: 60,
+		WakeMember:   "coord",
+		MaxRuns:      -1,
+		CreatedAt:    t0.Unix(),
+		NextCheckAt:  t0.Unix(),
+	})
+	if err != nil {
+		t.Fatalf("CreateTrigger continuous: %v", err)
+	}
+	if contTrg.MaxRuns != 0 {
+		t.Fatalf("expected continuous condition trigger MaxRuns=0, got %d", contTrg.MaxRuns)
+	}
+
+	// 2. Finite multi-run condition trigger (MaxRuns = 2).
+	multiTrg, err := st.CreateTrigger(ctx, store.Trigger{
+		SessionID:    sess.ID,
+		Kind:         "condition",
+		Name:         "two-shot-watcher",
+		Expr:         "probe-two",
+		IntervalSecs: 30,
+		WakeMember:   "coord",
+		MaxRuns:      2,
+		CreatedAt:    t0.Unix(),
+		NextCheckAt:  t0.Unix(),
+	})
+	if err != nil {
+		t.Fatalf("CreateTrigger multi: %v", err)
+	}
+
+	var (
+		mu         sync.Mutex
+		contShould = true
+		fired      []FireEvent
+	)
+	eng := NewEngine(st, Callbacks{
+		OnFired: func(ctx context.Context, ev FireEvent) error {
+			mu.Lock()
+			fired = append(fired, ev)
+			mu.Unlock()
+			return nil
+		},
+	}, Options{
+		Runner: func(ctx context.Context, workDir, expr string) (int, string, error) {
+			mu.Lock()
+			ok := contShould
+			mu.Unlock()
+			if expr == "probe-cont" {
+				if ok {
+					return 0, "NEW_ITEM", nil
+				}
+				return 1, "", nil
+			}
+			return 0, "TWO_OK", nil
+		},
+	})
+
+	// Tick 1 at t0: both fire; both stay active and schedule next_check_at.
+	if err := eng.Tick(ctx, t0); err != nil {
+		t.Fatalf("Tick 1: %v", err)
+	}
+	c1, _ := st.GetTrigger(ctx, sess.ID, contTrg.ID)
+	m1, _ := st.GetTrigger(ctx, sess.ID, multiTrg.ID)
+	if c1.Status != "active" || c1.RunCount != 1 || c1.NextCheckAt != t0.Unix()+60 {
+		t.Fatalf("continuous after run 1: status=%s run=%d next=%d", c1.Status, c1.RunCount, c1.NextCheckAt)
+	}
+	if m1.Status != "active" || m1.RunCount != 1 || m1.NextCheckAt != t0.Unix()+30 {
+		t.Fatalf("multi after run 1: status=%s run=%d next=%d", m1.Status, m1.RunCount, m1.NextCheckAt)
+	}
+
+	// Tick 2 at t0+30s: multiTrg fires 2nd time -> reaches max_runs=2 -> status="fired".
+	if err := eng.Tick(ctx, t0.Add(30*time.Second)); err != nil {
+		t.Fatalf("Tick 2: %v", err)
+	}
+	m2, _ := st.GetTrigger(ctx, sess.ID, multiTrg.ID)
+	if m2.Status != "fired" || m2.RunCount != 2 || m2.NextCheckAt != 0 {
+		t.Fatalf("multi after run 2: status=%s run=%d next=%d", m2.Status, m2.RunCount, m2.NextCheckAt)
+	}
+
+	// Tick 3 at t0+60s: contTrg probes false -> stays active, run_count stays 1, next_check_at=t0+120s.
+	mu.Lock()
+	contShould = false
+	mu.Unlock()
+	if err := eng.Tick(ctx, t0.Add(60*time.Second)); err != nil {
+		t.Fatalf("Tick 3: %v", err)
+	}
+	c3, _ := st.GetTrigger(ctx, sess.ID, contTrg.ID)
+	if c3.Status != "active" || c3.RunCount != 1 || c3.NextCheckAt != t0.Unix()+120 {
+		t.Fatalf("continuous after miss: status=%s run=%d next=%d", c3.Status, c3.RunCount, c3.NextCheckAt)
+	}
+
+	// Tick 4 at t0+120s: contTrg probes true again -> run_count=2 and STILL active!
+	mu.Lock()
+	contShould = true
+	mu.Unlock()
+	if err := eng.Tick(ctx, t0.Add(120*time.Second)); err != nil {
+		t.Fatalf("Tick 4: %v", err)
+	}
+	c4, _ := st.GetTrigger(ctx, sess.ID, contTrg.ID)
+	if c4.Status != "active" || c4.RunCount != 2 || c4.NextCheckAt != t0.Unix()+180 {
+		t.Fatalf("continuous after run 2: status=%s run=%d next=%d", c4.Status, c4.RunCount, c4.NextCheckAt)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(fired) != 4 {
+		t.Fatalf("expected 4 total fire callbacks (2 continuous + 2 multi), got %d", len(fired))
+	}
+}

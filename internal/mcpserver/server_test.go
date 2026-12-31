@@ -453,8 +453,25 @@ func TestMCPMemoryAndTriggerToolsWithCrossSessionGuardrail(t *testing.T) {
 		"wake_prompt":   "CI 已绿，请继续合并",
 	})
 	var condTrg store.Trigger
-	if err := json.Unmarshal([]byte(condTxt), &condTrg); err != nil || condTrg.ID == "" || condTrg.Kind != "condition" {
+	if err := json.Unmarshal([]byte(condTxt), &condTrg); err != nil || condTrg.ID == "" || condTrg.Kind != "condition" || condTrg.MaxRuns != 1 {
 		t.Fatalf("unexpected condition trigger result: %s (err=%v)", condTxt, err)
+	}
+
+	// Register a continuous condition trigger (max_runs=0) on Session A and verify MaxRuns persists as 0.
+	contCondTxt := callOK(1051, "hive_wait_external", map[string]any{
+		"session_id":    sA.Session.ID,
+		"agent":         "coord",
+		"name":          "watch-feishu-bugs",
+		"cmd":           "test -f bug.ready",
+		"interval_secs": 60,
+		"timeout_secs":  0,
+		"max_runs":      0,
+		"wake_member":   "coord",
+		"wake_prompt":   "持续监测新增 BUG",
+	})
+	var contCondTrg store.Trigger
+	if err := json.Unmarshal([]byte(contCondTxt), &contCondTrg); err != nil || contCondTrg.ID == "" || contCondTrg.Kind != "condition" || contCondTrg.MaxRuns != 0 {
+		t.Fatalf("unexpected continuous condition trigger result: %s (err=%v)", contCondTxt, err)
 	}
 
 	cronTxt := callOK(106, "hive_trigger_cron", map[string]any{

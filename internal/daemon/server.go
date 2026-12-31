@@ -1348,8 +1348,8 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 				_ = ExportBoardMarkdown(context.Background(), s.paths.ArchivesDir, s.store, sid)
 			}(p.SessionID)
 		}
-		if coordMember, cerr := s.store.GetMember(ctx, p.SessionID, "coord"); cerr == nil {
-			s.waker.WakeIfNeeded(ctx, sess, coordMember, ansPost)
+		if lead := s.findSessionLead(ctx, sess); lead != nil {
+			s.dispatchLeadWake(sess, lead, ansPost, "")
 		}
 		s.scheduler.NotifyPost(p.SessionID, ansPost, lease)
 		return okResp(req.ID, AnswerDecisionResult{
@@ -2500,8 +2500,8 @@ func (s *Server) postSystemAlert(ctx context.Context, sessionID, title, body, ve
 		Post:      post,
 		Lease:     lease,
 	})
-	if coordMember, cerr := s.store.GetMember(ctx, sessionID, "coord"); cerr == nil {
-		s.waker.WakeIfNeeded(ctx, sess, coordMember, post)
+	if lead := s.findSessionLead(ctx, sess); lead != nil {
+		s.dispatchLeadWake(sess, lead, post, "")
 	}
 	s.notifyExternalBridgeIfNeeded(ctx, sess, nil, post)
 }

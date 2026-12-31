@@ -16,7 +16,7 @@ import (
 
 const (
 	defaultTickInterval   = time.Second
-	defaultCommandTimeout = 15 * time.Second
+	defaultCommandTimeout = 30 * time.Second
 	defaultMaxOutputBytes = 2048
 )
 
@@ -218,11 +218,30 @@ func (e *Engine) evaluateCondition(ctx context.Context, sess *store.Session, trg
 
 	if exitCode == 0 && runErr == nil {
 		nextRun := trg.RunCount + 1
-		updated, err := e.store.UpdateTriggerState(ctx, trg.ID, "fired", nextRun, nowUnix, 0, lastResult)
+		nextStatus := "fired"
+		var nextCheckAt int64
+		if trg.MaxRuns == 0 || nextRun < trg.MaxRuns {
+			if trg.ExpiresAt > 0 && nowUnix >= trg.ExpiresAt {
+				nextStatus = "expired"
+				nextCheckAt = 0
+			} else {
+				interval := trg.IntervalSecs
+				if interval < 1 {
+					interval = 1
+				}
+				nextCheck := nowUnix + int64(interval)
+				if trg.ExpiresAt > 0 && nextCheck > trg.ExpiresAt {
+					nextCheck = trg.ExpiresAt
+				}
+				nextStatus = "active"
+				nextCheckAt = nextCheck
+			}
+		}
+		updated, err := e.store.UpdateTriggerState(ctx, trg.ID, nextStatus, nextRun, nowUnix, nextCheckAt, lastResult)
 		if err != nil {
 			return err
 		}
-		if updated.Status != "fired" || updated.RunCount != nextRun {
+		if updated.Status == "cancelled" || updated.RunCount != nextRun {
 			return nil
 		}
 		if e.cb.OnFired != nil {

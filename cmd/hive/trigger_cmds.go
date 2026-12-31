@@ -33,6 +33,7 @@ func newTriggerWaitCmd() *cobra.Command {
 		name     string
 		interval int
 		timeout  int
+		maxRuns  int
 		wake     string
 		prompt   string
 	)
@@ -49,6 +50,9 @@ func newTriggerWaitCmd() *cobra.Command {
 			}
 			if timeout < 0 {
 				return fmt.Errorf("--timeout 必须 >= 0")
+			}
+			if maxRuns < 0 {
+				return fmt.Errorf("--max-runs 必须 >= 0")
 			}
 
 			ctx := cmd.Context()
@@ -71,7 +75,8 @@ func newTriggerWaitCmd() *cobra.Command {
 				TimeoutSecs:  timeout,
 				WakeMember:   strings.TrimPrefix(strings.TrimSpace(wake), "@"),
 				WakePrompt:   strings.TrimSpace(prompt),
-				MaxRuns:      1,
+				MaxRuns:      maxRuns,
+				Repeat:       maxRuns == 0,
 			}, &created)
 			if err != nil {
 				return err
@@ -79,8 +84,8 @@ func newTriggerWaitCmd() *cobra.Command {
 			if flagJSON {
 				return printJSON(created)
 			}
-			fmt.Printf("已创建条件触发器 %s（Session=%s, interval=%ds, timeout=%ds, wake=@%s）\n  探测命令: %s\n",
-				created.ID, sess.Name, created.IntervalSecs, created.TimeoutSecs, created.WakeMember, created.Expr)
+			fmt.Printf("已创建条件触发器 %s（Session=%s, interval=%ds, timeout=%ds, max_runs=%d, wake=@%s）\n  探测命令: %s\n",
+				created.ID, sess.Name, created.IntervalSecs, created.TimeoutSecs, created.MaxRuns, created.WakeMember, created.Expr)
 			return nil
 		},
 	}
@@ -89,6 +94,7 @@ func newTriggerWaitCmd() *cobra.Command {
 	cmd.Flags().StringVar(&name, "name", "", "可选：触发器名称")
 	cmd.Flags().IntVar(&interval, "interval", 15, "失败时的低频轮询间隔（秒）")
 	cmd.Flags().IntVar(&timeout, "timeout", 3600, "超时自动告警时长（秒，0 表示永不超时）")
+	cmd.Flags().IntVar(&maxRuns, "max-runs", 1, "最大触发次数（默认 1=单次触发；0 表示持续监测直至取消或超时）")
 	cmd.Flags().StringVar(&wake, "wake", "coord", "条件达成时唤醒的目标成员（默认 coord）")
 	cmd.Flags().StringVar(&prompt, "prompt", "", "触发唤醒时附带的说明或任务提示词")
 	return cmd
@@ -120,6 +126,9 @@ func newTriggerCronCmd() *cobra.Command {
 			}
 			if timeout < 0 {
 				return fmt.Errorf("--timeout 必须 >= 0")
+			}
+			if maxRuns < 0 {
+				return fmt.Errorf("--max-runs 必须 >= 0")
 			}
 
 			ctx := cmd.Context()

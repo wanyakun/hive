@@ -49,8 +49,14 @@ func (s *Store) CreateTrigger(ctx context.Context, in Trigger) (*Trigger, error)
 	if in.IntervalSecs <= 0 {
 		in.IntervalSecs = 30
 	}
-	if in.Kind == "condition" && in.MaxRuns <= 0 {
-		in.MaxRuns = 1
+	if in.Kind == "condition" {
+		if in.MaxRuns < 0 {
+			// Negative sentinel (-1) explicitly requests continuous unlimited monitoring (persisted as 0).
+			in.MaxRuns = 0
+		} else if in.MaxRuns == 0 {
+			// Preserve backward-compatible one-shot default when omitted.
+			in.MaxRuns = 1
+		}
 	}
 	if in.Status == "" {
 		in.Status = "active"
