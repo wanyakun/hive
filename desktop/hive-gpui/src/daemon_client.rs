@@ -878,11 +878,14 @@ impl DaemonClient {
                             ctx.behind_count = be;
                         }
                     }
+                    ensure_git_worktree_origins(&mut ctx);
                     return ctx;
                 }
             }
         }
-        inspect_multi_git_context_local(fallback_dir, extra_dirs, include_diff)
+        let mut local = inspect_multi_git_context_local(fallback_dir, extra_dirs, include_diff);
+        ensure_git_worktree_origins(&mut local);
+        local
     }
 
     pub fn update_plan(
@@ -1722,6 +1725,166 @@ pub fn inspect_multi_git_context_local(
     ctx
 }
 
+fn ensure_single_worktree_origin(ctx: &mut GitContext) {
+    if !ctx.is_git || ctx.work_dir.trim().is_empty() {
+        return;
+    }
+    let top_path = std::fs::canonicalize(&ctx.work_dir)
+        .unwrap_or_else(|_| PathBuf::from(&ctx.work_dir));
+    if !ctx.is_linked_worktree {
+        if let Ok(meta) = std::fs::symlink_metadata(top_path.join(".git")) {
+            if !meta.is_dir() {
+                ctx.is_linked_worktree = true;
+            }
+        }
+    }
+    if ctx.is_linked_worktree && ctx.common_repo_root.trim().is_empty() {
+        if let Some(common_raw) = run_git(&top_path, &["rev-parse", "--git-common-dir"]) {
+            let c = common_raw.trim();
+            if !c.is_empty() {
+                let common_path = if Path::new(c).is_absolute() {
+                    PathBuf::from(c)
+                } else {
+                    top_path.join(c)
+                };
+                if let Some(parent) = std::fs::canonicalize(&common_path)
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                {
+                    let parent_str = parent.to_string_lossy().to_string();
+                    if !crate::agent_history::paths_refer_same_dir(&parent_str, &ctx.work_dir) {
+                        ctx.common_repo_root = parent_str;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Guarantees `is_linked_worktree` and `common_repo_root` are populated for `ctx` and all
+/// its `sub_repos`, even when connected to an older `hived` binary.
+pub fn ensure_git_worktree_origins(ctx: &mut GitContext) {
+    ensure_single_worktree_origin(ctx);
+    for sub in &mut ctx.sub_repos {
+        ensure_single_worktree_origin(sub);
+    }
+}
+
+fn common_parent_dir(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let first = dirs.first()?.parent()?;
+    let mut best: Vec<_> = first.components().collect();
+    for d in &dirs[1..] {
+        let Some(p) = d.parent() else {
+            return None;
+        };
+        let comps: Vec<_> = p.components().collect();
+        let mut shared = 0usize;
+        while shared < best.len() && shared < comps.len() && best[shared] == comps[shared] {
+            shared += 1;
+        }
+        best.truncate(shared);
+    }
+    if best.is_empty() {
+        None
+    } else {
+        let mut out = PathBuf::new();
+        for c in best {
+            out.push(c.as_os_str());
+        }
+        Some(out)
+    }
+}
+
+/// Resolves and inspects the source (main) Git worktree(s) backing `current` when `current` is a
+/// linked worktree (or a multi-repo container holding linked worktrees). Returns `None` when
+/// `current` is already on the main worktree (or is not a Git repository).
+pub fn inspect_source_main_git_context(current: &GitContext) -> Option<GitContext> {
+    if !current.is_multi_repo_view() {
+        if !current.is_git || !current.is_linked_worktree {
+            return None;
+        }
+        let main_root = current.common_repo_root.trim();
+        if main_root.is_empty()
+            || crate::agent_history::paths_refer_same_dir(main_root, &current.work_dir)
+        {
+            return None;
+        }
+        let main_path = Path::new(main_root);
+        if !main_path.is_dir() {
+            return None;
+        }
+        let src = inspect_single_git_context_local(main_path, false);
+        return src.is_git.then_some(src);
+    }
+
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut main_dirs: Vec<PathBuf> = Vec::new();
+    for repo in current.effective_repos() {
+        if !repo.is_git || !repo.is_linked_worktree {
+            continue;
+        }
+        let main_root = repo.common_repo_root.trim();
+        if main_root.is_empty()
+            || crate::agent_history::paths_refer_same_dir(main_root, &repo.work_dir)
+        {
+            continue;
+        }
+        let raw = PathBuf::from(main_root);
+        let canon = std::fs::canonicalize(&raw).unwrap_or(raw);
+        if canon.is_dir() && seen.insert(canon.clone()) {
+            main_dirs.push(canon);
+        }
+    }
+    if main_dirs.is_empty() {
+        return None;
+    }
+
+    let mut main_subs: Vec<GitContext> = std::thread::scope(|s| {
+        let handles: Vec<_> = main_dirs
+            .iter()
+            .map(|dir| s.spawn(move || inspect_single_git_context_local(dir, false)))
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .filter(|g| g.is_git)
+            .collect()
+    });
+    if main_subs.is_empty() {
+        return None;
+    }
+    main_subs.sort_by(|a, b| {
+        a.folder_name
+            .to_lowercase()
+            .cmp(&b.folder_name.to_lowercase())
+            .then_with(|| a.work_dir.cmp(&b.work_dir))
+    });
+
+    let outer_path = common_parent_dir(&main_dirs)
+        .unwrap_or_else(|| main_dirs[0].parent().unwrap_or(&main_dirs[0]).to_path_buf());
+    let outer_work_dir = outer_path.to_string_lossy().to_string();
+    let outer_folder_name = outer_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "主 Worktree".to_string());
+
+    let mut src_ctx = GitContext {
+        work_dir: outer_work_dir,
+        folder_name: outer_folder_name,
+        is_git: false,
+        sub_repos: main_subs,
+        ..Default::default()
+    };
+    let (st, mo, un, ah, be) = src_ctx.aggregated_counts();
+    src_ctx.staged_count = st;
+    src_ctx.modified_count = mo;
+    src_ctx.untracked_count = un;
+    src_ctx.ahead_count = ah;
+    src_ctx.behind_count = be;
+    Some(src_ctx)
+}
+
 fn inspect_single_git_context_local(norm: &Path, include_diff: bool) -> GitContext {
     let mut ctx = GitContext {
         work_dir: norm.to_string_lossy().to_string(),
@@ -2169,6 +2332,81 @@ mod tests {
         assert_eq!(ctx.sub_repos[0].branch, "feat/multi");
         assert_eq!(ctx.dirty_total(), 2);
         assert_eq!(ctx.effective_repos().len(), 2);
+    }
+
+    #[test]
+    fn test_inspect_source_main_git_context_single_and_multi_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_parent = tmp.path().join("source-workspace");
+        let main_a = src_parent.join("repo-a");
+        let main_b = src_parent.join("repo-b");
+        let unrelated = src_parent.join("unrelated-repo");
+        let wt_outer = tmp.path().join("wt-feature");
+        let wt_a = wt_outer.join("repo-a");
+        let wt_b = wt_outer.join("repo-b");
+        std::fs::create_dir_all(&main_a).unwrap();
+        std::fs::create_dir_all(&main_b).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::create_dir_all(&wt_outer).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        for repo in [&main_a, &main_b, &unrelated] {
+            git(repo, &["init", "-b", "main"]);
+            git(repo, &["config", "user.email", "test@hive.local"]);
+            git(repo, &["config", "user.name", "HiveTest"]);
+            std::fs::write(repo.join("README.md"), "init\n").unwrap();
+            git(repo, &["add", "README.md"]);
+            git(repo, &["commit", "-m", "initial"]);
+        }
+        git(
+            &main_a,
+            &["worktree", "add", "-b", "feat/split", wt_a.to_str().unwrap(), "HEAD"],
+        );
+        git(
+            &main_b,
+            &["worktree", "add", "-b", "feat/split", wt_b.to_str().unwrap(), "HEAD"],
+        );
+        std::fs::write(main_a.join("main-note.txt"), "dirty on main\n").unwrap();
+
+        // 1. Main worktree itself -> None (single panel only)
+        let main_ctx = inspect_git_context_local(main_a.to_str().unwrap(), false);
+        assert!(!main_ctx.is_linked_worktree);
+        assert!(inspect_source_main_git_context(&main_ctx).is_none());
+
+        // 2. Single linked worktree -> returns main_a GitContext with main branch & dirty count
+        let single_wt_ctx = inspect_git_context_local(wt_a.to_str().unwrap(), false);
+        assert!(single_wt_ctx.is_linked_worktree);
+        let src_single = inspect_source_main_git_context(&single_wt_ctx)
+            .expect("linked worktree must resolve source main worktree");
+        assert!(src_single.is_git);
+        assert!(!src_single.is_linked_worktree);
+        assert_eq!(src_single.branch, "main");
+        assert_eq!(src_single.untracked_count, 1);
+        assert!(crate::agent_history::paths_refer_same_dir(
+            &src_single.work_dir,
+            main_a.to_str().unwrap()
+        ));
+
+        // 3. Multi-repo outer worktree -> returns only the 2 backing source repos (never unrelated-repo)
+        let multi_wt_ctx = inspect_multi_git_context_local(wt_outer.to_str().unwrap(), &[], false);
+        let src_multi = inspect_source_main_git_context(&multi_wt_ctx)
+            .expect("multi-repo linked worktree must resolve backing source repos");
+        assert!(src_multi.is_multi_repo_view());
+        assert_eq!(src_multi.folder_name, "source-workspace");
+        let names: Vec<&str> = src_multi
+            .sub_repos
+            .iter()
+            .map(|r| r.folder_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["repo-a", "repo-b"]);
     }
 
     #[cfg(unix)]

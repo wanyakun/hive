@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    ClipboardItem, Context, CursorStyle, Focusable, FontWeight, IntoElement, MouseButton,
-    MouseDownEvent, SharedString, Window, anchored, deferred, div, point, prelude::*, px,
+    ClipboardItem, Context, CursorStyle, Focusable, FontWeight, Hsla, IntoElement, MouseButton,
+    MouseDownEvent, SharedString, Window, anchored, canvas, deferred, div, point, prelude::*, px,
+    relative,
 };
 
 use crate::agent_catalog::{agent_display_name, build_agent_resume_command, discover_all_agents};
@@ -26,7 +27,7 @@ use crate::models::{BoardPost, DecisionOption, Session, WriteLease};
 use crate::theme::ThemePalette;
 use crate::workspace::left_sidebar::format_compact_age;
 use crate::workspace::{
-    ContextMenuKind, RightInspectorTab, WorkspaceApp, format_relative_ts,
+    ContextMenuKind, DragSplitter, RightInspectorTab, WorkspaceApp, format_relative_ts,
     parse_decision_options_input, recent_member_turn_events,
 };
 
@@ -557,7 +558,119 @@ impl WorkspaceApp {
 
     fn render_source_control_view(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let p = self.palette;
-        let g = self.git_context.clone();
+        let current_ctx = self.git_context.clone();
+        let Some(source_ctx) = self.source_git_context.clone() else {
+            return self.render_source_control_pane(0, None, current_ctx, cx);
+        };
+
+        let ratio = self.prefs.sc_worktree_split_ratio.clamp(0.18, 0.82);
+        let bounds_rc = self.sc_split_container_bounds.clone();
+        let is_dragging = self.dragging_splitter == Some(DragSplitter::SourceControlWorktree);
+
+        let top_pane = self.render_source_control_pane(
+            1,
+            Some(("主 Worktree", p.info_bg, p.info)),
+            source_ctx,
+            cx,
+        );
+        let bottom_pane = self.render_source_control_pane(
+            0,
+            Some(("当前 Worktree", p.accent_bg, p.accent)),
+            current_ctx,
+            cx,
+        );
+
+        let splitter = div()
+            .id("sc-worktree-split-handle")
+            .w_full()
+            .h(px(6.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if is_dragging {
+                p.accent_bg
+            } else {
+                p.bg_sidebar
+            })
+            .border_t_1()
+            .border_b_1()
+            .border_color(if is_dragging { p.accent } else { p.border })
+            .cursor(CursorStyle::ResizeUpDown)
+            .tooltip(ui_tooltip("上下拖动调整主 Worktree 与当前 Worktree 区域大小", "", p))
+            .hover(move |s| s.bg(p.bg_hover).border_color(p.accent))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    app.dragging_splitter = Some(DragSplitter::SourceControlWorktree);
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(32.0))
+                    .h(px(2.0))
+                    .rounded(px(1.0))
+                    .bg(if is_dragging {
+                        p.accent
+                    } else {
+                        p.border_strong
+                    }),
+            );
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(
+                        canvas(
+                            move |bounds, _window, _cx| {
+                                *bounds_rc.borrow_mut() = Some(bounds);
+                            },
+                            |_, _, _, _| (),
+                        )
+                        .size_full(),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .h(relative(ratio))
+                    .min_h(px(110.0))
+                    .overflow_hidden()
+                    .child(top_pane),
+            )
+            .child(splitter)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(110.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .child(bottom_pane),
+            )
+    }
+
+    fn render_source_control_pane(
+        &mut self,
+        pane_idx: usize,
+        role_badge: Option<(&'static str, Hsla, Hsla)>,
+        g: crate::models::GitContext,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let p = self.palette;
+        let is_source_pane = pane_idx == 1;
         let work_dir = if g.work_dir.is_empty() {
             self.current_work_dir()
         } else {
@@ -573,7 +686,13 @@ impl WorkspaceApp {
         };
 
         if g.is_multi_repo_view() {
-            return self.render_multi_repo_source_control_view(folder_name, g, cx);
+            return self.render_multi_repo_source_control_view(
+                pane_idx,
+                role_badge,
+                folder_name,
+                g,
+                cx,
+            );
         }
 
         // Top 32px header faithfully reflecting true worktree folder + branch (never jumping to main repo!)
@@ -594,6 +713,20 @@ impl WorkspaceApp {
                     .gap_1p5()
                     .flex_1()
                     .min_w_0()
+                    .when_some(role_badge, |this, (label, bg, fg)| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1()
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(bg)
+                                .text_color(fg)
+                                .text_size(crate::theme::ui_px(9.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(label),
+                        )
+                    })
                     .child(
                         div()
                             .text_size(crate::theme::ui_px(12.0))
@@ -602,7 +735,7 @@ impl WorkspaceApp {
                             .truncate()
                             .child(folder_name),
                     )
-                    .when(g.is_linked_worktree, |this| {
+                    .when(g.is_linked_worktree && role_badge.is_none(), |this| {
                         this.child(
                             div()
                                 .px_1()
@@ -640,7 +773,7 @@ impl WorkspaceApp {
                                 .child(format!("⎇ {}", g.branch)),
                         )
                         .child(header_svg_btn(
-                            "sc-git-fetch",
+                            ("sc-git-fetch", pane_idx),
                             UiIcon::RotateCcw,
                             "拉取远端引用 (git fetch --prune)",
                             self.git_remote_busy.as_deref()
@@ -654,7 +787,7 @@ impl WorkspaceApp {
                         ))
                         .child(
                             div()
-                                .id("sc-git-pull")
+                                .id(("sc-git-pull", pane_idx))
                                 .flex()
                                 .items_center()
                                 .gap(px(2.0))
@@ -692,7 +825,7 @@ impl WorkspaceApp {
                         )
                         .child(
                             div()
-                                .id("sc-git-push")
+                                .id(("sc-git-push", pane_idx))
                                 .flex()
                                 .items_center()
                                 .gap(px(2.0))
@@ -730,7 +863,7 @@ impl WorkspaceApp {
                         )
                     })
                     .child(header_svg_btn(
-                        "sc-refresh",
+                        ("sc-refresh", pane_idx),
                         UiIcon::RefreshCw,
                         "刷新源码控制状态",
                         false,
@@ -772,7 +905,7 @@ impl WorkspaceApp {
                         )
                         .child(
                             div()
-                                .id("sc-nongit-shell")
+                                .id(("sc-nongit-shell", pane_idx))
                                 .self_start()
                                 .px_2p5()
                                 .py_1()
@@ -805,6 +938,12 @@ impl WorkspaceApp {
         let unstaged_total = groups.unstaged.len() + groups.untracked.len();
         let wd_commit = work_dir.clone();
         let wd_stage_all_btn = work_dir.clone();
+        let commit_input = if is_source_pane {
+            self.source_commit_msg_input.clone()
+        } else {
+            self.commit_msg_input.clone()
+        };
+        let input_for_commit = commit_input.clone();
 
         // Compact commit composer at top of Source Control view
         let commit_box = div()
@@ -831,7 +970,7 @@ impl WorkspaceApp {
                             .child(format!("HEAD {} · {}", g.head_sha, g.head_subject)),
                     ),
             )
-            .child(self.commit_msg_input.clone())
+            .child(commit_input)
             .child(
                 div()
                     .flex()
@@ -839,7 +978,7 @@ impl WorkspaceApp {
                     .gap_1p5()
                     .child(
                         div()
-                            .id("sc-commit-btn")
+                            .id(("sc-commit-btn", pane_idx))
                             .flex_1()
                             .flex()
                             .items_center()
@@ -869,7 +1008,12 @@ impl WorkspaceApp {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |app, _, _, cx| {
-                                    app.run_git_commit_async(wd_commit.clone(), staged_count, cx);
+                                    app.run_git_commit_with_input_async(
+                                        wd_commit.clone(),
+                                        staged_count,
+                                        input_for_commit.clone(),
+                                        cx,
+                                    );
                                 }),
                             )
                             .child(if staged_count > 0 {
@@ -881,7 +1025,7 @@ impl WorkspaceApp {
                     .when(unstaged_total > 0, |this| {
                         this.child(
                             div()
-                                .id("sc-quick-stage-all")
+                                .id(("sc-quick-stage-all", pane_idx))
                                 .px_2()
                                 .py_1()
                                 .rounded(px(5.0))
@@ -905,7 +1049,7 @@ impl WorkspaceApp {
 
         // Full-height scrollable grouped file list: Staged / Changes / Untracked
         let mut list = div()
-            .id("right-sc-scroll")
+            .id(("right-sc-scroll", pane_idx))
             .flex()
             .flex_col()
             .flex_1()
@@ -914,6 +1058,7 @@ impl WorkspaceApp {
             .p_1p5()
             .gap_2();
 
+        let single_row_ns = pane_idx * 1_000;
         if groups.total_items() == 0 {
             list = list.child(
                 div()
@@ -943,7 +1088,7 @@ impl WorkspaceApp {
                     "已暂存 (Staged)",
                     groups.staged.len(),
                     p.success,
-                    "sc-unstage-all",
+                    ("sc-unstage-all", pane_idx),
                     "-",
                     "全部取消暂存",
                     p,
@@ -953,7 +1098,7 @@ impl WorkspaceApp {
                 ));
                 for (i, item) in groups.staged.iter().enumerate() {
                     sec = sec.child(self.render_sc_file_row(
-                        0,
+                        single_row_ns,
                         "staged",
                         i,
                         &work_dir,
@@ -974,7 +1119,7 @@ impl WorkspaceApp {
                     "更改 (Changes)",
                     groups.unstaged.len(),
                     p.warning,
-                    "sc-stage-changes",
+                    ("sc-stage-changes", pane_idx),
                     "+",
                     "暂存全部更改文件",
                     p,
@@ -989,7 +1134,7 @@ impl WorkspaceApp {
                 ));
                 for (i, item) in groups.unstaged.iter().enumerate() {
                     sec = sec.child(self.render_sc_file_row(
-                        0,
+                        single_row_ns,
                         "changes",
                         i,
                         &work_dir,
@@ -1010,7 +1155,7 @@ impl WorkspaceApp {
                     "未跟踪 (Untracked)",
                     groups.untracked.len(),
                     p.info,
-                    "sc-stage-untracked",
+                    ("sc-stage-untracked", pane_idx),
                     "+",
                     "暂存全部未跟踪文件",
                     p,
@@ -1025,7 +1170,7 @@ impl WorkspaceApp {
                 ));
                 for (i, item) in groups.untracked.iter().enumerate() {
                     sec = sec.child(self.render_sc_file_row(
-                        0,
+                        single_row_ns,
                         "untracked",
                         i,
                         &work_dir,
@@ -1040,7 +1185,11 @@ impl WorkspaceApp {
 
         // Collapsible Recent Commits section (click any commit to view its Diff tab)
         if !g.recent_commits.is_empty() {
-            let commits_collapsed = self.commits_collapsed;
+            let commits_collapsed = if is_source_pane {
+                self.source_commits_collapsed
+            } else {
+                self.commits_collapsed
+            };
             let mut commit_sec = div()
                 .flex()
                 .flex_col()
@@ -1051,7 +1200,7 @@ impl WorkspaceApp {
                 .border_color(p.border)
                 .child(
                     div()
-                        .id("sc-commits-toggle")
+                        .id(("sc-commits-toggle", pane_idx))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1063,8 +1212,12 @@ impl WorkspaceApp {
                         .hover(move |s| s.bg(p.bg_hover))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|app, _, _, cx| {
-                                app.commits_collapsed = !app.commits_collapsed;
+                            cx.listener(move |app, _, _, cx| {
+                                if is_source_pane {
+                                    app.source_commits_collapsed = !app.source_commits_collapsed;
+                                } else {
+                                    app.commits_collapsed = !app.commits_collapsed;
+                                }
                                 cx.notify();
                             }),
                         )
@@ -1104,7 +1257,7 @@ impl WorkspaceApp {
                     let subj_c = c.subject.clone();
                     commit_sec = commit_sec.child(
                         div()
-                            .id(("sc-commit-row", ci))
+                            .id(("sc-commit-row", pane_idx * 10_000 + ci))
                             .flex()
                             .flex_col()
                             .gap(px(1.0))
@@ -1194,6 +1347,8 @@ impl WorkspaceApp {
 
     fn render_multi_repo_source_control_view(
         &mut self,
+        pane_idx: usize,
+        role_badge: Option<(&'static str, Hsla, Hsla)>,
         folder_name: String,
         g: crate::models::GitContext,
         cx: &mut Context<Self>,
@@ -1230,6 +1385,20 @@ impl WorkspaceApp {
                     .gap_1p5()
                     .flex_1()
                     .min_w_0()
+                    .when_some(role_badge, |this, (label, bg, fg)| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1()
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(bg)
+                                .text_color(fg)
+                                .text_size(crate::theme::ui_px(9.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(label),
+                        )
+                    })
                     .child(
                         div()
                             .text_size(crate::theme::ui_px(12.0))
@@ -1276,7 +1445,7 @@ impl WorkspaceApp {
                     .gap(px(2.0))
                     .flex_shrink_0()
                     .child(header_svg_btn(
-                        "sc-multi-fetch-all",
+                        ("sc-multi-fetch-all", pane_idx),
                         UiIcon::RotateCcw,
                         "并行拉取全部子仓库远端引用 (git fetch --prune)",
                         self.git_remote_busy.as_deref() == Some("fetch-all"),
@@ -1288,7 +1457,7 @@ impl WorkspaceApp {
                         }),
                     ))
                     .child(header_svg_btn(
-                        "sc-multi-toggle-all",
+                        ("sc-multi-toggle-all", pane_idx),
                         if any_expanded {
                             UiIcon::CollapseAll
                         } else {
@@ -1309,7 +1478,7 @@ impl WorkspaceApp {
                         }),
                     ))
                     .child(header_svg_btn(
-                        "sc-multi-refresh",
+                        ("sc-multi-refresh", pane_idx),
                         UiIcon::RefreshCw,
                         "刷新全部子仓库源码控制状态",
                         false,
@@ -1323,7 +1492,7 @@ impl WorkspaceApp {
             );
 
         let mut list = div()
-            .id("right-sc-scroll")
+            .id(("right-sc-scroll", pane_idx))
             .flex()
             .flex_col()
             .flex_1()
@@ -1333,6 +1502,8 @@ impl WorkspaceApp {
             .gap_1p5();
 
         for (repo_idx, repo) in repos.into_iter().enumerate() {
+            let id_base = pane_idx * 10_000 + repo_idx;
+            let row_ns = pane_idx * 1_000 + repo_idx + 1;
             let repo_dir = repo.work_dir.clone();
             let repo_name = if repo.folder_name.is_empty() {
                 Path::new(&repo_dir)
@@ -1374,7 +1545,7 @@ impl WorkspaceApp {
                 // Repo collapsible header bar
                 .child(
                     div()
-                        .id(("sc-repo-hdr", repo_idx))
+                        .id(("sc-repo-hdr", id_base))
                         .w_full()
                         .min_w_0()
                         .flex()
@@ -1477,7 +1648,7 @@ impl WorkspaceApp {
                                 })
                                 .child(
                                     div()
-                                        .id(("sc-repo-fetch", repo_idx))
+                                        .id(("sc-repo-fetch", id_base))
                                         .w(px(18.0))
                                         .h(px(18.0))
                                         .flex()
@@ -1508,7 +1679,7 @@ impl WorkspaceApp {
                                 )
                                 .child(
                                     div()
-                                        .id(("sc-repo-pull", repo_idx))
+                                        .id(("sc-repo-pull", id_base))
                                         .flex()
                                         .items_center()
                                         .h(px(18.0))
@@ -1550,7 +1721,7 @@ impl WorkspaceApp {
                                 )
                                 .child(
                                     div()
-                                        .id(("sc-repo-push", repo_idx))
+                                        .id(("sc-repo-push", id_base))
                                         .flex()
                                         .items_center()
                                         .h(px(18.0))
@@ -1592,7 +1763,7 @@ impl WorkspaceApp {
                                 )
                                 .child(
                                     div()
-                                        .id(("sc-repo-shell", repo_idx))
+                                        .id(("sc-repo-shell", id_base))
                                         .w(px(18.0))
                                         .h(px(18.0))
                                         .flex()
@@ -1666,7 +1837,7 @@ impl WorkspaceApp {
                                 .gap_1p5()
                                 .child(
                                     div()
-                                        .id(("sc-repo-commit-btn", repo_idx))
+                                        .id(("sc-repo-commit-btn", id_base))
                                         .flex_1()
                                         .flex()
                                         .items_center()
@@ -1706,7 +1877,7 @@ impl WorkspaceApp {
                                 .when(unstaged_total > 0, |this| {
                                     this.child(
                                         div()
-                                            .id(("sc-repo-stage-all", repo_idx))
+                                            .id(("sc-repo-stage-all", id_base))
                                             .flex_shrink_0()
                                             .px_2()
                                             .py_1()
@@ -1751,7 +1922,7 @@ impl WorkspaceApp {
                             "已暂存 (Staged)",
                             groups.staged.len(),
                             p.success,
-                            ("sc-mr-unstage-all", repo_idx),
+                            ("sc-mr-unstage-all", id_base),
                             "-",
                             "全部取消暂存",
                             p,
@@ -1761,7 +1932,7 @@ impl WorkspaceApp {
                         ));
                         for (i, item) in groups.staged.iter().enumerate() {
                             sec = sec.child(self.render_sc_file_row(
-                                repo_idx + 1,
+                                row_ns,
                                 "staged",
                                 i,
                                 &repo_dir,
@@ -1780,7 +1951,7 @@ impl WorkspaceApp {
                             "更改 (Changes)",
                             groups.unstaged.len(),
                             p.warning,
-                            ("sc-mr-stage-chg", repo_idx),
+                            ("sc-mr-stage-chg", id_base),
                             "+",
                             "暂存全部更改文件",
                             p,
@@ -1795,7 +1966,7 @@ impl WorkspaceApp {
                         ));
                         for (i, item) in groups.unstaged.iter().enumerate() {
                             sec = sec.child(self.render_sc_file_row(
-                                repo_idx + 1,
+                                row_ns,
                                 "changes",
                                 i,
                                 &repo_dir,
@@ -1814,7 +1985,7 @@ impl WorkspaceApp {
                             "未跟踪 (Untracked)",
                             groups.untracked.len(),
                             p.info,
-                            ("sc-mr-stage-unt", repo_idx),
+                            ("sc-mr-stage-unt", id_base),
                             "+",
                             "暂存全部未跟踪文件",
                             p,
@@ -1829,7 +2000,7 @@ impl WorkspaceApp {
                         ));
                         for (i, item) in groups.untracked.iter().enumerate() {
                             sec = sec.child(self.render_sc_file_row(
-                                repo_idx + 1,
+                                row_ns,
                                 "untracked",
                                 i,
                                 &repo_dir,
@@ -1855,7 +2026,7 @@ impl WorkspaceApp {
                         .border_color(p.border)
                         .child(
                             div()
-                                .id(("sc-mr-commits-toggle", repo_idx))
+                                .id(("sc-mr-commits-toggle", id_base))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -1909,7 +2080,7 @@ impl WorkspaceApp {
                             let subj_c = c.subject.clone();
                             csec = csec.child(
                                 div()
-                                    .id(("sc-mr-commit-row", repo_idx * 100 + ci))
+                                    .id(("sc-mr-commit-row", id_base * 100 + ci))
                                     .flex()
                                     .flex_col()
                                     .gap(px(1.0))
@@ -2373,16 +2544,6 @@ impl WorkspaceApp {
             });
         })
         .detach();
-    }
-
-    fn run_git_commit_async(
-        &mut self,
-        work_dir: String,
-        staged_count: usize,
-        cx: &mut Context<Self>,
-    ) {
-        let input = self.commit_msg_input.clone();
-        self.run_git_commit_with_input_async(work_dir, staged_count, input, cx);
     }
 
     fn run_git_commit_with_input_async(
@@ -7269,7 +7430,7 @@ fn monochrome_file_icon(ext: &str) -> UiIcon {
 }
 
 fn header_svg_btn(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     icon: UiIcon,
     tooltip: &'static str,
     active: bool,

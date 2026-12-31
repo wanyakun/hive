@@ -90,6 +90,7 @@ pub enum DragSplitter {
     Left,
     Right,
     CenterSplit,
+    SourceControlWorktree,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1513,9 +1514,12 @@ pub struct WorkspaceApp {
     pub board_posts: Vec<BoardPost>,
     pub turn_events: Vec<TurnEvent>,
     pub git_context: GitContext,
+    pub source_git_context: Option<GitContext>,
     pub git_refresh_seq: u64,
     pub git_remote_busy: Option<String>,
     pub commits_collapsed: bool,
+    pub source_commits_collapsed: bool,
+    pub sc_split_container_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub sc_repo_collapsed: HashMap<String, bool>,
     pub sc_repo_commits_open: HashSet<String>,
     pub repo_commit_inputs: HashMap<String, Entity<TextField>>,
@@ -1528,6 +1532,7 @@ pub struct WorkspaceApp {
     pub show_hidden_files: bool,
     pub file_filter_input: Entity<TextField>,
     pub commit_msg_input: Entity<TextField>,
+    pub source_commit_msg_input: Entity<TextField>,
     pub pending_discard_path: Option<String>,
     pub listening_ports: Vec<ListeningPort>,
 
@@ -1693,6 +1698,8 @@ impl WorkspaceApp {
                 .with_borderless()
         });
         let commit_msg_input = cx.new(|cx| TextField::new("输入提交说明 (Commit)...", palette, cx));
+        let source_commit_msg_input =
+            cx.new(|cx| TextField::new("输入主 Worktree 提交说明 (Commit)...", palette, cx));
         let find_query_input =
             cx.new(|cx| TextField::new("页内查找...", palette, cx).with_borderless());
         let post_mentions_input =
@@ -2010,9 +2017,12 @@ impl WorkspaceApp {
             board_posts: Vec::new(),
             turn_events: Vec::new(),
             git_context: GitContext::default(),
+            source_git_context: None,
             git_refresh_seq: 0,
             git_remote_busy: None,
             commits_collapsed: false,
+            source_commits_collapsed: false,
+            sc_split_container_bounds: Rc::new(RefCell::new(None)),
             sc_repo_collapsed: HashMap::new(),
             sc_repo_commits_open: HashSet::new(),
             repo_commit_inputs: HashMap::new(),
@@ -2025,6 +2035,7 @@ impl WorkspaceApp {
             show_hidden_files: false,
             file_filter_input,
             commit_msg_input,
+            source_commit_msg_input,
             pending_discard_path: None,
             listening_ports: Vec::new(),
             activity_filter: ActivityCategory::All,
@@ -2231,6 +2242,7 @@ impl WorkspaceApp {
             &self.settings_search_input,
             &self.new_tab_search_input,
             &self.commit_msg_input,
+            &self.source_commit_msg_input,
             &self.find_query_input,
             &self.post_mentions_input,
             &self.post_lock_input,
@@ -2250,6 +2262,12 @@ impl WorkspaceApp {
             &self.plan_thread_deliverable_input,
             &self.diff_comment_input,
         ] {
+            field.update(cx, |f, cx| {
+                f.set_palette(palette);
+                cx.notify();
+            });
+        }
+        for field in self.repo_commit_inputs.values() {
             field.update(cx, |f, cx| {
                 f.set_palette(palette);
                 cx.notify();
@@ -7443,14 +7461,23 @@ impl WorkspaceApp {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| self.git_context.work_dir.clone());
+            self.source_git_context = None;
             self.rescan_explorer_entries(cx);
         }
 
         cx.spawn(async move |this, cx| {
-            let ctx = cx
+            let (ctx, src_ctx) = cx
                 .background_executor()
                 .spawn(async move {
-                    daemon.git_context_with_extras(&sid, &member_name, &work_dir, &extra_dirs, false)
+                    let ctx = daemon.git_context_with_extras(
+                        &sid,
+                        &member_name,
+                        &work_dir,
+                        &extra_dirs,
+                        false,
+                    );
+                    let src_ctx = crate::daemon_client::inspect_source_main_git_context(&ctx);
+                    (ctx, src_ctx)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -7458,6 +7485,7 @@ impl WorkspaceApp {
                     return;
                 }
                 app.git_context = ctx;
+                app.source_git_context = src_ctx;
                 app.rescan_explorer_entries(cx);
                 cx.notify();
             });
@@ -13050,6 +13078,7 @@ impl WorkspaceApp {
             &self.history_search_input,
             &self.file_filter_input,
             &self.commit_msg_input,
+            &self.source_commit_msg_input,
             &self.post_mentions_input,
             &self.post_lock_input,
             &self.post_title_input,
@@ -13072,6 +13101,10 @@ impl WorkspaceApp {
         if inputs
             .iter()
             .any(|f| f.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .repo_commit_inputs
+                .values()
+                .any(|f| f.read(cx).focus_handle(cx).is_focused(window))
         {
             return true;
         }
@@ -13506,6 +13539,15 @@ impl WorkspaceApp {
                 let key = self.active_tab_key();
                 if let Some(set) = self.session_tabs.get_mut(&key) {
                     set.split_ratio = ratio;
+                }
+            }
+            DragSplitter::SourceControlWorktree => {
+                if let Some(bounds) = *self.sc_split_container_bounds.borrow() {
+                    let total_h = f32::from(bounds.size.height).max(240.0);
+                    let min_ratio = (110.0 / total_h).clamp(0.16, 0.45);
+                    let rel_y = f32::from(event.position.y) - f32::from(bounds.top());
+                    self.prefs.sc_worktree_split_ratio =
+                        (rel_y / total_h).clamp(min_ratio, 1.0 - min_ratio);
                 }
             }
         }

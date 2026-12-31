@@ -753,6 +753,8 @@ pub struct DesktopPrefs {
     pub right_width: f32,
     #[serde(default)]
     pub right_collapsed: bool,
+    #[serde(default = "default_sc_worktree_split_ratio")]
+    pub sc_worktree_split_ratio: f32,
     #[serde(default, rename = "projects", alias = "pinned_projects")]
     pub pinned_projects: Vec<String>,
     #[serde(default = "QuickCommand::defaults")]
@@ -829,6 +831,10 @@ fn default_right_width() -> f32 {
     350.0
 }
 
+fn default_sc_worktree_split_ratio() -> f32 {
+    0.46
+}
+
 fn default_terminal_font_size() -> f32 {
     14.0
 }
@@ -900,6 +906,7 @@ impl Default for DesktopPrefs {
             left_width: default_left_width(),
             right_width: default_right_width(),
             right_collapsed: false,
+            sc_worktree_split_ratio: default_sc_worktree_split_ratio(),
             pinned_projects: Vec::new(),
             quick_commands: QuickCommand::defaults(),
             session_tabs: BTreeMap::new(),
@@ -948,6 +955,7 @@ impl DesktopPrefs {
         let mut prefs: Self = serde_json::from_str(&raw).unwrap_or_default();
         prefs.left_width = prefs.left_width.clamp(MIN_LEFT_SIDEBAR_WIDTH, 4096.0);
         prefs.right_width = prefs.right_width.clamp(MIN_RIGHT_INSPECTOR_WIDTH, 4096.0);
+        prefs.sc_worktree_split_ratio = prefs.sc_worktree_split_ratio.clamp(0.18, 0.82);
         prefs.terminal_font_size = prefs.terminal_font_size.clamp(10.0, 24.0);
         prefs.ui_font_size = prefs.ui_font_size.clamp(12.0, 18.0);
         prefs.terminal_font_weight = match prefs.terminal_font_weight {
