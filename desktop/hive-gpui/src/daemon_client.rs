@@ -15,7 +15,9 @@ use std::os::unix::net::UnixStream;
 use crate::models::{
     AtlasDocDto, BoardPost, CreateSessionResult, CreateWorktreeProjectInput,
     CreateWorktreeProjectResult,
-    DecisionOption, GitCommitSummary, GitContext, GitFileStatus, Member, MemoryDocDto, PeerDto,
+    DecisionOption, GitCommitSummary, GitContext, GitFileStatus, McpInspectResultDto,
+    McpManagedServerDto, McpOverviewDto, McpSharedProcessStatusDto, McpSyncResultDto,
+    McpUpsertInput, Member, MemoryDocDto, PeerDto,
     PlanThread, RepoBranchInfo, RoleSoulItemDto, RoleSoulReadDto, RoleSoulWriteDto, Session,
     SessionStatus,
     StreamEvent, SubRepoSpec, TeamTemplateDto, TemplateRoleDto, TerminalWakeEvent, TriggerDto,
@@ -1520,6 +1522,119 @@ impl DaemonClient {
             }
         }
         Ok(())
+    }
+
+    pub fn mcp_overview(&self, project_dirs: &[String]) -> Result<McpOverviewDto> {
+        self.call(
+            "mcp.overview",
+            Some(json!({ "project_dirs": project_dirs })),
+        )
+    }
+
+    pub fn mcp_upsert(&self, req: &McpUpsertInput) -> Result<McpManagedServerDto> {
+        #[derive(Deserialize)]
+        struct Resp {
+            server: McpManagedServerDto,
+        }
+        let r: Resp = self.call("mcp.upsert", Some(req))?;
+        Ok(r.server)
+    }
+
+    pub fn mcp_delete(&self, id: &str) -> Result<()> {
+        let _: Value = self.call("mcp.delete", Some(json!({ "id": id })))?;
+        Ok(())
+    }
+
+    pub fn mcp_toggle_enabled(&self, id: &str, enabled: bool) -> Result<McpManagedServerDto> {
+        #[derive(Deserialize)]
+        struct Resp {
+            server: McpManagedServerDto,
+        }
+        let r: Resp = self.call(
+            "mcp.toggle_enabled",
+            Some(json!({ "id": id, "enabled": enabled })),
+        )?;
+        Ok(r.server)
+    }
+
+    pub fn mcp_toggle_agent(
+        &self,
+        id: &str,
+        agent: &str,
+        enabled: bool,
+    ) -> Result<McpManagedServerDto> {
+        #[derive(Deserialize)]
+        struct Resp {
+            server: McpManagedServerDto,
+        }
+        let r: Resp = self.call(
+            "mcp.toggle_agent",
+            Some(json!({ "id": id, "agent": agent, "enabled": enabled })),
+        )?;
+        Ok(r.server)
+    }
+
+    pub fn mcp_toggle_shared(&self, id: &str, shared: bool) -> Result<McpManagedServerDto> {
+        #[derive(Deserialize)]
+        struct Resp {
+            server: McpManagedServerDto,
+        }
+        let r: Resp = self.call(
+            "mcp.toggle_shared",
+            Some(json!({ "id": id, "shared": shared })),
+        )?;
+        Ok(r.server)
+    }
+
+    pub fn mcp_import(
+        &self,
+        key: &str,
+        move_entry: bool,
+        project_dirs: &[String],
+    ) -> Result<McpManagedServerDto> {
+        #[derive(Deserialize)]
+        struct Resp {
+            server: McpManagedServerDto,
+        }
+        let r: Resp = self.call(
+            "mcp.import",
+            Some(json!({
+                "key": key,
+                "move": move_entry,
+                "project_dirs": project_dirs,
+            })),
+        )?;
+        Ok(r.server)
+    }
+
+    pub fn mcp_sync(&self, agents: &[String]) -> Result<Vec<McpSyncResultDto>> {
+        #[derive(Deserialize)]
+        struct Resp {
+            #[serde(default)]
+            results: Vec<McpSyncResultDto>,
+        }
+        let r: Resp = self.call("mcp.sync", Some(json!({ "agents": agents })))?;
+        Ok(r.results)
+    }
+
+    pub fn mcp_inspect(
+        &self,
+        id: Option<&str>,
+        discovered_key: Option<&str>,
+        project_dirs: &[String],
+    ) -> Result<McpInspectResultDto> {
+        self.call(
+            "mcp.inspect",
+            Some(json!({
+                "id": id.unwrap_or(""),
+                "discovered_key": discovered_key.unwrap_or(""),
+                "project_dirs": project_dirs,
+            })),
+        )
+    }
+
+    pub fn mcp_restart_shared(&self, id: &str) -> Result<McpSharedProcessStatusDto> {
+        self.call("mcp.restart_shared", Some(json!({ "id": id })))
     }
 }
 

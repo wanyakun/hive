@@ -16,6 +16,7 @@ import (
 	"github.com/wanyakun/hive/internal/config"
 	"github.com/wanyakun/hive/internal/driver"
 	"github.com/wanyakun/hive/internal/gate"
+	"github.com/wanyakun/hive/internal/mcphub"
 	"github.com/wanyakun/hive/internal/memory"
 	"github.com/wanyakun/hive/internal/store"
 	"github.com/wanyakun/hive/internal/sysproc"
@@ -100,6 +101,7 @@ type Server struct {
 	scheduler  *Scheduler
 	termBridge *TerminalBridge
 	waker      *CoordWaker
+	mcpHub     *mcphub.Hub
 	startedAt  int64
 
 	ln       net.Listener
@@ -129,6 +131,7 @@ func NewServer(paths config.HomePaths, st *store.Store) *Server {
 		hub:              newEventHub(),
 		termBridge:       newTerminalBridge(),
 		waker:            NewCoordWaker(),
+		mcpHub:           mcphub.NewHub(paths.Root, ""),
 		startedAt:        time.Now().Unix(),
 		doneCh:           make(chan struct{}),
 		lowDiskAlertedAt: make(map[string]int64),
@@ -247,6 +250,11 @@ func (s *Server) Start(ctx context.Context) error {
 	// Start lightweight kernel trigger engine (condition/cron) and optional authenticated inbound webhook bridge.
 	s.startTriggerAndBridge(runCtx)
 
+	// Start local loopback authenticated HTTP proxy for shared MCP processes and secret-isolated remote MCPs.
+	if s.mcpHub != nil {
+		_ = s.mcpHub.Start()
+	}
+
 	// Start L0 deterministic watchdog loop (0 tokens, 2s cadence for fast OOM & disk circuit breaking).
 	s.wg.Add(1)
 	go func() {
@@ -298,6 +306,9 @@ func (s *Server) Stop() {
 		s.stopTriggerAndBridge()
 		if s.scheduler != nil {
 			s.scheduler.CancelAllAndWait()
+		}
+		if s.mcpHub != nil {
+			s.mcpHub.Stop()
 		}
 		if s.ln != nil {
 			_ = s.ln.Close()
@@ -1717,6 +1728,9 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 		return resp
 
 	default:
+		if resp, handled := s.DispatchMCPRPC(ctx, req); handled {
+			return resp
+		}
 		return RPCResponse{
 			ID:    req.ID,
 			OK:    false,

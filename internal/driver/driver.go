@@ -30,6 +30,7 @@ type TurnRequest struct {
 	TurnID      string
 	Member      store.Member
 	Prompt      string
+	MCPServers  []map[string]any
 }
 
 // TurnHooks provides real-time callbacks during headless turn execution.

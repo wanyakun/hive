@@ -106,6 +106,7 @@ func newRootCmd() *cobra.Command {
 		newPeerCmd(),
 		newDaemonCmd(),
 		newMCPCmd(),
+		newMCPHubCmd(),
 		newVersionCmd(),
 	)
 
@@ -117,6 +118,8 @@ func newRootCmd() *cobra.Command {
 	rootCmd.AddCommand(
 		initAlias,
 		mcpInstallAlias,
+		newMCPExecCmd(),
+		newMCPConnectCmd(),
 		newCockpitPaneCmd("_cockpit-left", "left"),
 		newCockpitPaneCmd("_cockpit-center", "center"),
 		newCockpitPaneCmd("_cockpit-right", "right"),

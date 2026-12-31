@@ -531,6 +531,10 @@ func (sc *Scheduler) runMemberTurn(
 		ForceFixOnReview: forceFixOnReview,
 	})
 
+	var acpMCP []map[string]any
+	if sc.srv.mcpHub != nil {
+		acpMCP = sc.srv.mcpHub.BuildACPMCPServers(member.Driver, workDir)
+	}
 	req := driver.TurnRequest{
 		SessionID:   sess.ID,
 		SessionName: sess.Name,
@@ -542,6 +546,7 @@ func (sc *Scheduler) runMemberTurn(
 		TurnID:      turn.ID,
 		Member:      member,
 		Prompt:      prompt,
+		MCPServers:  acpMCP,
 	}
 
 	var boundPID int

@@ -343,11 +343,15 @@ func (d *ACPDriver) RunTurn(ctx context.Context, req TurnRequest, hooks TurnHook
 	if cwdParam == "" {
 		cwdParam = "."
 	}
+	acpMCPServers := any([]any{})
+	if len(req.MCPServers) > 0 {
+		acpMCPServers = req.MCPServers
+	}
 	if protoErr == nil {
 		if sessionID == "" {
 			if err := sendReq(2, "session/new", map[string]any{
 				"cwd":        cwdParam,
-				"mcpServers": []any{},
+				"mcpServers": acpMCPServers,
 			}); err != nil {
 				protoErr = err
 			} else {
@@ -376,7 +380,7 @@ func (d *ACPDriver) RunTurn(ctx context.Context, req TurnRequest, hooks TurnHook
 			if err := sendReq(2, "session/load", map[string]any{
 				"sessionId":  sessionID,
 				"cwd":        cwdParam,
-				"mcpServers": []any{},
+				"mcpServers": acpMCPServers,
 			}); err != nil {
 				protoErr = err
 			} else {

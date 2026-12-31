@@ -1432,6 +1432,193 @@ pub struct PeerDto {
     pub added_at: i64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpSharedProcessStatusDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub server_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub server_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub running: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub pid: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub started_at: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub request_count: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub last_error: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpManagedServerDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub transport: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub command: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub args: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub env_keys: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub has_secrets: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub header_keys: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub enabled: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub disabled_agents: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub workspaces: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub shared_process: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub normalize_schema_for_agy: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub delivery_mode: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub source_hint: String,
+    #[serde(default)]
+    pub shared_runtime: Option<McpSharedProcessStatusDto>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub created_at: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpDiscoveredSourceDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub agent: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub scope: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub file_path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpDiscoveredServerDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub key: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub transport: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub command: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub args: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub env_keys: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub header_keys: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sources: Vec<McpDiscoveredSourceDto>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub already_managed: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub managed_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpToolSummaryDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpInspectResultDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub transport: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub latency_ms: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub server_info: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub tools: Vec<McpToolSummaryDto>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpOverviewDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub proxy_running: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub proxy_base_url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub syncable_agents: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub installed_agents: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub managed: Vec<McpManagedServerDto>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub discovered: Vec<McpDiscoveredServerDto>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub shared_processes: Vec<McpSharedProcessStatusDto>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub scanned_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpSyncResultDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub agent: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub file_path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub added: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub updated: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub removed: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub skipped: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpUpsertInput {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub name: String,
+    pub transport: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+    pub keep_existing_env: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub keep_existing_headers: bool,
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disabled_agents: Vec<String>,
+    pub shared_process: Option<bool>,
+    pub normalize_schema_for_agy: Option<bool>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

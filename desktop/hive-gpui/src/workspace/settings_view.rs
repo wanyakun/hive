@@ -19,6 +19,8 @@ use crate::workspace::{ModalState, TITLEBAR_HEIGHT, WorkspaceApp, send_macos_not
 
 #[path = "settings_notify_peers.rs"]
 mod settings_notify_peers;
+#[path = "settings_mcp_hub.rs"]
+mod settings_mcp_hub;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredAgentCli {
@@ -194,7 +196,7 @@ impl WorkspaceApp {
         let search_query = self.settings_search_input.read(cx).text().trim().to_lowercase();
         let active_cat = self.settings_category;
 
-        // Trigger async non-blocking MCP probe the first time SkillsMcp is opened.
+        // Trigger async non-blocking MCP probe & Hub overview the first time SkillsMcp is opened.
         if active_cat == SettingsCategory::SkillsMcp {
             let need_probe = {
                 let st = cx.default_global::<SettingsLocalState>();
@@ -203,6 +205,7 @@ impl WorkspaceApp {
             if need_probe {
                 self.trigger_mcp_probe(cx);
             }
+            self.ensure_mcp_hub_loaded(cx);
         }
 
         let categories: &[(SettingsCategory, UiIcon, &'static str, &'static str)] = &[
@@ -2906,10 +2909,17 @@ impl WorkspaceApp {
         div()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_5()
             .child(section_header(
-                "技能与 MCP 注册状态",
-                "检测本机 agy / codex CLI 与 `hive mcp` 注册情况，保障多智能体协作工具链可用。",
+                "MCP 统一探测、托管与代理中心",
+                "自动探测本机 12 种 AI CLI 已安装的 MCP，支持一键导入托管、跨 CLI 同步、密钥隔离 (mcp-exec) 与 hived 共享进程/认证头代理 (mcp-connect)。",
+                p,
+            ))
+            .child(self.render_mcp_hub_section(cx))
+            .child(div().h(px(1.0)).w_full().bg(p.border))
+            .child(section_header(
+                "Hive 多智能体协作 MCP 注册状态",
+                "检测本机 agy / codex CLI 与 `hive mcp` 注册情况，保障多智能体看板与写锁协作工具链可用。",
                 p,
             ))
             .child(status_body)
