@@ -2430,11 +2430,22 @@ impl WorkspaceApp {
                                                 &agent_label,
                                                 "已完成",
                                             );
+                                        let route = if !app.active_session_id.is_empty() {
+                                            Some(crate::workspace::NotificationRoute {
+                                                session_id: app.active_session_id.clone(),
+                                                member_name: (!app.active_member_name.is_empty())
+                                                    .then(|| app.active_member_name.clone()),
+                                                ..Default::default()
+                                            })
+                                        } else {
+                                            None
+                                        };
                                         send_macos_notification(
                                             &notif_title,
                                             "",
-                                            "桌面通知通道正常：智能体完成一轮会话或进入待处理状态时，将自动向您推送系统通知。",
+                                            "桌面通知通道正常：点击此系统通知即可唤起 Hive 并跳转至对应智能体会话。",
                                             app.prefs.enable_notification_sound,
+                                            route,
                                         );
                                         app.set_toast("已发送 macOS 系统测试通知", false, cx);
                                     }),

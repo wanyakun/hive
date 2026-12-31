@@ -2118,6 +2118,9 @@ impl WorkspaceApp {
                 let keep_going = this.update(cx, |app, cx| {
                     // Fast 250ms interactive Agent CLI turn-state polling & completion notifications
                     // + on-demand 8-frame clockwise spinner animation (0 redraws when idle).
+                    if has_pending_notification_clicks() {
+                        cx.notify();
+                    }
                     app.poll_interactive_agent_turns(cx);
                     if app.has_any_working_agent(cx) {
                         app.spinner_frame = (app.spinner_frame + 1) % 8;
@@ -2404,9 +2407,7 @@ impl WorkspaceApp {
             });
         })
         .detach();
-        if app.prefs.enable_os_notifications {
-            ensure_macos_notification_delegate();
-        }
+        ensure_macos_notification_delegate();
         window.focus(&app.focus_handle, cx);
         app
     }
@@ -3229,6 +3230,11 @@ impl WorkspaceApp {
                             "",
                             &summary,
                             self.prefs.enable_notification_sound,
+                            Some(NotificationRoute {
+                                session_id: sid.clone(),
+                                member_name: Some(m.name.clone()),
+                                ..Default::default()
+                            }),
                         );
                     }
                 } else if m.is_abnormal()
@@ -3289,6 +3295,11 @@ impl WorkspaceApp {
                             "",
                             &reason,
                             self.prefs.enable_notification_sound,
+                            Some(NotificationRoute {
+                                session_id: sid.clone(),
+                                member_name: Some(m.name.clone()),
+                                ..Default::default()
+                            }),
                         );
                     }
                 }
@@ -3548,6 +3559,11 @@ impl WorkspaceApp {
                         "",
                         &summary,
                         self.prefs.enable_notification_sound,
+                        Some(NotificationRoute {
+                            session_id: sid.clone(),
+                            member_name: Some(m.name.clone()),
+                            ..Default::default()
+                        }),
                     );
                 }
             } else if m.is_abnormal()
@@ -3612,6 +3628,11 @@ impl WorkspaceApp {
                         "",
                         &reason,
                         self.prefs.enable_notification_sound,
+                        Some(NotificationRoute {
+                            session_id: sid.clone(),
+                            member_name: Some(m.name.clone()),
+                            ..Default::default()
+                        }),
                     );
                 }
             }
@@ -3709,6 +3730,13 @@ impl WorkspaceApp {
                     "",
                     &summary,
                     self.prefs.enable_notification_sound,
+                    Some(NotificationRoute {
+                        session_id: tab_sid.clone(),
+                        tab_id: Some(tab_id),
+                        member_name: Some(member_name.clone()),
+                        tab_title: Some(agent_label.clone()),
+                        ..Default::default()
+                    }),
                 );
             }
         }
@@ -3807,6 +3835,12 @@ impl WorkspaceApp {
                     "",
                     if summary.is_empty() { &title } else { &summary },
                     self.prefs.enable_notification_sound,
+                    Some(NotificationRoute {
+                        session_id: sid.clone(),
+                        member_name: Some(post.author.clone()),
+                        open_board: cat == ActivityCategory::NeedsAttention,
+                        ..Default::default()
+                    }),
                 );
             }
         }
@@ -4245,11 +4279,28 @@ impl WorkspaceApp {
                     &n.label,
                     status_suffix,
                 );
+                let project_root = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == n.session_id)
+                    .map(|s| s.repo_root.clone())
+                    .or_else(|| {
+                        (!self.selected_project_root.trim().is_empty())
+                            .then(|| self.selected_project_root.clone())
+                    });
                 send_macos_notification(
                     &notif_title,
                     "",
                     &summary,
                     self.prefs.enable_notification_sound,
+                    Some(NotificationRoute {
+                        session_id: n.session_id.clone(),
+                        tab_id: Some(n.tab_id),
+                        member_name: n.member_name.clone(),
+                        tab_title: Some(n.label.clone()),
+                        project_root,
+                        open_board: false,
+                    }),
                 );
             }
         }
@@ -4834,6 +4885,89 @@ impl WorkspaceApp {
     pub fn dismiss_activity(&mut self, id: &str, cx: &mut Context<Self>) {
         self.dismissed_activity_ids.insert(id.to_string());
         self.activity_items.retain(|it| it.id != id);
+        cx.notify();
+    }
+
+    pub fn handle_notification_click(
+        &mut self,
+        route: NotificationRoute,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.activate_window();
+
+        if self.settings_open {
+            self.close_settings(cx);
+        }
+        self.modal = None;
+        self.context_menu = None;
+        self.new_tab_menu_open = false;
+        self.project_add_menu_open = false;
+        self.project_group_add_menu_id = None;
+        self.plan_focused = false;
+
+        let target_sid = route.session_id.trim().to_string();
+        let has_real_session = !target_sid.is_empty() && target_sid != "__default__";
+        if has_real_session {
+            if self.active_session_id != target_sid {
+                self.select_session(target_sid.clone(), cx);
+            }
+        } else if let Some(ref proj_root) = route.project_root {
+            if !proj_root.trim().is_empty()
+                && !paths_refer_same_dir(&self.selected_project_root, proj_root)
+            {
+                self.select_project_root(proj_root.clone(), cx);
+            }
+        }
+
+        let tab_key = if has_real_session {
+            target_sid.clone()
+        } else {
+            self.active_tab_key()
+        };
+
+        let matched_tab = self
+            .session_tabs
+            .get(&tab_key)
+            .and_then(|set| resolve_notification_tab_index(set, &route))
+            .map(|idx| (idx, self.session_tabs[&tab_key].tabs[idx].id));
+
+        if let Some((idx, tid)) = matched_tab {
+            let is_hib = self.hibernated_tabs.contains(&tid);
+            self.activate_tab(idx, window, cx);
+            if is_hib {
+                self.wake_hibernated_tab(tid, window, cx);
+            }
+            self.mark_agent_tab_read(&tab_key, Some(tid), route.member_name.as_deref());
+        } else if let Some(member) = route.member_name.as_deref().map(str::trim) {
+            if !member.is_empty()
+                && !member.eq_ignore_ascii_case("human")
+                && !member.eq_ignore_ascii_case("system")
+            {
+                self.open_or_launch_member_terminal(tab_key.clone(), member.to_string(), window, cx);
+            }
+        }
+
+        if route.open_board {
+            self.right_collapsed = false;
+            self.right_tab = RightInspectorTab::BoardPlan;
+        }
+
+        // Clear unread badge on matching Inbox items for the opened session/member.
+        for item in &mut self.activity_items {
+            let sess_match = !has_real_session || item.session_id == target_sid;
+            let member_match = route
+                .member_name
+                .as_deref()
+                .map(|m| item.member_name == m)
+                .unwrap_or(true);
+            if sess_match && member_match && item.unread {
+                item.unread = false;
+                self.read_activity_ids.insert(item.id.clone());
+            }
+        }
+
+        self.save_prefs();
         cx.notify();
     }
 
@@ -14562,6 +14696,9 @@ impl Render for WorkspaceApp {
         } else if lost_active {
             self.notify_visible_terminals_window_active(false, cx);
         }
+        while let Some(route) = take_pending_notification_click() {
+            self.handle_notification_click(route, window, cx);
+        }
         if let Some((sid, mname)) = self.pending_auto_launch.take() {
             self.open_or_launch_member_terminal(sid, mname, window, cx);
         }
@@ -15191,11 +15328,103 @@ pub fn sanitize_notif_cstr(s: &str) -> std::ffi::CString {
     std::ffi::CString::new(cleaned).unwrap_or_else(|_| std::ffi::CString::new("").unwrap())
 }
 
+/// Routing payload embedded into macOS system notifications so clicking a banner or
+/// Notification Center item activates `Hive.app` and jumps directly to the originating
+/// Hive Session and agent tab (even across app restarts).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+pub struct NotificationRoute {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
+    #[serde(default)]
+    pub open_board: bool,
+}
+
+const NOTIF_ROUTE_PREFIX: &str = "hive-route:";
+
+pub(crate) fn encode_notification_route(route: &NotificationRoute) -> String {
+    match serde_json::to_string(route) {
+        Ok(json) => format!("{NOTIF_ROUTE_PREFIX}{json}"),
+        Err(_) => String::new(),
+    }
+}
+
+pub(crate) fn decode_notification_route(raw: &str) -> Option<NotificationRoute> {
+    let json = raw.trim().strip_prefix(NOTIF_ROUTE_PREFIX)?;
+    serde_json::from_str(json).ok()
+}
+
+pub(crate) fn resolve_notification_tab_index(
+    set: &SessionTabSet,
+    route: &NotificationRoute,
+) -> Option<usize> {
+    if let Some(tid) = route.tab_id {
+        if let Some(pos) = set.tabs.iter().position(|t| t.id == tid) {
+            return Some(pos);
+        }
+    }
+    if let Some(member) = route.member_name.as_deref().map(str::trim) {
+        if !member.is_empty() {
+            if let Some(pos) = set.tabs.iter().position(|t| {
+                matches!(&t.kind, TabKind::AgentCli { member_name: m, .. } if m == member)
+            }) {
+                return Some(pos);
+            }
+        }
+    }
+    if let Some(title) = route.tab_title.as_deref().map(str::trim) {
+        if !title.is_empty() {
+            if let Some(pos) = set.tabs.iter().position(|t| t.title.trim() == title) {
+                return Some(pos);
+            }
+        }
+    }
+    None
+}
+
+static PENDING_NOTIFICATION_CLICKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::VecDeque<NotificationRoute>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+
+pub(crate) fn push_pending_notification_click(route: NotificationRoute) {
+    if let Ok(mut q) = PENDING_NOTIFICATION_CLICKS.lock() {
+        if q.len() >= 16 {
+            q.pop_front();
+        }
+        q.push_back(route);
+    }
+}
+
+pub(crate) fn has_pending_notification_clicks() -> bool {
+    PENDING_NOTIFICATION_CLICKS
+        .lock()
+        .map(|q| !q.is_empty())
+        .unwrap_or(false)
+}
+
+pub(crate) fn take_pending_notification_click() -> Option<NotificationRoute> {
+    PENDING_NOTIFICATION_CLICKS
+        .lock()
+        .ok()
+        .and_then(|mut q| q.pop_front())
+}
+
 #[cfg(target_os = "macos")]
 mod macos_native_notif {
+    use super::{
+        NotificationRoute, decode_notification_route, encode_notification_route,
+        push_pending_notification_click,
+    };
     use block2::{DynBlock, RcBlock};
     use objc2::rc::Retained;
-    use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
+    use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
     use objc2::{AnyThread, define_class, msg_send};
     use objc2_foundation::{NSBundle, NSError, NSString};
     use objc2_user_notifications::{
@@ -15204,9 +15433,10 @@ mod macos_native_notif {
         UNNotificationResponse, UNNotificationSettings, UNNotificationSound,
         UNUserNotificationCenter, UNUserNotificationCenterDelegate,
     };
-    use std::ffi::{c_char, c_void};
+    use std::collections::HashMap;
+    use std::ffi::c_void;
     use std::ptr::NonNull;
-    use std::sync::{Mutex, Once};
+    use std::sync::{LazyLock, Mutex, Once};
     use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
     unsafe extern "C" {
@@ -15216,9 +15446,6 @@ mod macos_native_notif {
             context: *mut c_void,
             work: unsafe extern "C" fn(*mut c_void),
         );
-        fn objc_getClass(name: *const c_char) -> *mut c_void;
-        fn sel_registerName(name: *const c_char) -> *mut c_void;
-        fn objc_msgSend();
         fn objc_autoreleasePoolPush() -> *mut c_void;
         fn objc_autoreleasePoolPop(pool: *mut c_void);
     }
@@ -15229,6 +15456,7 @@ mod macos_native_notif {
         subtitle: String,
         body: String,
         play_sound: bool,
+        route: Option<NotificationRoute>,
     }
 
     static DELEGATE_ONCE: Once = Once::new();
@@ -15236,23 +15464,45 @@ mod macos_native_notif {
         AtomicPtr::new(std::ptr::null_mut());
     static AUTH_REQUESTED: AtomicBool = AtomicBool::new(false);
     static NOTIF_SEQ: AtomicU64 = AtomicU64::new(1);
+    static ROUTE_BY_IDENT: LazyLock<Mutex<HashMap<String, NotificationRoute>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
 
     unsafe extern "C" fn activate_app_on_main(_ctx: *mut c_void) {
         unsafe {
             let pool = objc_autoreleasePoolPush();
-            let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                std::mem::transmute(objc_msgSend as *const ());
-            let msg_bool: unsafe extern "C" fn(*mut c_void, *mut c_void, u8) =
-                std::mem::transmute(objc_msgSend as *const ());
-            let app_cls = objc_getClass(c"NSApplication".as_ptr());
-            if !app_cls.is_null() {
-                let shared = msg0(app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+            if let Some(running_cls) = AnyClass::get(c"NSRunningApplication") {
+                let current: *mut AnyObject = msg_send![running_cls, currentApplication];
+                if !current.is_null() {
+                    // NSApplicationActivateAllWindows (1 << 0) | NSApplicationActivateIgnoringOtherApps (1 << 1)
+                    let _: Bool = msg_send![current, activateWithOptions: 3usize];
+                }
+            }
+            if let Some(app_cls) = AnyClass::get(c"NSApplication") {
+                let shared: *mut AnyObject = msg_send![app_cls, sharedApplication];
                 if !shared.is_null() {
-                    msg_bool(
-                        shared,
-                        sel_registerName(c"activateIgnoringOtherApps:".as_ptr()),
-                        1,
-                    );
+                    let nil: *mut AnyObject = std::ptr::null_mut();
+                    let _: () = msg_send![shared, unhide: nil];
+                    let _: () = msg_send![shared, activateIgnoringOtherApps: Bool::YES];
+                    let windows: *mut AnyObject = msg_send![shared, windows];
+                    if !windows.is_null() {
+                        let count: usize = msg_send![windows, count];
+                        for i in 0..count {
+                            let win: *mut AnyObject = msg_send![windows, objectAtIndex: i];
+                            if win.is_null() {
+                                continue;
+                            }
+                            let can_main: Bool = msg_send![win, canBecomeMainWindow];
+                            if !can_main.as_bool() {
+                                continue;
+                            }
+                            let is_mini: Bool = msg_send![win, isMiniaturized];
+                            if is_mini.as_bool() {
+                                let _: () = msg_send![win, deminiaturize: nil];
+                            }
+                            let _: () = msg_send![win, orderFrontRegardless];
+                            let _: () = msg_send![win, makeKeyAndOrderFront: nil];
+                        }
+                    }
                 }
             }
             objc_autoreleasePoolPop(pool);
@@ -15286,9 +15536,20 @@ mod macos_native_notif {
             fn did_receive_response(
                 &self,
                 _center: &UNUserNotificationCenter,
-                _response: &UNNotificationResponse,
+                response: &UNNotificationResponse,
                 completion_handler: &DynBlock<dyn Fn()>,
             ) {
+                let req = response.notification().request();
+                let ident = req.identifier().to_string();
+                let thread_id = req.content().threadIdentifier().to_string();
+                let route = ROUTE_BY_IDENT
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(&ident))
+                    .or_else(|| decode_notification_route(&thread_id))
+                    .unwrap_or_default();
+                push_pending_notification_click(route);
+
                 unsafe {
                     dispatch_async_f(
                         &raw const _dispatch_main_q as *const c_void,
@@ -15414,6 +15675,18 @@ end run"#;
             chrono::Utc::now().timestamp_millis(),
             seq
         );
+        if let Some(ref route) = payload.route {
+            let encoded = encode_notification_route(route);
+            if !encoded.is_empty() {
+                content.setThreadIdentifier(&NSString::from_str(&encoded));
+            }
+            if let Ok(mut map) = ROUTE_BY_IDENT.lock() {
+                if map.len() >= 256 {
+                    map.clear();
+                }
+                map.insert(ident.clone(), route.clone());
+            }
+        }
         let req = UNNotificationRequest::requestWithIdentifier_content_trigger(
             &NSString::from_str(&ident),
             &content,
@@ -15494,12 +15767,19 @@ end run"#;
         }
     }
 
-    pub fn deliver(title: String, subtitle: String, body: String, play_sound: bool) {
+    pub fn deliver(
+        title: String,
+        subtitle: String,
+        body: String,
+        play_sound: bool,
+        route: Option<NotificationRoute>,
+    ) {
         let payload = NotifPayload {
             title,
             subtitle,
             body,
             play_sound,
+            route,
         };
         if !is_running_in_macos_app_bundle() {
             deliver_via_osascript_fallback(payload);
@@ -15552,19 +15832,26 @@ pub fn format_agent_notification_title(
 
 /// Dispatches a native macOS desktop notification via `UNUserNotificationCenter` (displaying
 /// `Hive.app`'s own `AppIcon.icns`, showing banners even in the foreground, and activating Hive
-/// on click), with automatic fallback to `osascript` + `afplay` when running outside an `.app`
-/// bundle, before authorization is granted, or if `usernoted` rejects delivery.
-pub fn send_macos_notification(title: &str, subtitle: &str, body: &str, play_sound: bool) {
+/// and jumping to the target session/agent on click), with automatic fallback to `osascript` +
+/// `afplay` when running outside an `.app` bundle, before authorization is granted, or if
+/// `usernoted` rejects delivery.
+pub fn send_macos_notification(
+    title: &str,
+    subtitle: &str,
+    body: &str,
+    play_sound: bool,
+    route: Option<NotificationRoute>,
+) {
     #[cfg(target_os = "macos")]
     {
         let title = title.trim().to_string();
         let subtitle = subtitle.trim().to_string();
         let body: String = body.trim().chars().take(180).collect();
-        macos_native_notif::deliver(title, subtitle, body, play_sound);
+        macos_native_notif::deliver(title, subtitle, body, play_sound, route);
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (title, subtitle, body, play_sound);
+        let _ = (title, subtitle, body, play_sound, route);
     }
 }
 
@@ -17874,6 +18161,87 @@ mod tests {
             .map(|i| set.tabs[i].id)
             .collect();
         assert_eq!(sec_ids, vec![1, 3]);
+    }
+
+    #[test]
+    fn test_notification_route_encode_decode_and_tab_resolution() {
+        let route = NotificationRoute {
+            session_id: "hs_20261231_4afca2".to_string(),
+            tab_id: Some(42),
+            member_name: Some("coord".to_string()),
+            tab_title: Some("@coord".to_string()),
+            project_root: Some("/repo/loopi-cover".to_string()),
+            open_board: true,
+        };
+        let encoded = encode_notification_route(&route);
+        assert!(encoded.starts_with(NOTIF_ROUTE_PREFIX));
+        assert_eq!(decode_notification_route(&encoded), Some(route.clone()));
+        assert_eq!(decode_notification_route("not-a-hive-route"), None);
+
+        // Verify pending notification click queue round-trip.
+        push_pending_notification_click(route.clone());
+        assert!(has_pending_notification_clicks());
+        assert_eq!(take_pending_notification_click(), Some(route.clone()));
+
+        // Verify tab resolution priority: tab_id -> member_name -> tab_title.
+        let mut set = SessionTabSet::default();
+        set.tabs.push(WorkspaceTab {
+            id: 10,
+            title: "@coord".to_string(),
+            kind: TabKind::AgentCli {
+                member_name: "coord".to_string(),
+                terminal: None,
+                native_session_id: None,
+                started_at: 0,
+            },
+        });
+        set.tabs.push(WorkspaceTab {
+            id: 20,
+            title: "Antigravity · 主控".to_string(),
+            kind: TabKind::Diff {
+                work_dir: "/repo".to_string(),
+                rel_path: "a.rs".to_string(),
+                raw_diff: String::new(),
+                lines: Vec::new(),
+            },
+        });
+        // 1. Exact tab_id match wins
+        assert_eq!(
+            resolve_notification_tab_index(
+                &set,
+                &NotificationRoute {
+                    tab_id: Some(20),
+                    member_name: Some("coord".to_string()),
+                    ..Default::default()
+                }
+            ),
+            Some(1)
+        );
+        // 2. Stale tab_id after restart falls back to member_name
+        assert_eq!(
+            resolve_notification_tab_index(
+                &set,
+                &NotificationRoute {
+                    tab_id: Some(999),
+                    member_name: Some("coord".to_string()),
+                    ..Default::default()
+                }
+            ),
+            Some(0)
+        );
+        // 3. Standalone mounted agent tab falls back to tab_title when tab_id changes after restart
+        assert_eq!(
+            resolve_notification_tab_index(
+                &set,
+                &NotificationRoute {
+                    tab_id: Some(888),
+                    member_name: None,
+                    tab_title: Some("Antigravity · 主控".to_string()),
+                    ..Default::default()
+                }
+            ),
+            Some(1)
+        );
     }
 }
 

@@ -991,6 +991,7 @@ fn main() {
     disable_macos_synthetic_font_dilation();
 
     application().run(move |cx: &mut App| {
+        crate::workspace::ensure_macos_notification_delegate();
         register_embedded_fonts(cx, &hive_home);
         register_keybindings_and_menus(cx, daemon.clone());
 
