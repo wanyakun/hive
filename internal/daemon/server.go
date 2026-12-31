@@ -1841,6 +1841,9 @@ func matchSinglePostForWake(m *store.Member, p store.BoardPost, wakeAll bool) st
 		return ""
 	}
 	if m.Role == "coordinator" {
+		if strings.EqualFold(p.Author, "human") && (len(p.Mentions) == 0 || hasMention(p.Mentions, m.Name)) {
+			return "human_direct"
+		}
 		if hasMention(p.Mentions, "human") {
 			return "human_gate"
 		}
@@ -2008,7 +2011,11 @@ func (s *Server) notifySessionLeadIfReady(ctx context.Context, sess *store.Sessi
 		return
 	}
 
-	isUrgent := post.Type == "QUESTION" || post.Type == "SYSTEM_ALERT" || hasMention(post.Mentions, "human")
+	isUrgent := post.Type == "QUESTION" ||
+		post.Type == "SYSTEM_ALERT" ||
+		post.Type == "HUMAN_STEER" ||
+		strings.EqualFold(post.Author, "human") ||
+		hasMention(post.Mentions, "human")
 	// Check if post matches wake criteria for this Lead.
 	matched := false
 	if lead.Role == "coordinator" {
@@ -2088,10 +2095,17 @@ func (s *Server) dispatchLeadWake(sess *store.Session, lead *store.Member, post 
 	if !s.hasActiveWaiter(sess.ID, lead.Name) && s.termBridge != nil && s.termBridge.HasLiveTerminal(sess.ID, lead.Name) {
 		prompt := customPrompt
 		if prompt == "" {
-			prompt = fmt.Sprintf(
-				"[HIVE 协作唤醒 #%d] 收到 @%s 的 %s 汇报，请调用 MCP hive_read(session_id=%q, agent=%q, mark_read=true) 审阅并汇总。",
-				post.Seq, post.Author, post.Type, sess.ID, lead.Name,
-			)
+			if strings.EqualFold(post.Author, "human") {
+				prompt = fmt.Sprintf(
+					"[HIVE 人类指令 #%d] 收到 @human 在看板发送的新指令 (%s)，请立即调用 MCP hive_read(session_id=%q, agent=%q, mark_read=true) 读取并响应。",
+					post.Seq, post.Type, sess.ID, lead.Name,
+				)
+			} else {
+				prompt = fmt.Sprintf(
+					"[HIVE 协作唤醒 #%d] 收到 @%s 的 %s 汇报，请调用 MCP hive_read(session_id=%q, agent=%q, mark_read=true) 审阅并汇总。",
+					post.Seq, post.Author, post.Type, sess.ID, lead.Name,
+				)
+			}
 		}
 		ev := TerminalWakeEvent{
 			SessionID:  sess.ID,

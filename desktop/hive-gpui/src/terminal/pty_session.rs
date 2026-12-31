@@ -1558,11 +1558,11 @@ impl TerminalSession {
         if !extra_dirs.is_empty() {
             env_pairs.push(("HIVE_EXTRA_DIRS".to_string(), extra_dirs.join(":")));
         }
-        let bridge_cfg = if !member.is_coord() || session.is_solo() {
-            Some((daemon.clone(), session.id.clone(), member.name.clone()))
-        } else {
-            None
-        };
+        // Always attach the live co-pilot `worker.terminal_bridge` (including Team @coord):
+        // hived's `dispatchLeadWake` skips terminal injection whenever @coord is blocking on
+        // `board.wait` (Channel 1), and seamlessly delivers @human board instructions and
+        // milestones into the live @coord PTY whenever @coord is sitting idle at its prompt.
+        let bridge_cfg = Some((daemon.clone(), session.id.clone(), member.name.clone()));
         let shared_meta = pty_host::SharedPtyRegistryEntry {
             logical_key: pty_host::agent_logical_key(&session.id, &member.name),
             pty_id: String::new(),
@@ -1893,8 +1893,15 @@ impl TerminalSession {
             daemon.spawn_terminal_bridge(sid, mname, conn.child_pid, bridge_stop, move |ev| {
                 if let Some(s) = sess_weak.upgrade() {
                     let prompt = ev.prompt;
+                    let guard = if ev.author.eq_ignore_ascii_case("human")
+                        || ev.post_type.eq_ignore_ascii_case("HUMAN_STEER")
+                    {
+                        Duration::from_millis(600)
+                    } else {
+                        Duration::from_secs(10)
+                    };
                     std::thread::spawn(move || {
-                        s.inject_wake_prompt(&prompt, Duration::from_secs(10));
+                        s.inject_wake_prompt(&prompt, guard);
                     });
                 }
             });
@@ -2166,14 +2173,21 @@ impl TerminalSession {
             });
         }
 
-        // Optional co-pilot `worker.terminal_bridge` wake loop with 10s typing guard + 2-phase submit.
+        // Optional co-pilot `worker.terminal_bridge` wake loop with human-priority fast guard + 2-phase submit.
         if let Some((daemon, sid, mname)) = bridge_cfg {
             let sess_weak = Arc::downgrade(&sess);
             daemon.spawn_terminal_bridge(sid, mname, child_pid, bridge_stop, move |ev| {
                 if let Some(s) = sess_weak.upgrade() {
                     let prompt = ev.prompt;
+                    let guard = if ev.author.eq_ignore_ascii_case("human")
+                        || ev.post_type.eq_ignore_ascii_case("HUMAN_STEER")
+                    {
+                        Duration::from_millis(600)
+                    } else {
+                        Duration::from_secs(10)
+                    };
                     std::thread::spawn(move || {
-                        s.inject_wake_prompt(&prompt, Duration::from_secs(10));
+                        s.inject_wake_prompt(&prompt, guard);
                     });
                 }
             });

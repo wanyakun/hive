@@ -229,3 +229,127 @@ func TestElasticSoloEphemeralFanOutAutoRetireQuotaAndSingleBatchWake(t *testing.
 		}
 	}
 }
+
+func TestTeamCoordImmediateWakeOnHumanBoardInstructionEvenDuringEphemeralWorker(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	paths, srv, cli := startTestDaemon(t)
+	root := t.TempDir()
+
+	workerStarted := make(chan struct{})
+	releaseWorker := make(chan struct{})
+	defer close(releaseWorker)
+
+	srv.SetDrivers(map[string]driver.Driver{
+		"agy": &funcDriver{
+			name: "agy",
+			fn: func(ctx context.Context, req driver.TurnRequest, hooks driver.TurnHooks) (*driver.TurnResult, error) {
+				select {
+				case <-workerStarted:
+				default:
+					close(workerStarted)
+				}
+				select {
+				case <-releaseWorker:
+				case <-ctx.Done():
+				}
+				return &driver.TurnResult{NativeSessionID: "native-" + req.Member.Name}, nil
+			},
+		},
+	})
+	srv.SetAutoDispatch(true)
+
+	var created store.CreateSessionResult
+	if err := cli.Call(ctx, "session.create", CreateSessionParams{
+		Name:        "team-coord-human-wake",
+		RepoRoot:    root,
+		Mode:        "team",
+		CoordDriver: "agy",
+	}, &created); err != nil {
+		t.Fatalf("create team session failed: %v", err)
+	}
+	sid := created.Session.ID
+
+	// Register Team @coord on TerminalBridge (matching HiveDesktop behavior).
+	bridgeCtx, bridgeCancel := context.WithCancel(ctx)
+	defer bridgeCancel()
+	var wakeMu sync.Mutex
+	var wakes []TerminalWakeEvent
+	go RunTerminalWakeBridge(bridgeCtx, paths, TerminalBridgeParams{
+		SessionID:  sid,
+		MemberName: "coord",
+		Source:     "test-team-coord-bridge",
+		PID:        os.Getpid(),
+	}, func(ev TerminalWakeEvent) {
+		wakeMu.Lock()
+		wakes = append(wakes, ev)
+		wakeMu.Unlock()
+	})
+
+	pollUntil(t, 3*time.Second, func() bool {
+		return srv.termBridge.HasLiveTerminal(sid, "coord")
+	}, "team coord terminal bridge registered")
+
+	// Spawn a long-running ephemeral worker to ensure the batch wake barrier is active.
+	if err := cli.Call(ctx, "worker.spawn", SpawnWorkerParams{
+		SessionID:     sid,
+		Actor:         "coord",
+		Name:          "slow-scout",
+		Role:          "worker",
+		Driver:        "agy",
+		WorkspaceMode: "readonly",
+		Lifecycle:     "ephemeral",
+		Brief:         "后台长耗时探针",
+	}, nil); err != nil {
+		t.Fatalf("spawn slow-scout failed: %v", err)
+	}
+	select {
+	case <-workerStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow-scout did not start in time")
+	}
+
+	// 1. Human posts HUMAN_STEER targeting @coord while ephemeral worker is still running -> must wake immediately!
+	if err := cli.Call(ctx, "board.post", PostParams{
+		SessionID: sid,
+		Author:    "human",
+		Mentions:  []string{"coord"},
+		Type:      "HUMAN_STEER",
+		Title:     "立即调整方案",
+		Body:      "请优先处理这个需求",
+	}, nil); err != nil {
+		t.Fatalf("post HUMAN_STEER failed: %v", err)
+	}
+
+	pollUntil(t, 2*time.Second, func() bool {
+		wakeMu.Lock()
+		defer wakeMu.Unlock()
+		return len(wakes) >= 1
+	}, "immediate coord wake for @human HUMAN_STEER")
+
+	// 2. Human posts QUESTION with empty mentions (direct broadcast on board) -> must also wake @coord immediately!
+	if err := cli.Call(ctx, "board.post", PostParams{
+		SessionID: sid,
+		Author:    "human",
+		Type:      "QUESTION",
+		Title:     "进度确认",
+		Body:      "当前进展如何？",
+	}, nil); err != nil {
+		t.Fatalf("post QUESTION failed: %v", err)
+	}
+
+	pollUntil(t, 2*time.Second, func() bool {
+		wakeMu.Lock()
+		defer wakeMu.Unlock()
+		return len(wakes) >= 2
+	}, "immediate coord wake for @human broadcast QUESTION")
+
+	wakeMu.Lock()
+	defer wakeMu.Unlock()
+	for i, ev := range wakes[:2] {
+		if !strings.Contains(ev.Prompt, "[HIVE 人类指令 #") {
+			t.Fatalf("wake[%d] expected human instruction prompt, got %q", i, ev.Prompt)
+		}
+	}
+}
