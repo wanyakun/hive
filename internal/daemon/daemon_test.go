@@ -25,6 +25,7 @@ func startTestDaemon(t *testing.T) (config.HomePaths, *Server, *Client) {
 		t.Fatalf("MkdirTemp /tmp: %v", err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+	t.Setenv("HIVE_HOME", shortDir)
 
 	paths := config.HomePathsFromRoot(shortDir)
 	st, err := store.Open(paths.DBPath)

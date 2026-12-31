@@ -267,8 +267,9 @@ func TestFaultInjectionGatesQuotaWatchdogAndSpawnGuardrails(t *testing.T) {
 		t.Fatalf("expected spawned worktree path")
 	}
 
-	// Exceeding max_total_members (default 6: currently coord, gpt, verifier, temp-auditor = 4) -> add 2 more, 3rd must fail.
-	for i := 1; i <= 2; i++ {
+	// Default max_total_members = 0 (unlimited): adding extra members beyond legacy limit 6 succeeds;
+	// explicit repo-level max_total_members = 6 still enforces LIMIT_EXCEEDED when configured.
+	for i := 1; i <= 3; i++ {
 		if err := cli.Call(ctx, "worker.add", AddWorkerParams{
 			SessionID:     sid,
 			Name:          fmt.Sprintf("extra-%d", i),
@@ -276,8 +277,13 @@ func TestFaultInjectionGatesQuotaWatchdogAndSpawnGuardrails(t *testing.T) {
 			Driver:        "codex",
 			WorkspaceMode: "readonly",
 		}, nil); err != nil {
-			t.Fatalf("add extra-%d: %v", i, err)
+			t.Fatalf("add extra-%d under unlimited default: %v", i, err)
 		}
+	}
+	// Now explicitly configure max_total_members = 7 in repo .hive.toml (currently 7 active members) -> next spawn must hit LIMIT_EXCEEDED.
+	origCfg, _ := os.ReadFile(filepath.Join(repo, ".hive.toml"))
+	if err := os.WriteFile(filepath.Join(repo, ".hive.toml"), append(origCfg, []byte("\n[limits]\nmax_total_members = 7\n")...), 0o644); err != nil {
+		t.Fatalf("write explicit max_total_members: %v", err)
 	}
 	err = cli.Call(ctx, "worker.spawn", SpawnWorkerParams{
 		SessionID:     sid,
@@ -289,7 +295,7 @@ func TestFaultInjectionGatesQuotaWatchdogAndSpawnGuardrails(t *testing.T) {
 		Brief:         "should hit limit",
 	}, nil)
 	if err == nil || !strings.Contains(err.Error(), "LIMIT_EXCEEDED") {
-		t.Fatalf("expected LIMIT_EXCEEDED when exceeding max_total_members, got %v", err)
+		t.Fatalf("expected LIMIT_EXCEEDED when exceeding explicit max_total_members, got %v", err)
 	}
 
 	// 3) TTL expiration watchdog tick safely reaps clean worktree of temp-auditor.

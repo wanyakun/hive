@@ -12,13 +12,27 @@ func TestLimitsDefaultsLegacyAliasAndSaveRoundTrip(t *testing.T) {
 	t.Setenv("HIVE_HOME", home)
 
 	cfg := DefaultConfig()
-	if cfg.Limits.MaxConcurrentTurns != 3 ||
+	if cfg.Limits.MaxTotalMembers != 0 ||
+		cfg.Limits.MaxConcurrentTurns != 0 ||
 		cfg.Limits.MaxTurnFootprintMB != 6144 ||
 		cfg.Limits.MaxTotalTurnsFootprintMB != 10240 ||
 		cfg.Limits.MaxSystemSwapMB != 12288 ||
 		cfg.Limits.MinFreeDiskGB != 8 ||
 		cfg.Limits.IdleTerminalSleepMins != 30 {
 		t.Fatalf("unexpected default limits: %+v", cfg.Limits)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("default unlimited limits (0/0) should validate: %v", err)
+	}
+	badOne := DefaultConfig()
+	badOne.Limits.MaxTotalMembers = 1
+	if err := badOne.Validate(); err == nil {
+		t.Fatalf("expected max_total_members=1 to fail validation")
+	}
+	badNeg := DefaultConfig()
+	badNeg.Limits.MaxConcurrentTurns = -1
+	if err := badNeg.Validate(); err == nil {
+		t.Fatalf("expected max_concurrent_turns=-1 to fail validation")
 	}
 
 	// Verify legacy max_turn_rss_mb maps cleanly to MaxTurnFootprintMB.

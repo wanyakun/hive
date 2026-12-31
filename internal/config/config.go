@@ -198,8 +198,8 @@ func DefaultConfig() *Config {
 			Model:  "",
 		},
 		Limits: LimitsConfig{
-			MaxTotalMembers:          6,
-			MaxConcurrentTurns:       3,
+			MaxTotalMembers:          0,     // 0 = 不限制成员总数，由 L0 资源护栏兜底
+			MaxConcurrentTurns:       0,     // 0 = 不限制并发 Turn 数，由 L0 内存/Swap/磁盘护栏兜底
 			TurnTimeoutMins:          45,
 			DefaultDynamicTTL:        "2h",
 			StallAlertMins:           10,
@@ -836,11 +836,11 @@ func (c *Config) Validate() error {
 	if err := ValidateDriver(c.Coordinator.Driver); err != nil {
 		return fmt.Errorf("coordinator.driver: %w", err)
 	}
-	if c.Limits.MaxTotalMembers < 2 {
-		return fmt.Errorf("limits.max_total_members must be >= 2")
+	if c.Limits.MaxTotalMembers < 0 || c.Limits.MaxTotalMembers == 1 {
+		return fmt.Errorf("limits.max_total_members must be 0 (unlimited) or >= 2")
 	}
-	if c.Limits.MaxConcurrentTurns < 1 {
-		return fmt.Errorf("limits.max_concurrent_turns must be >= 1")
+	if c.Limits.MaxConcurrentTurns < 0 {
+		return fmt.Errorf("limits.max_concurrent_turns must be >= 0 (0 = unlimited)")
 	}
 	if c.Limits.MaxTurnFootprintMB < 0 {
 		return fmt.Errorf("limits.max_turn_footprint_mb must be >= 0")
@@ -983,8 +983,8 @@ driver = "agy"                         # 默认原生协调官 CLI："agy" | "co
 model = ""                             # 可选：留空继承 CLI 默认模型，或指定如 "gemini-4-neon-high" / "gpt-5.4"
 
 [limits]
-max_total_members = 6                  # 单个 Hive Session 最大成员总数（含 coord）
-max_concurrent_turns = 3               # 单个 Hive Session 最大同时 working 的无头进程数
+max_total_members = 0                  # 单个 Hive Session 最大成员总数（0=不限制，由 L0 资源护栏兜底；>0 时需 >= 2）
+max_concurrent_turns = 0               # 单个 Hive Session 最大同时 working 的无头进程数（0=不限制，由 L0 内存/Swap/磁盘护栏兜底）
 turn_timeout_mins = 45                 # 单轮无头 Turn 超时熔断时间
 default_dynamic_ttl = "2h"             # @coord 动态 spawn Worker 的默认回收 TTL
 stall_alert_mins = 10                  # L0 看门狗：未响应 @mention 超过该时长告警 @coord

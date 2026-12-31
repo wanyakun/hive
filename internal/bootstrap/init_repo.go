@@ -30,13 +30,13 @@ description: 查看当前 Hive Session 的全局态势、写锁归属、成员�
 `,
 	"hive-spawn": `---
 name: hive-spawn
-description: 在当前 Hive Session 内按配额护栏动态孵化一个新的 Worker / Verifier 成员。
+description: 在当前 Hive Session 内按需动态孵化一个新的 Worker / Verifier 成员。
 ---
 
 # 动态孵化 Hive Worker
 
 当需要将任务切片并行推进，或需要异构红队复审时：
-1. 先确认当前 Hive Session 成员数未达 ` + "`.hive.toml`" + ` 中的 ` + "`max_total_members`" + ` 上限；
+1. 默认不限制成员数与并发数（由 L0 内存/Swap/磁盘护栏自动兜底）；仅当项目 ` + "`.hive.toml`" + ` 显式设置了正数 ` + "`max_total_members`" + ` 时受其约束；
 2. 明确为新成员分配 ` + "`readonly`" + ` 或隔离 ` + "`worktree`" + ` 工作区（动态成员严禁直接修改主工作树）；
 3. 调用 ` + "`hive_worker_spawn`" + `（或引导人类运行 ` + "`hive worker add`" + `），提供清晰的 ` + "`brief`" + ` 与合理的 ` + "`ttl`" + `；
 4. 任务完成后及时调用 ` + "`hive_worker_retire`" + ` 回收临时 Worktree。

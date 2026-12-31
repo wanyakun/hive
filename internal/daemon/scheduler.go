@@ -286,9 +286,6 @@ func (sc *Scheduler) drainSession(sessionID string) {
 		cfg = config.DefaultConfig()
 	}
 	maxConc := cfg.Limits.MaxConcurrentTurns
-	if maxConc < 1 {
-		maxConc = 1
-	}
 
 	sc.mu.Lock()
 	if !sc.enabled {
@@ -387,7 +384,7 @@ func (sc *Scheduler) drainSession(sessionID string) {
 			sc.mu.Unlock()
 			continue
 		}
-		if sc.sessionCount[sessionID] >= maxConc {
+		if maxConc > 0 && sc.sessionCount[sessionID] >= maxConc {
 			sc.mu.Unlock()
 			return
 		}
