@@ -11,6 +11,46 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::theme::ThemePalette;
 
+#[derive(Default)]
+struct ActiveImeFocus(Option<FocusHandle>);
+
+impl gpui::Global for ActiveImeFocus {}
+
+pub fn set_ime_composing_focus(focus_handle: &FocusHandle, composing: bool, cx: &mut App) {
+    let slot = &mut cx.default_global::<ActiveImeFocus>().0;
+    if composing {
+        *slot = Some(focus_handle.clone());
+    } else if slot.as_ref().is_some_and(|fh| fh == focus_handle) {
+        *slot = None;
+    }
+}
+
+pub fn is_ime_composing_focused(window: &Window, cx: &App) -> bool {
+    cx.try_global::<ActiveImeFocus>()
+        .and_then(|g| g.0.as_ref())
+        .is_some_and(|fh| fh.is_focused(window))
+}
+
+pub(crate) fn compute_horizontal_scroll(
+    current_scroll: f32,
+    cursor_x: f32,
+    content_width: f32,
+    viewport_width: f32,
+) -> f32 {
+    let avail = (viewport_width - 4.0).max(1.0);
+    if content_width <= avail {
+        return 0.0;
+    }
+    let mut s = current_scroll.max(0.0);
+    if cursor_x < s {
+        s = cursor_x.max(0.0);
+    } else if cursor_x > s + avail {
+        s = (cursor_x - avail).max(0.0);
+    }
+    let max_s = (content_width - avail).max(0.0);
+    s.clamp(0.0, max_s)
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum TextFieldEvent {
@@ -30,6 +70,8 @@ pub struct TextField {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    last_font: Option<gpui::Font>,
+    scroll_x: Pixels,
     is_selecting: bool,
     multiline_submit_with_cmd: bool,
     borderless: bool,
@@ -49,6 +91,8 @@ impl TextField {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            last_font: None,
+            scroll_x: px(0.0),
             is_selecting: false,
             multiline_submit_with_cmd: false,
             borderless: false,
@@ -88,6 +132,8 @@ impl TextField {
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.scroll_x = px(0.0);
+        set_ime_composing_focus(&self.focus_handle, false, cx);
         cx.notify();
     }
 
@@ -98,6 +144,47 @@ impl TextField {
     #[allow(dead_code)]
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.focus_handle, cx);
+    }
+
+    fn clamp_to_char_boundary(&self, offset: usize) -> usize {
+        let mut idx = offset.min(self.content.len());
+        while idx > 0 && !self.content.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    }
+
+    fn ensure_current_layout(&mut self, window: &Window) -> &ShapedLine {
+        let stale = self
+            .last_layout
+            .as_ref()
+            .is_none_or(|l| l.text != self.content);
+        if stale {
+            let font = self
+                .last_font
+                .clone()
+                .unwrap_or_else(|| window.text_style().font());
+            let runs = if self.content.is_empty() {
+                Vec::new()
+            } else {
+                vec![TextRun {
+                    len: self.content.len(),
+                    font,
+                    color: self.palette.text_primary,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }]
+            };
+            let shaped = window.text_system().shape_line(
+                self.content.clone(),
+                crate::theme::ui_px(12.2),
+                &runs,
+                None,
+            );
+            self.last_layout = Some(shaped);
+        }
+        self.last_layout.as_ref().expect("layout just populated")
     }
 
     fn cursor_offset(&self) -> usize {
@@ -194,7 +281,7 @@ impl TextField {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x((position.x - bounds.left() + self.scroll_x).max(px(0.0)))
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -221,7 +308,7 @@ impl TextField {
         let ks = &event.keystroke;
         let cmd = ks.modifiers.platform || ks.modifiers.control;
 
-        if self.marked_range.is_some() && !matches!(ks.key.as_str(), "escape") {
+        if self.marked_range.is_some() {
             return;
         }
 
@@ -373,9 +460,9 @@ impl EntityInputHandler for TextField {
         self.marked_range.as_ref().map(|r| self.range_to_utf16(r))
     }
 
-    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
-        window.notify_text_input_changed(&self.focus_handle);
+        set_ime_composing_focus(&self.focus_handle, false, cx);
         cx.notify();
     }
 
@@ -383,7 +470,7 @@ impl EntityInputHandler for TextField {
         &mut self,
         range_utf16: Option<Range<usize>>,
         new_text: &str,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let range = range_utf16
@@ -392,8 +479,8 @@ impl EntityInputHandler for TextField {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
-        let start = range.start.min(self.content.len());
-        let end = range.end.min(self.content.len()).max(start);
+        let start = self.clamp_to_char_boundary(range.start);
+        let end = self.clamp_to_char_boundary(range.end).max(start);
 
         let updated = format!("{}{}{}", &self.content[..start], new_text, &self.content[end..]);
         self.content = updated.clone().into();
@@ -401,7 +488,7 @@ impl EntityInputHandler for TextField {
         self.selected_range = caret..caret;
         self.selection_reversed = false;
         self.marked_range = None;
-        window.notify_text_input_changed(&self.focus_handle);
+        set_ime_composing_focus(&self.focus_handle, false, cx);
         cx.emit(TextFieldEvent::Changed(updated));
         cx.notify();
     }
@@ -411,7 +498,7 @@ impl EntityInputHandler for TextField {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
         new_selected_range_utf16: Option<Range<usize>>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let range = range_utf16
@@ -420,8 +507,8 @@ impl EntityInputHandler for TextField {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
-        let start = range.start.min(self.content.len());
-        let end = range.end.min(self.content.len()).max(start);
+        let start = self.clamp_to_char_boundary(range.start);
+        let end = self.clamp_to_char_boundary(range.end).max(start);
 
         let updated = format!("{}{}{}", &self.content[..start], new_text, &self.content[end..]);
         self.content = updated.into();
@@ -440,7 +527,7 @@ impl EntityInputHandler for TextField {
             })
             .unwrap_or_else(|| start + new_text.len()..start + new_text.len());
         self.selection_reversed = false;
-        window.notify_text_input_changed(&self.focus_handle);
+        set_ime_composing_focus(&self.focus_handle, self.marked_range.is_some(), cx);
         cx.notify();
     }
 
@@ -448,32 +535,62 @@ impl EntityInputHandler for TextField {
         &mut self,
         range_utf16: Range<usize>,
         bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let last_layout = self.last_layout.as_ref()?;
-        if last_layout.text != self.content {
-            return None;
+        let h = bounds.size.height.max(crate::theme::ui_px(19.0));
+        if self.content.is_empty() {
+            self.scroll_x = px(0.0);
+            return Some(Bounds::new(
+                point(bounds.left(), bounds.top()),
+                size(px(2.0), h),
+            ));
         }
         let range = self.range_from_utf16(&range_utf16);
-        Some(Bounds::from_corners(
-            point(bounds.left() + last_layout.x_for_index(range.start), bounds.top()),
-            point(bounds.left() + last_layout.x_for_index(range.end), bounds.bottom()),
+        let start = self.clamp_to_char_boundary(range.start);
+        let end = self.clamp_to_char_boundary(range.end).max(start);
+        let cursor_off = self.clamp_to_char_boundary(self.cursor_offset());
+        let (start_x, end_x, cursor_x, total_w) = {
+            let line = self.ensure_current_layout(window);
+            (
+                f32::from(line.x_for_index(start)),
+                f32::from(line.x_for_index(end)),
+                f32::from(line.x_for_index(cursor_off)),
+                f32::from(line.width),
+            )
+        };
+        let view_w = f32::from(bounds.size.width).max(24.0);
+        let next_scroll = compute_horizontal_scroll(
+            f32::from(self.scroll_x),
+            cursor_x,
+            total_w,
+            view_w,
+        );
+        self.scroll_x = px(next_scroll);
+        let x0 = (start_x - next_scroll).clamp(0.0, view_w);
+        let x1 = (end_x - next_scroll).max(x0 + 2.0).min(view_w.max(x0 + 2.0));
+        Some(Bounds::new(
+            point(bounds.left() + px(x0), bounds.top()),
+            size(px(x1 - x0), h),
         ))
     }
 
     fn character_index_for_point(
         &mut self,
         point: Point<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let local = self.last_bounds?.localize(&point)?;
-        let last_layout = self.last_layout.as_ref()?;
-        if last_layout.text != self.content {
-            return None;
+        if self.content.is_empty() {
+            return Some(0);
         }
-        Some(self.offset_to_utf16(last_layout.closest_index_for_x(local.x)))
+        let scroll_x = self.scroll_x;
+        let idx = {
+            let line = self.ensure_current_layout(window);
+            line.closest_index_for_x((local.x + scroll_x).max(px(0.0)))
+        };
+        Some(self.offset_to_utf16(idx))
     }
 }
 
@@ -483,6 +600,9 @@ struct TextFieldElement {
 
 struct TextFieldPrepaint {
     line: Option<ShapedLine>,
+    font: gpui::Font,
+    scroll_x: Pixels,
+    is_placeholder: bool,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
 }
@@ -572,13 +692,25 @@ impl Element for TextFieldElement {
         };
 
         let font_size = crate::theme::ui_px(12.2);
+        let is_placeholder = field.content.is_empty();
+        let font = style.font();
         let line = window
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
-        let cursor_x = if field.content.is_empty() {
+        let cursor_x = if is_placeholder {
             px(0.0)
         } else {
             line.x_for_index(cursor.min(field.content.len()))
+        };
+        let scroll_x = if is_placeholder {
+            px(0.0)
+        } else {
+            px(compute_horizontal_scroll(
+                f32::from(field.scroll_x),
+                f32::from(cursor_x),
+                f32::from(line.width),
+                f32::from(bounds.size.width).max(24.0),
+            ))
         };
 
         let (selection, cursor_quad) = if selected_range.is_empty() {
@@ -589,7 +721,7 @@ impl Element for TextFieldElement {
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_x, bounds.top() + top_pad),
+                        point(bounds.left() + cursor_x - scroll_x, bounds.top() + top_pad),
                         size(px(1.5), cursor_h),
                     ),
                     palette.accent,
@@ -600,11 +732,15 @@ impl Element for TextFieldElement {
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            bounds.left() + line.x_for_index(selected_range.start.min(field.content.len())),
+                            bounds.left()
+                                + line.x_for_index(selected_range.start.min(field.content.len()))
+                                - scroll_x,
                             bounds.top() + px(1.0),
                         ),
                         point(
-                            bounds.left() + line.x_for_index(selected_range.end.min(field.content.len())),
+                            bounds.left()
+                                + line.x_for_index(selected_range.end.min(field.content.len()))
+                                - scroll_x,
                             bounds.bottom() - px(1.0),
                         ),
                     ),
@@ -616,6 +752,9 @@ impl Element for TextFieldElement {
 
         TextFieldPrepaint {
             line: Some(line),
+            font,
+            scroll_x,
+            is_placeholder,
             cursor: cursor_quad,
             selection,
         }
@@ -640,9 +779,12 @@ impl Element for TextFieldElement {
         if let Some(sel) = prepaint.selection.take() {
             window.paint_quad(sel);
         }
+        let scroll_x = prepaint.scroll_x;
+        let font = prepaint.font.clone();
+        let is_placeholder = prepaint.is_placeholder;
         if let Some(line) = prepaint.line.take() {
             let _ = line.paint(
-                bounds.origin,
+                point(bounds.left() - scroll_x, bounds.top()),
                 crate::theme::ui_px(19.0),
                 gpui::TextAlign::Left,
                 None,
@@ -650,8 +792,14 @@ impl Element for TextFieldElement {
                 cx,
             );
             self.field.update(cx, |f, _| {
-                f.last_layout = Some(line);
+                if !is_placeholder {
+                    f.last_layout = Some(line);
+                } else {
+                    f.last_layout = None;
+                }
                 f.last_bounds = Some(bounds);
+                f.last_font = Some(font);
+                f.scroll_x = scroll_x;
             });
         }
         if focus_handle.is_focused(window) {
@@ -726,5 +874,28 @@ impl Render for TextField {
             .child(TextFieldElement {
                 field: cx.entity().clone(),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_horizontal_scroll_keeps_cursor_and_ime_visible() {
+        // Content fits within viewport -> zero scroll
+        assert_eq!(compute_horizontal_scroll(12.0, 40.0, 100.0, 200.0), 0.0);
+
+        // Cursor moves beyond right edge of 100px viewport (avail = 96px) -> scrolls right
+        assert_eq!(compute_horizontal_scroll(0.0, 150.0, 240.0, 100.0), 54.0);
+
+        // Cursor stays inside visible window -> scroll stays stable
+        assert_eq!(compute_horizontal_scroll(54.0, 110.0, 240.0, 100.0), 54.0);
+
+        // Cursor moves left of current scroll -> follows cursor left
+        assert_eq!(compute_horizontal_scroll(54.0, 20.0, 240.0, 100.0), 20.0);
+
+        // Content shrinks -> clamps to max_scroll
+        assert_eq!(compute_horizontal_scroll(120.0, 130.0, 150.0, 100.0), 54.0);
     }
 }

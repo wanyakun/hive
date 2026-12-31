@@ -1416,7 +1416,7 @@ impl CodeEditorView {
         let shift = ks.modifiers.shift;
         let primary = cmd || ctrl;
 
-        if self.marked_range.is_some() && ks.key != "escape" {
+        if self.marked_range.is_some() {
             return;
         }
 
@@ -1664,15 +1664,17 @@ impl EntityInputHandler for CodeEditorView {
         self.marked_range.as_ref().map(|r| self.range_to_utf16(r))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        crate::text_input::set_ime_composing_focus(&self.focus_handle, false, cx);
+        cx.notify();
     }
 
     fn replace_text_in_range(
         &mut self,
         range_utf16: Option<Range<usize>>,
         new_text: &str,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.read_only {
@@ -1684,7 +1686,7 @@ impl EntityInputHandler for CodeEditorView {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
         self.replace_range_internal(range, new_text, cx);
-        window.notify_text_input_changed(&self.focus_handle);
+        crate::text_input::set_ime_composing_focus(&self.focus_handle, false, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -1692,7 +1694,7 @@ impl EntityInputHandler for CodeEditorView {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
         new_selected_range_utf16: Option<Range<usize>>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.read_only {
@@ -1727,48 +1729,100 @@ impl EntityInputHandler for CodeEditorView {
             })
             .unwrap_or_else(|| start + norm.len()..start + norm.len());
         self.selection_reversed = false;
+        crate::text_input::set_ime_composing_focus(
+            &self.focus_handle,
+            self.marked_range.is_some(),
+            cx,
+        );
         self.rebuild_after_edit(cx);
-        window.notify_text_input_changed(&self.focus_handle);
     }
 
     fn bounds_for_range(
         &mut self,
         range_utf16: Range<usize>,
         bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = self.range_from_utf16(&range_utf16);
         let off = self.clamp_to_char_boundary(range.start);
         let li = self.line_index_for_offset(off);
         let lr = self.line_range_bytes(li);
+        let line_str = &self.content[lr.clone()];
         let local_start = off.saturating_sub(lr.start);
-        let local_end = range.end.clamp(off, lr.end).saturating_sub(lr.start);
+        let local_end = self
+            .clamp_to_char_boundary(range.end.clamp(off, lr.end))
+            .saturating_sub(lr.start);
         let text_left = bounds.left()
             + px(GUTTER_WIDTH + TEXT_PAD_LEFT - if self.word_wrap { 0.0 } else { self.scroll_x });
 
-        if let Some(row) = self.visual_rows.iter().find(|r| {
-            r.line_idx == li
-                && local_start >= r.sub_range.start
-                && local_start <= r.sub_range.end
-        }) {
-            let s_in_sub = local_start.saturating_sub(row.sub_range.start);
-            let e_in_sub = local_end
-                .min(row.sub_range.end)
-                .saturating_sub(row.sub_range.start);
-            let x0 = row.shaped.x_for_index(s_in_sub);
-            let x1 = row.shaped.x_for_index(e_in_sub);
-            return Some(Bounds::from_corners(
-                point(text_left + x0, row.y_top),
-                point(text_left + x1 + px(2.0), row.y_top + px(LINE_HEIGHT)),
-            ));
-        }
+        let sub = if self.word_wrap {
+            let wrap_cols = self.effective_wrap_cols_for_width(f32::from(bounds.size.width).max(200.0));
+            let segs = compute_soft_wrap_ranges(line_str, wrap_cols);
+            segs.iter()
+                .enumerate()
+                .find_map(|(si, seg)| {
+                    let is_last = si + 1 == segs.len();
+                    if local_start < seg.end || (is_last && local_start <= seg.end) {
+                        Some(seg.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0..line_str.len())
+        } else {
+            0..line_str.len()
+        };
+
+        let sub_str = &line_str[sub.clone()];
+        let s_in_sub = local_start
+            .saturating_sub(sub.start)
+            .min(sub_str.len());
+        let e_in_sub = local_end
+            .min(sub.end)
+            .saturating_sub(sub.start)
+            .min(sub_str.len());
+
+        let mut mono_font = window.text_style().font();
+        mono_font.family = SharedString::from("JetBrains Mono");
+        mono_font.weight = gpui::FontWeight::NORMAL;
+        mono_font.fallbacks = Some(gpui::FontFallbacks::from_fonts(vec![
+            "Menlo".to_string(),
+            "PingFang SC".to_string(),
+            "Hiragino Sans GB".to_string(),
+            "Apple Symbols".to_string(),
+        ]));
+        let (x0, x1) = if sub_str.is_empty() {
+            (px(0.0), px(2.0))
+        } else {
+            let run = TextRun {
+                len: sub_str.len(),
+                font: mono_font,
+                color: self.palette.text_primary,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(
+                SharedString::from(sub_str.to_string()),
+                px(FONT_SIZE),
+                &[run],
+                None,
+            );
+            let a = shaped.x_for_index(s_in_sub);
+            let b = shaped.x_for_index(e_in_sub).max(a + px(2.0));
+            (a, b)
+        };
 
         let vis_row = self.visual_row_for_offset(off);
-        let y_top = bounds.top() + px(PAD_TOP + vis_row as f32 * LINE_HEIGHT - self.scroll_y);
-        Some(Bounds::from_corners(
-            point(text_left, y_top),
-            point(text_left + px(2.0), y_top + px(LINE_HEIGHT)),
+        let max_top = (bounds.bottom() - px(LINE_HEIGHT)).max(bounds.top());
+        let y_top = (bounds.top() + px(PAD_TOP + vis_row as f32 * LINE_HEIGHT - self.scroll_y))
+            .clamp(bounds.top(), max_top);
+        let x_start = (text_left + x0).clamp(bounds.left(), bounds.right());
+        let width = (x1 - x0).max(px(2.0));
+        Some(Bounds::new(
+            point(x_start, y_top),
+            size(width, px(LINE_HEIGHT)),
         ))
     }
 

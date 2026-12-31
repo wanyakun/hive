@@ -5594,7 +5594,10 @@ impl WorkspaceApp {
                             .flex_col()
                             .gap_1()
                             .on_key_down(cx.listener(
-                                move |_, ev: &KeyDownEvent, _, cx| {
+                                move |_, ev: &KeyDownEvent, window, cx| {
+                                    if crate::text_input::is_ime_composing_focused(window, cx) {
+                                        return;
+                                    }
                                     if ev.keystroke.key == "tab" {
                                         if let Some(cand) = &first_cand_for_tab {
                                             ext_in_for_tab.update(cx, |f, cx| {

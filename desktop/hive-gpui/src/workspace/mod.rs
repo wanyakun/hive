@@ -13116,6 +13116,10 @@ impl WorkspaceApp {
         let cmd = ks.modifiers.platform;
         let shift = ks.modifiers.shift;
 
+        if !cmd && !ks.modifiers.control && crate::text_input::is_ime_composing_focused(window, cx) {
+            return;
+        }
+
         if self.sidebar_drag.is_some() && ks.key == "escape" {
             self.sidebar_drag = None;
             cx.notify();

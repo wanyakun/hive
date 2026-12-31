@@ -830,8 +830,8 @@ impl TerminalView {
     ) {
         let ks = &event.keystroke;
 
-        // If IME composition is active, let the OS IME handle Enter/Backspace/Arrows cleanly.
-        if !self.marked_text.is_empty() && ks.key != "escape" {
+        // If IME composition is active, let the OS IME handle Enter/Backspace/Arrows/Escape cleanly.
+        if !self.marked_text.is_empty() {
             return;
         }
 
@@ -915,6 +915,7 @@ impl EntityInputHandler for TerminalView {
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.marked_text.is_empty() {
             self.marked_text.clear();
+            crate::text_input::set_ime_composing_focus(&self.focus_handle, false, cx);
             cx.notify();
         }
     }
@@ -927,6 +928,7 @@ impl EntityInputHandler for TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.marked_text.clear();
+        crate::text_input::set_ime_composing_focus(&self.focus_handle, false, cx);
         if !text.is_empty() {
             self.session.notify_client_focused();
             self.session.clear_selection();
@@ -944,6 +946,11 @@ impl EntityInputHandler for TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.marked_text = new_text.to_string();
+        crate::text_input::set_ime_composing_focus(
+            &self.focus_handle,
+            !self.marked_text.is_empty(),
+            cx,
+        );
         cx.notify();
     }
 
