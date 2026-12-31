@@ -225,6 +225,229 @@ pub struct SidebarRowHitbox {
     pub bounds: Bounds<Pixels>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabDropTarget {
+    pub target_tab_id: u64,
+    pub target_is_secondary: bool,
+    pub edge: DropEdge,
+}
+
+#[derive(Debug, Clone)]
+pub enum TabDragState {
+    PendingPress {
+        token: u64,
+        tab_id: u64,
+        source_is_secondary: bool,
+        title: String,
+        down_pos: Point<Pixels>,
+        latest_pos: Point<Pixels>,
+    },
+    ActiveDrag {
+        tab_id: u64,
+        source_is_secondary: bool,
+        title: String,
+        cursor_pos: Point<Pixels>,
+        drop_target: Option<TabDropTarget>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct TabHitbox {
+    pub tab_id: u64,
+    pub is_secondary_pane: bool,
+    pub bounds: Bounds<Pixels>,
+}
+
+pub(crate) fn compute_tab_drop_target_from_hitboxes(
+    hitboxes: &[TabHitbox],
+    dragged_tab_id: u64,
+    source_is_secondary: bool,
+    pos: Point<Pixels>,
+) -> Option<TabDropTarget> {
+    if hitboxes.is_empty() {
+        return None;
+    }
+
+    // Require cursor Y to remain within a generous horizontal band around the tab strip.
+    let min_top = hitboxes
+        .iter()
+        .map(|h| f32::from(h.bounds.top()))
+        .fold(f32::INFINITY, f32::min);
+    let max_bottom = hitboxes
+        .iter()
+        .map(|h| f32::from(h.bounds.bottom()))
+        .fold(f32::NEG_INFINITY, f32::max);
+    let py = f32::from(pos.y);
+    if py < min_top - 24.0 || py > max_bottom + 48.0 {
+        return None;
+    }
+
+    let mut primary: Vec<&TabHitbox> = hitboxes
+        .iter()
+        .filter(|h| !h.is_secondary_pane)
+        .collect();
+    let mut secondary: Vec<&TabHitbox> = hitboxes
+        .iter()
+        .filter(|h| h.is_secondary_pane)
+        .collect();
+    primary.sort_by(|a, b| f32::from(a.bounds.left()).total_cmp(&f32::from(b.bounds.left())));
+    secondary.sort_by(|a, b| f32::from(a.bounds.left()).total_cmp(&f32::from(b.bounds.left())));
+
+    let px_x = f32::from(pos.x);
+    let dist_to_pane = |pane: &[&TabHitbox]| -> f32 {
+        let Some(first) = pane.first() else {
+            return f32::INFINITY;
+        };
+        let last = pane.last().unwrap();
+        let left = f32::from(first.bounds.left());
+        let right = f32::from(last.bounds.right());
+        if px_x < left {
+            left - px_x
+        } else if px_x > right {
+            px_x - right
+        } else {
+            0.0
+        }
+    };
+
+    let (target_is_secondary, pane_tabs): (bool, &[&TabHitbox]) =
+        match (primary.is_empty(), secondary.is_empty()) {
+            (true, true) => return None,
+            (false, true) => (false, &primary),
+            (true, false) => (true, &secondary),
+            (false, false) => {
+                let dp = dist_to_pane(&primary);
+                let ds = dist_to_pane(&secondary);
+                if ds < dp {
+                    (true, &secondary)
+                } else {
+                    (false, &primary)
+                }
+            }
+        };
+
+    // Single tab in the same pane cannot be reordered onto itself.
+    if target_is_secondary == source_is_secondary && pane_tabs.len() < 2 {
+        return None;
+    }
+
+    let first = pane_tabs.first()?;
+    let last = pane_tabs.last()?;
+    let first_left = f32::from(first.bounds.left());
+    let last_right = f32::from(last.bounds.right());
+    if px_x < first_left - 80.0 || px_x > last_right + 160.0 {
+        return None;
+    }
+
+    let mut chosen: Option<(usize, DropEdge)> = None;
+    if px_x <= first_left {
+        chosen = Some((0, DropEdge::Before));
+    } else if px_x >= last_right {
+        chosen = Some((pane_tabs.len() - 1, DropEdge::After));
+    } else {
+        for (idx, hb) in pane_tabs.iter().enumerate() {
+            let left = f32::from(hb.bounds.left());
+            let right = f32::from(hb.bounds.right());
+            if px_x >= left && px_x <= right {
+                let mid = (left + right) * 0.5;
+                let edge = if px_x < mid {
+                    DropEdge::Before
+                } else {
+                    DropEdge::After
+                };
+                chosen = Some((idx, edge));
+                break;
+            }
+            if let Some(next) = pane_tabs.get(idx + 1) {
+                let next_left = f32::from(next.bounds.left());
+                if px_x > right && px_x < next_left {
+                    let gap_mid = (right + next_left) * 0.5;
+                    chosen = if px_x < gap_mid {
+                        Some((idx, DropEdge::After))
+                    } else {
+                        Some((idx + 1, DropEdge::Before))
+                    };
+                    break;
+                }
+            }
+        }
+    }
+
+    let (target_pos, edge) = chosen?;
+    let target_hb = pane_tabs[target_pos];
+
+    // Filter out no-op drop positions within the same pane (dropping on self or adjacent edge that keeps exact order).
+    if target_is_secondary == source_is_secondary {
+        if target_hb.tab_id == dragged_tab_id {
+            return None;
+        }
+        if let Some(src_pos) = pane_tabs.iter().position(|h| h.tab_id == dragged_tab_id) {
+            let no_op = (edge == DropEdge::Before && target_pos == src_pos + 1)
+                || (edge == DropEdge::After && src_pos == target_pos + 1);
+            if no_op {
+                return None;
+            }
+        }
+    }
+
+    Some(TabDropTarget {
+        target_tab_id: target_hb.tab_id,
+        target_is_secondary,
+        edge,
+    })
+}
+
+pub(crate) fn reorder_session_tab_in_set(
+    set: &mut SessionTabSet,
+    dragged_tab_id: u64,
+    target: TabDropTarget,
+) -> bool {
+    let Some(src_idx) = set.tabs.iter().position(|t| t.id == dragged_tab_id) else {
+        return false;
+    };
+    if !set.tabs.iter().any(|t| t.id == target.target_tab_id) {
+        return false;
+    }
+
+    let was_secondary = set.secondary_tab_ids.contains(&dragged_tab_id);
+    let pane_changed = was_secondary != target.target_is_secondary;
+
+    if pane_changed {
+        if target.target_is_secondary {
+            set.secondary_tab_ids.insert(dragged_tab_id);
+            set.split_right_tab_id = Some(dragged_tab_id);
+            set.focused_pane_is_secondary = true;
+        } else {
+            set.secondary_tab_ids.remove(&dragged_tab_id);
+            set.primary_active_tab_id = Some(dragged_tab_id);
+            set.focused_pane_is_secondary = false;
+        }
+    }
+
+    let mut order_changed = false;
+    if dragged_tab_id != target.target_tab_id {
+        let item = set.tabs.remove(src_idx);
+        if let Some(new_dst_idx) = set.tabs.iter().position(|t| t.id == target.target_tab_id) {
+            let insert_idx = match target.edge {
+                DropEdge::Before => new_dst_idx,
+                DropEdge::After => new_dst_idx + 1,
+            };
+            let clamped = insert_idx.min(set.tabs.len());
+            order_changed = clamped != src_idx;
+            set.tabs.insert(clamped, item);
+        } else {
+            set.tabs.insert(src_idx.min(set.tabs.len()), item);
+        }
+    }
+
+    if !pane_changed && !order_changed {
+        return false;
+    }
+
+    set.rebalance_pane_groups();
+    true
+}
+
 pub(crate) fn sidebar_item_id_matches(scope: &SidebarReorderScope, a: &str, b: &str) -> bool {
     match scope {
         SidebarReorderScope::ProjectsInGroup { .. } | SidebarReorderScope::UngroupedProjects => {
@@ -1478,6 +1701,9 @@ pub struct WorkspaceApp {
     pub sidebar_drag: Option<SidebarDragState>,
     pub sidebar_drag_seq: u64,
     pub sidebar_row_bounds: Rc<RefCell<Vec<SidebarRowHitbox>>>,
+    pub tab_drag: Option<TabDragState>,
+    pub tab_drag_seq: u64,
+    pub tab_hitboxes: Rc<RefCell<Vec<TabHitbox>>>,
     pub show_hidden_projects: bool,
     pub context_menu: Option<ContextMenuState>,
     pub terminal_link_popover: Option<TerminalLinkPopoverState>,
@@ -1983,6 +2209,9 @@ impl WorkspaceApp {
             sidebar_drag: None,
             sidebar_drag_seq: 0,
             sidebar_row_bounds: Rc::new(RefCell::new(Vec::new())),
+            tab_drag: None,
+            tab_drag_seq: 0,
+            tab_hitboxes: Rc::new(RefCell::new(Vec::new())),
             show_hidden_projects: false,
             context_menu: None,
             terminal_link_popover: None,
@@ -2485,6 +2714,88 @@ impl WorkspaceApp {
             });
         })
         .detach();
+    }
+
+    pub fn begin_tab_drag_press(
+        &mut self,
+        tab_id: u64,
+        source_is_secondary: bool,
+        title: String,
+        down_pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_drag = None;
+        self.context_menu = None;
+        self.new_tab_menu_open = false;
+        self.tab_drag_seq = self.tab_drag_seq.wrapping_add(1);
+        let token = self.tab_drag_seq;
+        self.tab_drag = Some(TabDragState::PendingPress {
+            token,
+            tab_id,
+            source_is_secondary,
+            title,
+            down_pos,
+            latest_pos: down_pos,
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let promoted = match &app.tab_drag {
+                    Some(TabDragState::PendingPress {
+                        token: t,
+                        tab_id,
+                        source_is_secondary,
+                        title,
+                        latest_pos,
+                        ..
+                    }) if *t == token => {
+                        let drop_target = {
+                            let hitboxes = app.tab_hitboxes.borrow();
+                            compute_tab_drop_target_from_hitboxes(
+                                &hitboxes,
+                                *tab_id,
+                                *source_is_secondary,
+                                *latest_pos,
+                            )
+                        };
+                        Some(TabDragState::ActiveDrag {
+                            tab_id: *tab_id,
+                            source_is_secondary: *source_is_secondary,
+                            title: title.clone(),
+                            cursor_pos: *latest_pos,
+                            drop_target,
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(active) = promoted {
+                    app.tab_drag = Some(active);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn apply_tab_reorder(
+        &mut self,
+        dragged_tab_id: u64,
+        target: TabDropTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.active_tab_key();
+        let changed = self
+            .session_tabs
+            .get_mut(&key)
+            .map(|set| reorder_session_tab_in_set(set, dragged_tab_id, target))
+            .unwrap_or(false);
+        if changed {
+            self.persist_live_tab_snapshots(cx);
+            self.save_prefs();
+        }
+        cx.notify();
     }
 
     pub fn apply_sidebar_reorder(
@@ -7843,6 +8154,7 @@ impl WorkspaceApp {
         self.project_add_menu_open = false;
         self.project_group_add_menu_id = None;
         self.sidebar_drag = None;
+        self.tab_drag = None;
         self.terminal_link_popover = None;
         self.context_menu = Some(ContextMenuState { kind, x, y });
         cx.notify();
@@ -10666,6 +10978,7 @@ impl WorkspaceApp {
         self.project_add_menu_open = false;
         self.project_group_add_menu_id = None;
         self.sidebar_drag = None;
+        self.tab_drag = None;
         self.context_menu = None;
         self.modal = Some(modal);
         cx.notify();
@@ -13452,8 +13765,9 @@ impl WorkspaceApp {
             return;
         }
 
-        if self.sidebar_drag.is_some() && ks.key == "escape" {
+        if (self.sidebar_drag.is_some() || self.tab_drag.is_some()) && ks.key == "escape" {
             self.sidebar_drag = None;
+            self.tab_drag = None;
             cx.notify();
             cx.stop_propagation();
             return;
@@ -13727,6 +14041,63 @@ impl WorkspaceApp {
         cx: &mut Context<Self>,
     ) {
         if self.dragging_splitter.is_none() {
+            if let Some(drag) = &mut self.tab_drag {
+                match drag {
+                    TabDragState::PendingPress {
+                        tab_id,
+                        source_is_secondary,
+                        title,
+                        down_pos,
+                        latest_pos,
+                        ..
+                    } => {
+                        let dx = f32::from(event.position.x) - f32::from(down_pos.x);
+                        let dy = f32::from(event.position.y) - f32::from(down_pos.y);
+                        if dx.hypot(dy) > 5.0 {
+                            let tid = *tab_id;
+                            let src_sec = *source_is_secondary;
+                            let t_title = title.clone();
+                            let drop_target = {
+                                let hitboxes = self.tab_hitboxes.borrow();
+                                compute_tab_drop_target_from_hitboxes(
+                                    &hitboxes,
+                                    tid,
+                                    src_sec,
+                                    event.position,
+                                )
+                            };
+                            self.tab_drag = Some(TabDragState::ActiveDrag {
+                                tab_id: tid,
+                                source_is_secondary: src_sec,
+                                title: t_title,
+                                cursor_pos: event.position,
+                                drop_target,
+                            });
+                            cx.notify();
+                        } else {
+                            *latest_pos = event.position;
+                        }
+                    }
+                    TabDragState::ActiveDrag {
+                        tab_id,
+                        source_is_secondary,
+                        cursor_pos,
+                        drop_target,
+                        ..
+                    } => {
+                        *cursor_pos = event.position;
+                        let hitboxes = self.tab_hitboxes.borrow();
+                        *drop_target = compute_tab_drop_target_from_hitboxes(
+                            &hitboxes,
+                            *tab_id,
+                            *source_is_secondary,
+                            event.position,
+                        );
+                        cx.notify();
+                    }
+                }
+                return;
+            }
             if let Some(drag) = &mut self.sidebar_drag {
                 match drag {
                     SidebarDragState::PendingPress {
@@ -13859,6 +14230,21 @@ impl WorkspaceApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(drag) = self.tab_drag.take() {
+            if let TabDragState::ActiveDrag {
+                tab_id,
+                drop_target,
+                ..
+            } = drag
+            {
+                if let Some(target) = drop_target {
+                    self.apply_tab_reorder(tab_id, target, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            return;
+        }
         if let Some(drag) = self.sidebar_drag.take() {
             match drag {
                 SidebarDragState::PendingPress { click_action, .. } => {
@@ -14184,6 +14570,7 @@ impl Render for WorkspaceApp {
             self.focus_active_center_pane(window, cx);
         }
         let p = self.palette;
+        self.tab_hitboxes.borrow_mut().clear();
 
         // Immediately enforce on-demand wry Child WebView visibility invariants:
         // - If no web/PDF tab exists across all sessions -> 0 resident WebViews (destroy)
@@ -14261,6 +14648,8 @@ impl Render for WorkspaceApp {
                                     cx.listener(|_, ev: &gpui::MouseDownEvent, window, _| {
                                         if ev.click_count == 2 {
                                             window.zoom_window();
+                                        } else {
+                                            window.start_window_move();
                                         }
                                     }),
                                 ),
@@ -14542,6 +14931,70 @@ impl Render for WorkspaceApp {
                                 p.text_muted
                             })
                             .child(scope_tag),
+                    ),
+            );
+        }
+
+        // Floating drag capsule when dragging a center pane tab to reorder
+        if let Some(TabDragState::ActiveDrag {
+            source_is_secondary,
+            title,
+            cursor_pos,
+            drop_target,
+            ..
+        }) = &self.tab_drag
+        {
+            let tag_text = match drop_target {
+                Some(t) if t.target_is_secondary != *source_is_secondary => "移至另一分屏",
+                _ => "标签页排序",
+            };
+            let drag_left = (f32::from(cursor_pos.x) + 12.0).min((win_w - 220.0).max(8.0));
+            let drag_top = (f32::from(cursor_pos.y) + 12.0).max(8.0);
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(drag_left))
+                    .top(px(drag_top))
+                    .max_w(px(210.0))
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .bg(p.bg_elevated)
+                    .border_1()
+                    .border_color(if drop_target.is_some() {
+                        p.accent
+                    } else {
+                        p.border_strong
+                    })
+                    .shadow_lg()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(crate::theme::ui_px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .truncate()
+                            .child(title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded(px(3.0))
+                            .bg(if drop_target.is_some() {
+                                p.accent_bg
+                            } else {
+                                p.bg_shell_input
+                            })
+                            .text_size(crate::theme::ui_px(9.5))
+                            .text_color(if drop_target.is_some() {
+                                p.accent
+                            } else {
+                                p.text_muted
+                            })
+                            .child(tag_text),
                     ),
             );
         }
@@ -17279,6 +17732,148 @@ mod tests {
             find_saved_mounted_agent_native_session_id(&saved_tabs, 99),
             None
         );
+    }
+
+    #[test]
+    fn test_tab_drop_target_horizontal_before_after_and_noop() {
+        let mk_hb = |tab_id: u64, is_secondary_pane: bool, left: f32, width: f32| TabHitbox {
+            tab_id,
+            is_secondary_pane,
+            bounds: Bounds::new(
+                point(px(left), px(6.0)),
+                gpui::size(px(width), px(24.0)),
+            ),
+        };
+        let hitboxes = vec![
+            mk_hb(1, false, 100.0, 100.0), // [100, 200]
+            mk_hb(2, false, 204.0, 100.0), // [204, 304]
+            mk_hb(3, false, 308.0, 100.0), // [308, 408]
+        ];
+
+        // Drag tab 1 to right half of tab 2 -> After tab 2
+        assert_eq!(
+            compute_tab_drop_target_from_hitboxes(&hitboxes, 1, false, point(px(280.0), px(18.0))),
+            Some(TabDropTarget {
+                target_tab_id: 2,
+                target_is_secondary: false,
+                edge: DropEdge::After,
+            })
+        );
+
+        // Drag tab 1 to left half of tab 2 -> no-op (tab 1 is already immediately before tab 2)
+        assert_eq!(
+            compute_tab_drop_target_from_hitboxes(&hitboxes, 1, false, point(px(220.0), px(18.0))),
+            None
+        );
+
+        // Drag tab 3 past the left edge of tab 1 -> snaps to Before tab 1
+        assert_eq!(
+            compute_tab_drop_target_from_hitboxes(&hitboxes, 3, false, point(px(60.0), px(18.0))),
+            Some(TabDropTarget {
+                target_tab_id: 1,
+                target_is_secondary: false,
+                edge: DropEdge::Before,
+            })
+        );
+
+        // Drag tab 1 past the right edge of tab 3 -> snaps to After tab 3
+        assert_eq!(
+            compute_tab_drop_target_from_hitboxes(&hitboxes, 1, false, point(px(460.0), px(18.0))),
+            Some(TabDropTarget {
+                target_tab_id: 3,
+                target_is_secondary: false,
+                edge: DropEdge::After,
+            })
+        );
+
+        // Drag far below the tab strip -> cancels target
+        assert_eq!(
+            compute_tab_drop_target_from_hitboxes(&hitboxes, 1, false, point(px(350.0), px(140.0))),
+            None
+        );
+    }
+
+    #[test]
+    fn test_tab_drop_target_across_split_panes() {
+        let mk_hb = |tab_id: u64, is_secondary_pane: bool, left: f32, width: f32| TabHitbox {
+            tab_id,
+            is_secondary_pane,
+            bounds: Bounds::new(
+                point(px(left), px(6.0)),
+                gpui::size(px(width), px(24.0)),
+            ),
+        };
+        let hitboxes = vec![
+            mk_hb(1, false, 100.0, 100.0),
+            mk_hb(2, false, 204.0, 100.0),
+            mk_hb(3, true, 620.0, 100.0),
+        ];
+
+        // Drag primary tab 1 onto secondary tab 3 (right half) -> cross-pane target allowed even if secondary has 1 tab
+        assert_eq!(
+            compute_tab_drop_target_from_hitboxes(&hitboxes, 1, false, point(px(690.0), px(18.0))),
+            Some(TabDropTarget {
+                target_tab_id: 3,
+                target_is_secondary: true,
+                edge: DropEdge::After,
+            })
+        );
+    }
+
+    #[test]
+    fn test_reorder_session_tab_same_pane_and_cross_pane() {
+        let mk_tab = |id: u64, title: &str| WorkspaceTab {
+            id,
+            title: title.to_string(),
+            kind: TabKind::Diff {
+                work_dir: "/repo".to_string(),
+                rel_path: format!("{title}.rs"),
+                raw_diff: String::new(),
+                lines: Vec::new(),
+            },
+        };
+        let mut set = SessionTabSet::default();
+        set.tabs = vec![mk_tab(1, "a"), mk_tab(2, "b"), mk_tab(3, "c")];
+        set.active_index = 0;
+        set.primary_active_tab_id = Some(1);
+
+        // Move tab 1 after tab 3 -> order becomes [2, 3, 1], active_index tracks tab 1 -> 2
+        assert!(reorder_session_tab_in_set(
+            &mut set,
+            1,
+            TabDropTarget {
+                target_tab_id: 3,
+                target_is_secondary: false,
+                edge: DropEdge::After,
+            }
+        ));
+        let ids: Vec<u64> = set.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![2, 3, 1]);
+        assert_eq!(set.active_index, 2);
+        assert_eq!(set.primary_active_tab_id, Some(1));
+
+        // Open right split with tab 3, then drag tab 1 into secondary before tab 3
+        set.secondary_tab_ids.insert(3);
+        set.split_right_tab_id = Some(3);
+        assert!(reorder_session_tab_in_set(
+            &mut set,
+            1,
+            TabDropTarget {
+                target_tab_id: 3,
+                target_is_secondary: true,
+                edge: DropEdge::Before,
+            }
+        ));
+        assert!(set.secondary_tab_ids.contains(&1));
+        assert!(set.secondary_tab_ids.contains(&3));
+        assert_eq!(set.split_right_tab_id, Some(1));
+        assert!(set.focused_pane_is_secondary);
+        let sec_ids: Vec<u64> = set
+            .secondary_tab_indices()
+            .into_iter()
+            .map(|i| set.tabs[i].id)
+            .collect();
+        assert_eq!(sec_ids, vec![1, 3]);
     }
 }
 

@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     ClipboardItem, Context, CursorStyle, Focusable, FontWeight, IntoElement, MouseButton,
-    MouseDownEvent, SharedString, Window, WindowControlArea, anchored, deferred, div, point,
-    prelude::*, px,
+    MouseDownEvent, SharedString, Window, WindowControlArea, anchored, canvas, deferred, div,
+    point, prelude::*, px,
 };
 
 use crate::agent_catalog::{agent_display_name, discover_all_agents};
@@ -16,8 +16,8 @@ use crate::theme::hex;
 use crate::webview_host::open_external_url;
 use crate::workspace::left_sidebar::AgentVisualStatus;
 use crate::workspace::{
-    ContextMenuKind, ModalState, ResolvedTerminalPath, RightInspectorTab, TITLEBAR_HEIGHT,
-    TabKind, TerminalLinkPopoverState, WorkspaceApp,
+    ContextMenuKind, DropEdge, ModalState, ResolvedTerminalPath, RightInspectorTab, TITLEBAR_HEIGHT,
+    TabDragState, TabHitbox, TabKind, TerminalLinkPopoverState, WorkspaceApp,
 };
 
 impl WorkspaceApp {
@@ -49,6 +49,8 @@ impl WorkspaceApp {
                 cx.listener(|_, ev: &MouseDownEvent, window, _| {
                     if ev.click_count == 2 {
                         window.zoom_window();
+                    } else {
+                        window.start_window_move();
                     }
                 }),
             )
@@ -249,6 +251,15 @@ impl WorkspaceApp {
             .min_w_0()
             .overflow_x_scroll();
 
+        let active_tab_drag = match &self.tab_drag {
+            Some(TabDragState::ActiveDrag {
+                tab_id,
+                drop_target,
+                ..
+            }) => Some((*tab_id, *drop_target)),
+            _ => None,
+        };
+
         for (
             idx,
             tab_id,
@@ -262,6 +273,13 @@ impl WorkspaceApp {
             is_dirty,
         ) in tab_summaries
         {
+            let is_dragging_this = active_tab_drag.is_some_and(|(tid, _)| tid == tab_id);
+            let tab_drop_edge = active_tab_drag.and_then(|(_, dt)| {
+                dt.filter(|t| t.target_tab_id == tab_id && t.target_is_secondary == is_secondary_pane)
+                    .map(|t| t.edge)
+            });
+            let tab_hitboxes_rc = self.tab_hitboxes.clone();
+            let drag_title = title.clone();
             let tab_status_badge: Option<gpui::AnyElement> = match agent_status {
                 Some(AgentVisualStatus::Working) => Some(
                     ui_icon(spinner_frame_icon(spin_frame), 11.0, p.warning).into_any_element(),
@@ -296,22 +314,30 @@ impl WorkspaceApp {
             tabs_strip = tabs_strip.child(
                 div()
                     .id(("tb-tab", tab_id))
+                    .relative()
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .h(px(24.0))
                     .px_2()
                     .rounded(px(6.0))
-                    .cursor(CursorStyle::PointingHand)
+                    .cursor(if is_dragging_this {
+                        CursorStyle::ClosedHand
+                    } else {
+                        CursorStyle::PointingHand
+                    })
                     .flex_shrink_0()
-                    .tooltip(ui_tooltip(title.clone(), "右键管理 · 中键关闭", p))
+                    .tooltip(ui_tooltip(title.clone(), "拖动排序 · 右键管理 · 中键关闭", p))
+                    .when(is_dragging_this, |this| this.opacity(0.45))
                     .bg(if active {
                         p.bg_shell_active
                     } else {
                         gpui::transparent_black()
                     })
                     .border_1()
-                    .border_color(if active {
+                    .border_color(if is_dragging_this {
+                        p.accent
+                    } else if active {
                         p.border_strong
                     } else {
                         gpui::transparent_black()
@@ -325,13 +351,20 @@ impl WorkspaceApp {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |app, _, window, cx| {
+                        cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
                             if is_hib {
                                 app.activate_tab(idx, window, cx);
                                 app.wake_hibernated_tab(tab_id, window, cx);
                             } else {
                                 app.activate_tab(idx, window, cx);
                             }
+                            app.begin_tab_drag_press(
+                                tab_id,
+                                is_secondary_pane,
+                                drag_title.clone(),
+                                ev.position,
+                                cx,
+                            );
                             cx.stop_propagation();
                         }),
                     )
@@ -357,6 +390,34 @@ impl WorkspaceApp {
                             cx.stop_propagation();
                         }),
                     )
+                    .child(
+                        div().absolute().inset_0().child(
+                            canvas(
+                                move |bounds, _window, _cx| {
+                                    tab_hitboxes_rc.borrow_mut().push(TabHitbox {
+                                        tab_id,
+                                        is_secondary_pane,
+                                        bounds,
+                                    });
+                                },
+                                |_, _, _, _| (),
+                            )
+                            .size_full(),
+                        ),
+                    )
+                    .when_some(tab_drop_edge, |this, edge| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top(px(2.0))
+                                .bottom(px(2.0))
+                                .w(px(2.5))
+                                .rounded(px(1.5))
+                                .bg(p.accent)
+                                .when(edge == DropEdge::Before, |d| d.left_0())
+                                .when(edge == DropEdge::After, |d| d.right_0()),
+                        )
+                    })
                     .when_some(tab_status_badge, |this, badge| this.child(badge))
                     .child(if let Some(drv) = brand_drv {
                         agent_brand_icon(
@@ -602,6 +663,8 @@ impl WorkspaceApp {
                         cx.listener(|_, ev: &MouseDownEvent, window, _| {
                             if ev.click_count == 2 {
                                 window.zoom_window();
+                            } else {
+                                window.start_window_move();
                             }
                         }),
                     ),
@@ -764,6 +827,8 @@ impl WorkspaceApp {
                         cx.listener(|_, ev: &MouseDownEvent, window, _| {
                             if ev.click_count == 2 {
                                 window.zoom_window();
+                            } else {
+                                window.start_window_move();
                             }
                         }),
                     ),

@@ -389,6 +389,8 @@ impl WorkspaceApp {
                                 cx.listener(|_, ev: &MouseDownEvent, window, _| {
                                     if ev.click_count == 2 {
                                         window.zoom_window();
+                                    } else {
+                                        window.start_window_move();
                                     }
                                 }),
                             )
@@ -493,6 +495,8 @@ impl WorkspaceApp {
                                 cx.listener(|_, ev: &MouseDownEvent, window, _| {
                                     if ev.click_count == 2 {
                                         window.zoom_window();
+                                    } else {
+                                        window.start_window_move();
                                     }
                                 }),
                             )
