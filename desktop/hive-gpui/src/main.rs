@@ -184,8 +184,8 @@ fn build_app_menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("隐藏 Hive", HideApp),
                 MenuItem::separator(),
-                MenuItem::action("退出 Hive", Quit),
                 MenuItem::action("完全退出…", QuitCompletely),
+                MenuItem::action("退出 Hive", Quit),
             ],
             disabled: false,
         },
@@ -861,6 +861,16 @@ mod tests {
         assert!(hive_labels.contains(&"退出 Hive"));
         assert!(hive_labels.contains(&"完全退出…"));
         assert!(hive_labels.iter().all(|l| !l.contains("守护进程")));
+        assert_eq!(
+            hive_labels.last().copied(),
+            Some("退出 Hive"),
+            "Quit Hive must stay at the very bottom of the app menu"
+        );
+        assert_eq!(
+            hive_labels.get(hive_labels.len().saturating_sub(2)).copied(),
+            Some("完全退出…"),
+            "Quit Completely should appear immediately above Quit Hive"
+        );
 
         // Verify Edit menu includes all 6 standard OS actions.
         let edit_menu = &menus[2];
