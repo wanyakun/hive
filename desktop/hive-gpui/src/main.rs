@@ -59,6 +59,7 @@ actions!(
         MinimizeWindow,
         ZoomWindow,
         ToggleFullScreen,
+        BringAllToFront,
         ShowShortcuts,
     ]
 );
@@ -241,6 +242,8 @@ fn build_app_menus() -> Vec<Menu> {
                 MenuItem::action("缩放", ZoomWindow),
                 MenuItem::separator(),
                 MenuItem::action("进入全屏", ToggleFullScreen),
+                MenuItem::separator(),
+                MenuItem::action("前置全部窗口", BringAllToFront),
             ],
             disabled: false,
         },
@@ -463,6 +466,10 @@ fn register_keybindings_and_menus(cx: &mut App, daemon: DaemonClient) {
         });
     });
 
+    cx.on_action(|_: &BringAllToFront, cx| {
+        cx.activate(true);
+    });
+
     cx.on_action(|_: &ShowShortcuts, cx| {
         with_workspace(cx, |app, _, cx| {
             app.open_settings(Some(SettingsCategory::Shortcuts), cx);
@@ -470,6 +477,8 @@ fn register_keybindings_and_menus(cx: &mut App, daemon: DaemonClient) {
     });
 
     cx.set_menus(build_app_menus());
+    #[cfg(target_os = "macos")]
+    configure_macos_native_window_menu();
 }
 
 fn install_panic_hook(hive_home: &std::path::Path) {
@@ -619,6 +628,179 @@ fn disable_macos_synthetic_font_dilation() {
                     );
                 }
             }
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+/// Registers the top-level `"窗口"` `NSMenu` as `NSApp.windowsMenu` and wires standard
+/// AppKit First-Responder selectors (`performMiniaturize:`, `performZoom:`, `toggleFullScreen:`,
+/// `arrangeInFront:`) so macOS automatically populates multi-display `"Move to <Display>"` /
+/// `"移到“xxx”"`, native Window Tiling, and the open-windows list.
+#[cfg(target_os = "macos")]
+fn configure_macos_native_window_menu() {
+    use std::ffi::{CStr, c_char, c_void};
+
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_ret_isize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_isize: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_ret_cstr: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_void1: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+
+        let app_cls = objc_getClass(c"NSApplication".as_ptr());
+        if !app_cls.is_null() {
+            let ns_app = msg0(app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+            if !ns_app.is_null() {
+                let main_menu = msg0(ns_app, sel_registerName(c"mainMenu".as_ptr()));
+                if !main_menu.is_null() {
+                    let sel_count = sel_registerName(c"numberOfItems".as_ptr());
+                    let sel_item_at = sel_registerName(c"itemAtIndex:".as_ptr());
+                    let sel_title = sel_registerName(c"title".as_ptr());
+                    let sel_utf8 = sel_registerName(c"UTF8String".as_ptr());
+                    let sel_submenu = sel_registerName(c"submenu".as_ptr());
+                    let sel_set_target = sel_registerName(c"setTarget:".as_ptr());
+                    let sel_set_action = sel_registerName(c"setAction:".as_ptr());
+
+                    let top_count = msg_ret_isize(main_menu, sel_count);
+                    let mut found_window_menu: *mut c_void = std::ptr::null_mut();
+                    for idx in 0..top_count {
+                        let item = msg_isize(main_menu, sel_item_at, idx);
+                        if item.is_null() {
+                            continue;
+                        }
+                        let title_ns = msg0(item, sel_title);
+                        if title_ns.is_null() {
+                            continue;
+                        }
+                        let cstr_ptr = msg_ret_cstr(title_ns, sel_utf8);
+                        if cstr_ptr.is_null() {
+                            continue;
+                        }
+                        if let Ok(title) = CStr::from_ptr(cstr_ptr).to_str() {
+                            if title == "窗口" || title == "Window" {
+                                found_window_menu = msg0(item, sel_submenu);
+                                break;
+                            }
+                        }
+                    }
+
+                    if !found_window_menu.is_null() {
+                        let sub_count = msg_ret_isize(found_window_menu, sel_count);
+                        for idx in 0..sub_count {
+                            let item = msg_isize(found_window_menu, sel_item_at, idx);
+                            if item.is_null() {
+                                continue;
+                            }
+                            let title_ns = msg0(item, sel_title);
+                            if title_ns.is_null() {
+                                continue;
+                            }
+                            let cstr_ptr = msg_ret_cstr(title_ns, sel_utf8);
+                            if cstr_ptr.is_null() {
+                                continue;
+                            }
+                            let Ok(title) = CStr::from_ptr(cstr_ptr).to_str() else {
+                                continue;
+                            };
+                            let std_sel = match title {
+                                "最小化" | "Minimize" => {
+                                    Some(sel_registerName(c"performMiniaturize:".as_ptr()))
+                                }
+                                "缩放" | "Zoom" => {
+                                    Some(sel_registerName(c"performZoom:".as_ptr()))
+                                }
+                                "进入全屏" | "Enter Full Screen" => {
+                                    Some(sel_registerName(c"toggleFullScreen:".as_ptr()))
+                                }
+                                "前置全部窗口" | "Bring All to Front" => {
+                                    Some(sel_registerName(c"arrangeInFront:".as_ptr()))
+                                }
+                                _ => None,
+                            };
+                            if let Some(sel) = std_sel {
+                                msg_void1(item, sel_set_target, std::ptr::null_mut());
+                                msg_void1(item, sel_set_action, sel);
+                            }
+                        }
+                        msg_void1(
+                            ns_app,
+                            sel_registerName(c"setWindowsMenu:".as_ptr()),
+                            found_window_menu,
+                        );
+                    }
+                }
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+/// Ensures the newly created `NSWindow` participates in `NSApp.windowsMenu` (including
+/// macOS multi-display `"Move to <Display>"` and window-list synchronization).
+#[cfg(target_os = "macos")]
+fn register_window_with_macos_windows_menu(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::{c_char, c_void};
+
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    let ns_view = appkit.ns_view.as_ptr();
+    if ns_view.is_null() {
+        return;
+    }
+
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_void_bool: unsafe extern "C" fn(*mut c_void, *mut c_void, bool) =
+            std::mem::transmute(objc_msgSend as *const ());
+
+        let app_cls = objc_getClass(c"NSApplication".as_ptr());
+        if !app_cls.is_null() {
+            let ns_app = msg0(app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+            if !ns_app.is_null() {
+                let win_menu = msg0(ns_app, sel_registerName(c"windowsMenu".as_ptr()));
+                if win_menu.is_null() {
+                    configure_macos_native_window_menu();
+                }
+            }
+        }
+
+        let ns_window = msg0(ns_view, sel_registerName(c"window".as_ptr()));
+        if !ns_window.is_null() {
+            msg_void_bool(
+                ns_window,
+                sel_registerName(c"setExcludedFromWindowsMenu:".as_ptr()),
+                false,
+            );
         }
         objc_autoreleasePoolPop(pool);
     }
@@ -830,7 +1012,10 @@ fn main() {
 
         cx.open_window(options, move |window, cx| {
             #[cfg(target_os = "macos")]
-            configure_window_srgb_colorspace(window);
+            {
+                configure_window_srgb_colorspace(window);
+                register_window_with_macos_windows_menu(window);
+            }
             cx.new(|cx| WorkspaceApp::new(daemon_clone, initial_session, initial_member, window, cx))
         })
         .detach_and_log_err(cx);
@@ -892,6 +1077,20 @@ mod tests {
                     OsAction::Paste,
                     OsAction::SelectAll,
                 ]
+        );
+
+        // Verify Window menu contains the standard macOS Window items so AppKit injects Move to Display.
+        let window_labels: Vec<&str> = menus[4]
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                MenuItem::Action { name, .. } => Some(name.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            window_labels,
+            vec!["最小化", "缩放", "进入全屏", "前置全部窗口"]
         );
     }
 }
