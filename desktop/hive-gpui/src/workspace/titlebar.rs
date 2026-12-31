@@ -1605,7 +1605,13 @@ impl WorkspaceApp {
                 let member_opt = self
                     .session_status
                     .as_ref()
+                    .filter(|st| st.session.id == session_id)
                     .and_then(|st| st.members.iter().find(|m| m.name == member_name))
+                    .or_else(|| {
+                        self.cached_session_members
+                            .get(&session_id)
+                            .and_then(|ms| ms.iter().find(|m| m.name == member_name))
+                    })
                     .cloned();
                 let is_coord = member_opt
                     .as_ref()
@@ -1807,6 +1813,22 @@ impl WorkspaceApp {
                     }
                 }
 
+                let sid_copy = session_id.clone();
+                let m_copy = member_name.clone();
+                menu = menu.child(popover_menu_row(
+                    "ctx-m-copy-sid",
+                    UiIcon::Copy,
+                    "复制会话 ID",
+                    "",
+                    p.text_secondary,
+                    p,
+                    cx.listener(move |app, _, _, cx| {
+                        app.close_context_menu(cx);
+                        app.copy_member_native_session_id(sid_copy.clone(), m_copy.clone(), cx);
+                        cx.stop_propagation();
+                    }),
+                ));
+
                 if !is_coord {
                     let m_remove = member_name.clone();
                     menu = menu
@@ -1846,6 +1868,9 @@ impl WorkspaceApp {
                 let sid_plan = session_id.clone();
                 let sid_rename = session_id.clone();
                 let sname_rename = session_name.clone();
+                let sid_copy = session_id.clone();
+                let sid_copy_native = session_id.clone();
+                let solo_lead_member = self.resolve_solo_lead_member_name(&session_id);
                 let sid_archive = session_id.clone();
                 let sname_archive = session_name.clone();
                 let sid_del = session_id.clone();
@@ -1989,6 +2014,38 @@ impl WorkspaceApp {
                         }),
                     ))
                     .child(popover_menu_row(
+                        "ctx-s-copy-id",
+                        UiIcon::Copy,
+                        "复制会话 ID",
+                        "",
+                        p.text_secondary,
+                        p,
+                        cx.listener(move |app, _, _, cx| {
+                            app.close_context_menu(cx);
+                            app.copy_hive_session_id(&sid_copy, cx);
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .when_some(solo_lead_member, |this, lead_name| {
+                        this.child(popover_menu_row(
+                            "ctx-s-copy-native-id",
+                            UiIcon::Copy,
+                            "复制原生智能体会话 ID",
+                            "",
+                            p.text_secondary,
+                            p,
+                            cx.listener(move |app, _, _, cx| {
+                                app.close_context_menu(cx);
+                                app.copy_member_native_session_id(
+                                    sid_copy_native.clone(),
+                                    lead_name.clone(),
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        ))
+                    })
+                    .child(popover_menu_row(
                         "ctx-s-archive",
                         UiIcon::Archive,
                         "归档会话并沉淀记忆…",
@@ -2034,6 +2091,7 @@ impl WorkspaceApp {
                 work_dir,
             } => {
                 let sid_focus = session_id.clone();
+                let sid_copy = session_id.clone();
                 let sid_close = session_id.clone();
                 let wd_shell = work_dir.clone();
                 menu = menu
@@ -2081,6 +2139,24 @@ impl WorkspaceApp {
                                 Some(wd_shell.clone())
                             };
                             app.open_shell_tab(dir, None, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(popover_menu_row(
+                        "ctx-ma-copy-sid",
+                        UiIcon::Copy,
+                        "复制会话 ID",
+                        "",
+                        p.text_secondary,
+                        p,
+                        cx.listener(move |app, _, _, cx| {
+                            app.close_context_menu(cx);
+                            app.copy_mounted_agent_native_session_id(
+                                sid_copy.clone(),
+                                tab_id,
+                                saved_idx,
+                                cx,
+                            );
                             cx.stop_propagation();
                         }),
                     ))
@@ -2630,6 +2706,21 @@ impl WorkspaceApp {
                         _ => None,
                     });
 
+                let copy_sid_target: Option<(String, Option<String>, Option<u64>, usize)> = self
+                    .session_tabs
+                    .get(&key)
+                    .and_then(|s| s.tabs.get(tab_index))
+                    .and_then(|t| match &t.kind {
+                        TabKind::AgentCli { member_name, .. } => {
+                            Some((key.clone(), Some(member_name.clone()), None, tab_index))
+                        }
+                        TabKind::Shell {
+                            agent_driver: Some(_),
+                            ..
+                        } => Some((key.clone(), None, Some(t.id), tab_index)),
+                        _ => None,
+                    });
+
                 menu = menu
                     .child(popover_menu_row(
                         "ctx-t-pin",
@@ -2675,6 +2766,34 @@ impl WorkspaceApp {
                                     path_copy.clone(),
                                 ));
                                 app.set_toast(format!("已复制路径: {path_copy}"), false, cx);
+                                cx.stop_propagation();
+                            }),
+                        ))
+                    })
+                    .when_some(copy_sid_target, |this, (sid, member_opt, tid_opt, idx)| {
+                        this.child(popover_menu_row(
+                            "ctx-t-copy-sid",
+                            UiIcon::Copy,
+                            "复制会话 ID",
+                            "",
+                            p.text_secondary,
+                            p,
+                            cx.listener(move |app, _, _, cx| {
+                                app.close_context_menu(cx);
+                                if let Some(member_name) = member_opt.clone() {
+                                    app.copy_member_native_session_id(
+                                        sid.clone(),
+                                        member_name,
+                                        cx,
+                                    );
+                                } else {
+                                    app.copy_mounted_agent_native_session_id(
+                                        sid.clone(),
+                                        tid_opt,
+                                        idx,
+                                        cx,
+                                    );
+                                }
                                 cx.stop_propagation();
                             }),
                         ))

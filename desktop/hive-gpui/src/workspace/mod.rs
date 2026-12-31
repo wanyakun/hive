@@ -6798,6 +6798,281 @@ impl WorkspaceApp {
         }
     }
 
+    /// Resolves the native CLI conversation/session ID associated with a Hive member
+    /// (`@coord`, `@scout`, `@builder`, Solo lead, etc.) across live tabs, active/cached
+    /// daemon snapshots, saved tab descriptors, and direct daemon fallback.
+    pub fn resolve_member_native_session_id(
+        &mut self,
+        session_id: &str,
+        member_name: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.reconcile_live_agent_tab_identities(cx);
+
+        if let Some(set) = self.session_tabs.get(session_id) {
+            for tab in &set.tabs {
+                if let TabKind::AgentCli {
+                    member_name: m,
+                    native_session_id: Some(nid),
+                    ..
+                } = &tab.kind
+                {
+                    let trimmed = nid.trim();
+                    if m == member_name && !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(st) = &self.session_status {
+            if st.session.id == session_id {
+                if let Some(id) = find_member_native_session_id_in_slice(&st.members, member_name) {
+                    return Some(id);
+                }
+            }
+        }
+
+        if let Some(members) = self.cached_session_members.get(session_id) {
+            if let Some(id) = find_member_native_session_id_in_slice(members, member_name) {
+                return Some(id);
+            }
+        }
+
+        if let Some(saved) = self.prefs.session_tabs.get(session_id) {
+            if let Some(id) = find_saved_member_native_session_id(&saved.tabs, member_name) {
+                return Some(id);
+            }
+        }
+
+        if !session_id.is_empty() {
+            if let Ok(mut st) = self.daemon.session_status(session_id) {
+                sort_members_for_display(&mut st.members);
+                let found = find_member_native_session_id_in_slice(&st.members, member_name);
+                self.cached_session_members
+                    .insert(session_id.to_string(), st.members);
+                if found.is_some() {
+                    return found;
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Resolves the native CLI conversation/session ID associated with a mounted standalone Agent
+    /// tab (`TabKind::Shell { agent_driver: Some(_), .. }`) across live tabs and saved tabs.
+    pub fn resolve_mounted_agent_native_session_id(
+        &mut self,
+        session_id: &str,
+        tab_id: Option<u64>,
+        saved_idx: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.reconcile_live_agent_tab_identities(cx);
+
+        if let Some(set) = self.session_tabs.get(session_id) {
+            let tab = tab_id
+                .and_then(|tid| set.tabs.iter().find(|t| t.id == tid))
+                .or_else(|| set.tabs.get(saved_idx));
+            if let Some(tab) = tab {
+                if let TabKind::Shell {
+                    native_session_id: Some(nid),
+                    ..
+                } = &tab.kind
+                {
+                    let trimmed = nid.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(saved) = self.prefs.session_tabs.get(session_id) {
+            if let Some(id) = find_saved_mounted_agent_native_session_id(&saved.tabs, saved_idx) {
+                return Some(id);
+            }
+        }
+
+        None
+    }
+
+    /// Copies a Hive Session ID (`hs_...`) to the system clipboard and displays a confirmation toast.
+    pub fn copy_hive_session_id(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            self.set_toast("当前会话 ID 为空，无法复制", false, cx);
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(trimmed.to_string()));
+        self.set_toast(format!("已复制 Hive 会话 ID: {trimmed}"), false, cx);
+    }
+
+    /// Copies the native Agent CLI session ID of a Hive member, falling back to an on-demand
+    /// background scan of local native CLI histories when not yet bound in memory.
+    pub fn copy_member_native_session_id(
+        &mut self,
+        session_id: String,
+        member_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(nid) = self.resolve_member_native_session_id(&session_id, &member_name, cx) {
+            cx.write_to_clipboard(ClipboardItem::new_string(nid.clone()));
+            self.set_toast(
+                format!("已复制 @{member_name} 智能体会话 ID: {nid}"),
+                false,
+                cx,
+            );
+            return;
+        }
+
+        let home_dir = std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let daemon = self.daemon.clone();
+        let sid_bg = session_id.clone();
+
+        cx.spawn(async move |this, cx| {
+            let (entries, refreshed_members) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut hive_members: Vec<(String, String, String)> = Vec::new();
+                    let refreshed = if !sid_bg.is_empty() {
+                        daemon.session_status(&sid_bg).ok().map(|mut st| {
+                            sort_members_for_display(&mut st.members);
+                            for m in &st.members {
+                                if !m.native_session_id.trim().is_empty() {
+                                    hive_members.push((
+                                        st.session.id.clone(),
+                                        m.name.clone(),
+                                        m.native_session_id.clone(),
+                                    ));
+                                }
+                            }
+                            st.members
+                        })
+                    } else {
+                        None
+                    };
+                    let entries = scan_agent_history_local(&home_dir, &hive_members);
+                    (entries, refreshed)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if let Some(members) = refreshed_members {
+                    app.cached_session_members
+                        .insert(session_id.clone(), members);
+                }
+                if !entries.is_empty() {
+                    app.agent_history = entries;
+                }
+                if let Some(nid) =
+                    app.resolve_member_native_session_id(&session_id, &member_name, cx)
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(nid.clone()));
+                    app.set_toast(
+                        format!("已复制 @{member_name} 智能体会话 ID: {nid}"),
+                        false,
+                        cx,
+                    );
+                } else {
+                    app.set_toast(
+                        format!(
+                            "@{member_name} 尚未生成原生智能体会话 ID（启动并对话后即可复制）"
+                        ),
+                        false,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Copies the native Agent CLI session ID of a mounted standalone Agent tab, falling back to
+    /// an on-demand local history scan if the conversation UUID was just created.
+    pub fn copy_mounted_agent_native_session_id(
+        &mut self,
+        session_id: String,
+        tab_id: Option<u64>,
+        saved_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(nid) =
+            self.resolve_mounted_agent_native_session_id(&session_id, tab_id, saved_idx, cx)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(nid.clone()));
+            self.set_toast(format!("已复制智能体会话 ID: {nid}"), false, cx);
+            return;
+        }
+
+        let home_dir = std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+
+        cx.spawn(async move |this, cx| {
+            let entries = cx
+                .background_executor()
+                .spawn(async move { scan_agent_history_local(&home_dir, &[]) })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if !entries.is_empty() {
+                    app.agent_history = entries;
+                }
+                if let Some(nid) = app.resolve_mounted_agent_native_session_id(
+                    &session_id,
+                    tab_id,
+                    saved_idx,
+                    cx,
+                ) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(nid.clone()));
+                    app.set_toast(format!("已复制智能体会话 ID: {nid}"), false, cx);
+                } else {
+                    app.set_toast(
+                        "当前智能体会话尚未生成会话 ID（发送首条消息后即可复制）",
+                        false,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Returns the lead member name for a Solo Hive Session so the Session context menu can also
+    /// offer direct one-click copying of its underlying native Agent session ID.
+    pub fn resolve_solo_lead_member_name(&self, session_id: &str) -> Option<String> {
+        let is_solo = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| s.is_solo())
+            .or_else(|| {
+                self.session_status
+                    .as_ref()
+                    .filter(|st| st.session.id == session_id)
+                    .map(|st| st.session.is_solo())
+            })
+            .unwrap_or(false);
+        if !is_solo {
+            return None;
+        }
+        let members = self
+            .session_status
+            .as_ref()
+            .filter(|st| st.session.id == session_id)
+            .map(|st| st.members.as_slice())
+            .or_else(|| {
+                self.cached_session_members
+                    .get(session_id)
+                    .map(Vec::as_slice)
+            });
+        Some(select_solo_lead_member_name(members.unwrap_or(&[])))
+    }
+
     fn tab_snapshot_path(&self, session_id: &str, tab_index: usize) -> PathBuf {
         let safe_sid: String = session_id
             .chars()
@@ -16925,4 +17200,128 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn test_session_id_resolution_helpers() {
+        let mut lead = Member::default();
+        lead.name = "agy".into();
+        lead.role = "coordinator".into();
+        lead.native_session_id = "  conv-uuid-1234  ".into();
+
+        let mut worker = Member::default();
+        worker.name = "builder".into();
+        worker.role = "worker".into();
+        worker.native_session_id = "   ".into();
+
+        let members = vec![worker.clone(), lead.clone()];
+        assert_eq!(
+            find_member_native_session_id_in_slice(&members, "agy"),
+            Some("conv-uuid-1234".to_string())
+        );
+        assert_eq!(
+            find_member_native_session_id_in_slice(&members, "builder"),
+            None
+        );
+        assert_eq!(select_solo_lead_member_name(&members), "agy");
+        assert_eq!(select_solo_lead_member_name(&[]), "coord");
+
+        let saved_tabs = vec![
+            SavedTabDescriptor::Agent {
+                member_name: "builder".into(),
+                was_live: true,
+                native_session_id: Some(" codex-sess-99 ".into()),
+                pty_id: None,
+            },
+            SavedTabDescriptor::Shell {
+                title: "Claude".into(),
+                work_dir: "/repo".into(),
+                agent_driver: Some("claude".into()),
+                native_session_id: Some(" claude-uuid-77 ".into()),
+                pty_id: None,
+            },
+            SavedTabDescriptor::Shell {
+                title: "Empty".into(),
+                work_dir: "/repo".into(),
+                agent_driver: Some("agy".into()),
+                native_session_id: Some("   ".into()),
+                pty_id: None,
+            },
+        ];
+        assert_eq!(
+            find_saved_member_native_session_id(&saved_tabs, "builder"),
+            Some("codex-sess-99".to_string())
+        );
+        assert_eq!(
+            find_saved_member_native_session_id(&saved_tabs, "scout"),
+            None
+        );
+        assert_eq!(
+            find_saved_mounted_agent_native_session_id(&saved_tabs, 1),
+            Some("claude-uuid-77".to_string())
+        );
+        assert_eq!(
+            find_saved_mounted_agent_native_session_id(&saved_tabs, 2),
+            None
+        );
+        assert_eq!(
+            find_saved_mounted_agent_native_session_id(&saved_tabs, 99),
+            None
+        );
+    }
+}
+
+pub(crate) fn find_member_native_session_id_in_slice(
+    members: &[Member],
+    member_name: &str,
+) -> Option<String> {
+    members
+        .iter()
+        .find(|m| m.name == member_name)
+        .map(|m| m.native_session_id.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+pub(crate) fn find_saved_member_native_session_id(
+    tabs: &[SavedTabDescriptor],
+    member_name: &str,
+) -> Option<String> {
+    tabs.iter().find_map(|desc| match desc {
+        SavedTabDescriptor::Agent {
+            member_name: m,
+            native_session_id: Some(nid),
+            ..
+        } if m == member_name => {
+            let trimmed = nid.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        _ => None,
+    })
+}
+
+pub(crate) fn find_saved_mounted_agent_native_session_id(
+    tabs: &[SavedTabDescriptor],
+    saved_idx: usize,
+) -> Option<String> {
+    match tabs.get(saved_idx) {
+        Some(SavedTabDescriptor::Shell {
+            native_session_id: Some(nid),
+            ..
+        }) => {
+            let trimmed = nid.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn select_solo_lead_member_name(members: &[Member]) -> String {
+    members
+        .iter()
+        .find(|m| m.is_coord())
+        .or_else(|| members.iter().find(|m| !m.is_retired() && !m.is_ephemeral()))
+        .or_else(|| members.iter().find(|m| !m.is_retired()))
+        .or_else(|| members.first())
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| "coord".to_string())
 }
