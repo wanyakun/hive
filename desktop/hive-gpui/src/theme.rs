@@ -807,6 +807,8 @@ pub struct DesktopPrefs {
     pub enable_os_notifications: bool,
     #[serde(default = "default_true")]
     pub enable_notification_sound: bool,
+    #[serde(default = "default_true")]
+    pub suppress_notifications_when_focused: bool,
     #[serde(default)]
     pub markdown_content_width: MarkdownContentWidth,
     #[serde(default = "default_true")]
@@ -923,6 +925,7 @@ impl Default for DesktopPrefs {
             pinned_tabs: Vec::new(),
             enable_os_notifications: true,
             enable_notification_sound: true,
+            suppress_notifications_when_focused: true,
             markdown_content_width: MarkdownContentWidth::Fluid,
             editor_word_wrap: true,
         }

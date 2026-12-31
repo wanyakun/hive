@@ -1343,6 +1343,7 @@ pub struct WorkspaceApp {
     pub last_seen_pty_turn_seq: HashMap<u64, u64>,
     pub last_seen_pty_attention_seq: HashMap<u64, u64>,
     pub last_turn_notified_member_ts: HashMap<(String, String), i64>,
+    pub last_os_notification_ts: HashMap<(String, String, bool), i64>,
     pub unread_tab_ids: HashSet<u64>,
     pub unread_members: HashSet<(String, String)>,
     pub shared_live_ptys: HashMap<String, SharedPtyRegistryEntry>,
@@ -1834,6 +1835,7 @@ impl WorkspaceApp {
             last_seen_pty_turn_seq: HashMap::new(),
             last_seen_pty_attention_seq: HashMap::new(),
             last_turn_notified_member_ts: HashMap::new(),
+            last_os_notification_ts: HashMap::new(),
             unread_tab_ids: HashSet::new(),
             unread_members: HashSet::new(),
             shared_live_ptys: HashMap::new(),
@@ -2426,7 +2428,14 @@ impl WorkspaceApp {
                         }
                         added_any = true;
                     }
-                    if self.prefs.enable_os_notifications {
+                    if self.should_deliver_os_agent_notification(
+                        &sid,
+                        None,
+                        Some(&m.name),
+                        false,
+                        now_ts,
+                        None,
+                    ) {
                         let agent_label = self.resolve_member_agent_session_label(&sid, &m.name);
                         let notif_title = format_agent_notification_title(
                             &project_name,
@@ -2479,7 +2488,14 @@ impl WorkspaceApp {
                         }
                         added_any = true;
                     }
-                    if self.prefs.enable_os_notifications {
+                    if self.should_deliver_os_agent_notification(
+                        &sid,
+                        None,
+                        Some(&m.name),
+                        true,
+                        now_ts,
+                        None,
+                    ) {
                         let agent_label = self.resolve_member_agent_session_label(&sid, &m.name);
                         let notif_title = format_agent_notification_title(
                             &project_name,
@@ -2731,7 +2747,14 @@ impl WorkspaceApp {
                 if !is_viewing {
                     self.unread_members.insert((sid.clone(), m.name.clone()));
                 }
-                if self.prefs.enable_os_notifications {
+                if self.should_deliver_os_agent_notification(
+                    &sid,
+                    None,
+                    Some(&m.name),
+                    false,
+                    now_ts,
+                    Some(cx),
+                ) {
                     let agent_label = self.resolve_member_agent_session_label(&sid, &m.name);
                     let notif_title = format_agent_notification_title(
                         &project_name,
@@ -2788,7 +2811,14 @@ impl WorkspaceApp {
                 if !is_viewing {
                     self.unread_members.insert((sid.clone(), m.name.clone()));
                 }
-                if self.prefs.enable_os_notifications {
+                if self.should_deliver_os_agent_notification(
+                    &sid,
+                    None,
+                    Some(&m.name),
+                    true,
+                    now_ts,
+                    Some(cx),
+                ) {
                     let agent_label = self.resolve_member_agent_session_label(&sid, &m.name);
                     let notif_title = format_agent_notification_title(
                         &project_name,
@@ -2807,6 +2837,8 @@ impl WorkspaceApp {
         }
 
         // 2. Detect natural completion of local interactive AgentCli PTY tabs
+        let mut exited_pty_notices: Vec<(String, u64, String, String, String, String, String)> =
+            Vec::new();
         for (tab_sid, set) in &self.session_tabs {
             for tab in &set.tabs {
                 if let TabKind::AgentCli {
@@ -2861,32 +2893,54 @@ impl WorkspaceApp {
                             &self.read_activity_ids,
                             item,
                         );
-                        if self.prefs.enable_os_notifications {
-                            let notif_title = format_agent_notification_title(
-                                &tab_project_name,
-                                &tab_sname,
-                                &agent_label,
-                                "已完成",
-                            );
-                            send_macos_notification(
-                                &notif_title,
-                                "",
-                                &summary,
-                                self.prefs.enable_notification_sound,
-                            );
-                        }
+                        exited_pty_notices.push((
+                            tab_sid.clone(),
+                            tab.id,
+                            member_name.clone(),
+                            tab_project_name,
+                            tab_sname,
+                            agent_label,
+                            summary,
+                        ));
                     }
                 }
+            }
+        }
+        for (tab_sid, tab_id, member_name, tab_project_name, tab_sname, agent_label, summary) in
+            exited_pty_notices
+        {
+            if self.should_deliver_os_agent_notification(
+                &tab_sid,
+                Some(tab_id),
+                Some(&member_name),
+                false,
+                now_ts,
+                Some(cx),
+            ) {
+                let notif_title = format_agent_notification_title(
+                    &tab_project_name,
+                    &tab_sname,
+                    &agent_label,
+                    "已完成",
+                );
+                send_macos_notification(
+                    &notif_title,
+                    "",
+                    &summary,
+                    self.prefs.enable_notification_sound,
+                );
             }
         }
 
         // 3. Detect newly arrived board posts for this session
         let prev_seq = self.last_notified_post_seq.get(&sid).copied().unwrap_or(0);
         let mut max_seen = prev_seq;
-        for post in &self.board_posts {
-            if post.seq <= prev_seq {
+        let posts_len = self.board_posts.len();
+        for idx in 0..posts_len {
+            if self.board_posts[idx].seq <= prev_seq {
                 continue;
             }
+            let post = self.board_posts[idx].clone();
             max_seen = max_seen.max(post.seq);
             if post.author.eq_ignore_ascii_case("human") {
                 continue;
@@ -2941,11 +2995,18 @@ impl WorkspaceApp {
                 item,
             );
             if !post.silent
-                && self.prefs.enable_os_notifications
                 && !notified_members_this_tick.contains(&post.author)
                 && matches!(
                     cat,
                     ActivityCategory::NeedsAttention | ActivityCategory::SessionCompleted
+                )
+                && self.should_deliver_os_agent_notification(
+                    &sid,
+                    None,
+                    Some(&post.author),
+                    cat == ActivityCategory::NeedsAttention,
+                    now_ts,
+                    Some(cx),
                 )
             {
                 let status_suffix = if cat == ActivityCategory::NeedsAttention {
@@ -3030,6 +3091,120 @@ impl WorkspaceApp {
             .and_then(|i| set.tabs.get(i))
             .is_some_and(|t| t.id == tab_id);
         in_primary || in_secondary
+    }
+
+    fn is_member_currently_visible_in_foreground(&self, session_id: &str, member_name: &str) -> bool {
+        if !self.window_is_active || self.settings_open || self.active_session_id != session_id {
+            return false;
+        }
+        if let Some(set) = self.session_tabs.get(session_id) {
+            let visible_matches = |idx_opt: Option<usize>| -> bool {
+                idx_opt
+                    .and_then(|i| set.tabs.get(i))
+                    .is_some_and(|t| {
+                        matches!(&t.kind, TabKind::AgentCli { member_name: m, .. } if m == member_name)
+                    })
+            };
+            if visible_matches(set.resolved_primary_index())
+                || visible_matches(set.resolved_split_right_index())
+            {
+                return true;
+            }
+        }
+        !self.plan_focused && self.active_member_name == member_name
+    }
+
+    fn is_target_terminal_composing_input(
+        &self,
+        session_id: &str,
+        tab_id: Option<u64>,
+        member_name: Option<&str>,
+        cx: &Context<Self>,
+    ) -> bool {
+        let Some(set) = self.session_tabs.get(session_id) else {
+            return false;
+        };
+        for tab in &set.tabs {
+            let matched = tab_id.is_some_and(|tid| tab.id == tid)
+                || member_name.is_some_and(|mname| {
+                    matches!(&tab.kind, TabKind::AgentCli { member_name: m, .. } if m == mname)
+                });
+            if !matched {
+                continue;
+            }
+            let tv_opt = match &tab.kind {
+                TabKind::AgentCli {
+                    terminal: Some(tv), ..
+                } => Some(tv),
+                TabKind::Shell {
+                    terminal: tv,
+                    agent_driver: Some(_),
+                    ..
+                } => Some(tv),
+                _ => None,
+            };
+            if let Some(tv) = tv_opt {
+                if tv.read(cx).session().is_composing_input() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Unified Orca-aligned macOS OS notification gate:
+    /// 1. Honors global `enable_os_notifications`;
+    /// 2. Suppresses desktop banners & sound when `suppress_notifications_when_focused` is enabled
+    ///    and the user is actively viewing that exact foreground tab/member (`suppressWhenFocused`);
+    /// 3. Suppresses completion notifications while the user is actively composing input in that terminal;
+    /// 4. Enforces an 8-second per-target cooldown covering both named members and standalone agent tabs.
+    fn should_deliver_os_agent_notification(
+        &mut self,
+        session_id: &str,
+        tab_id: Option<u64>,
+        member_name: Option<&str>,
+        is_attention: bool,
+        now_ts: i64,
+        cx: Option<&Context<Self>>,
+    ) -> bool {
+        if !self.prefs.enable_os_notifications {
+            return false;
+        }
+        if self.prefs.suppress_notifications_when_focused {
+            let focused_visible = match (tab_id, member_name) {
+                (Some(tid), _) => self.is_tab_currently_visible_in_foreground(session_id, tid),
+                (None, Some(mname)) => {
+                    self.is_member_currently_visible_in_foreground(session_id, mname)
+                }
+                (None, None) => false,
+            };
+            if focused_visible {
+                return false;
+            }
+        }
+        if !is_attention {
+            if let Some(cx_ref) = cx {
+                if self.is_target_terminal_composing_input(session_id, tab_id, member_name, cx_ref)
+                {
+                    return false;
+                }
+            }
+        }
+        let target_key = if let Some(mname) = member_name.filter(|m| !m.trim().is_empty()) {
+            format!("member:{mname}")
+        } else if let Some(tid) = tab_id {
+            format!("tab:{tid}")
+        } else {
+            "session".to_string()
+        };
+        let cooldown_key = (session_id.to_string(), target_key, is_attention);
+        if let Some(&prev_ts) = self.last_os_notification_ts.get(&cooldown_key) {
+            if now_ts.saturating_sub(prev_ts) < 8 {
+                return false;
+            }
+        }
+        self.last_os_notification_ts.insert(cooldown_key, now_ts);
+        true
     }
 
     /// Evaluates every live interactive Agent CLI tab (`AgentCli` and mounted standalone Agent tabs)
@@ -3270,7 +3445,14 @@ impl WorkspaceApp {
                 }
             }
 
-            if self.prefs.enable_os_notifications {
+            if self.should_deliver_os_agent_notification(
+                &n.session_id,
+                Some(n.tab_id),
+                n.member_name.as_deref(),
+                n.is_attention,
+                now_ts,
+                Some(cx),
+            ) {
                 let status_suffix = if n.is_attention {
                     "等待确认"
                 } else {

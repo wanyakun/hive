@@ -1419,6 +1419,7 @@ impl WorkspaceApp {
         let global_perm = self.prefs.global_agent_permission.clone();
         let enable_os_notif = self.prefs.enable_os_notifications;
         let enable_notif_sound = self.prefs.enable_notification_sound;
+        let suppress_focused_notif = self.prefs.suppress_notifications_when_focused;
         let expanded_agent = self.expanded_agent_setting.clone();
         let show_uninstalled = self.show_uninstalled_agents;
 
@@ -2323,6 +2324,50 @@ impl WorkspaceApp {
                                             "提示音: 开"
                                         } else {
                                             "提示音: 静音"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("set-toggle-notif-suppress-focused")
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(5.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .tooltip(ui_tooltip(
+                                            "焦点面板免打扰（对齐 Orca suppressWhenFocused）",
+                                            "窗口处于前台且正在查看该智能体终端面板时，自动抑制冗余系统横幅与提示音",
+                                            p,
+                                        ))
+                                        .bg(if suppress_focused_notif {
+                                            p.accent_bg
+                                        } else {
+                                            p.bg_canvas
+                                        })
+                                        .border_1()
+                                        .border_color(if suppress_focused_notif {
+                                            p.accent
+                                        } else {
+                                            p.border
+                                        })
+                                        .text_size(crate::theme::ui_px(11.0))
+                                        .text_color(if suppress_focused_notif {
+                                            p.accent
+                                        } else {
+                                            p.text_muted
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|app, _, _, cx| {
+                                                app.prefs.suppress_notifications_when_focused =
+                                                    !app.prefs.suppress_notifications_when_focused;
+                                                app.save_prefs();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(if suppress_focused_notif {
+                                            "焦点面板免打扰: 开"
+                                        } else {
+                                            "焦点面板免打扰: 关"
                                         }),
                                 ),
                         )
