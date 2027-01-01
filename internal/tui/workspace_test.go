@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -817,10 +818,16 @@ func TestWorkspaceTreeAbnormalAndRetiredCollapsibleGroups(t *testing.T) {
 
 func TestWorkingMemberOpenNotBlockedAndCenterShowsLiveEvents(t *testing.T) {
 	t.Setenv("HIVE_HOME", t.TempDir())
-	t.Setenv("TMUX", "")
 	t.Setenv("WEZTERM_PANE", "")
 	t.Setenv("KITTY_WINDOW_ID", "")
-	t.Setenv("TERM_PROGRAM", "ghostty")
+	if runtime.GOOS == "darwin" {
+		t.Setenv("TMUX", "")
+		t.Setenv("TERM_PROGRAM", "ghostty")
+	} else {
+		// Ghostty AppleScript split is macOS-only; use cross-platform tmux backend on Linux/Windows CI.
+		t.Setenv("TMUX", "/tmp/tmux-test,1,0")
+		t.Setenv("TERM_PROGRAM", "")
+	}
 	ApplyTheme("hive-dark")
 
 	repo := t.TempDir()

@@ -36,7 +36,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -80,19 +80,6 @@ jobs:
             esac
           }
 
-          ensure_tag_pushed() {
-            local tag="$1"
-            if git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
-              echo "Using existing tag ${tag}"
-              return
-            fi
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -a "${tag}" -m "Release ${tag}"
-            git push origin "${tag}"
-            echo "Created and pushed new tag ${tag}"
-          }
-
           SHOULD_RELEASE="true"
           TAG=""
 
@@ -111,11 +98,9 @@ jobs:
                 SHOULD_RELEASE="false"
               else
                 TAG="$(bump_semver "${LAST_TAG}" "patch")"
-                ensure_tag_pushed "${TAG}"
               fi
             else
               TAG="v0.1.0"
-              ensure_tag_pushed "${TAG}"
             fi
           else
             # workflow_dispatch (manual on-demand release)
@@ -129,7 +114,6 @@ jobs:
               LAST_TAG="$(latest_semver_tag)"
               TAG="$(bump_semver "${LAST_TAG}" "${INPUT_BUMP:-patch}")"
             fi
-            ensure_tag_pushed "${TAG}"
           fi
 
           VER="${TAG#v}"
@@ -137,7 +121,7 @@ jobs:
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${VER}" >> "${GITHUB_OUTPUT}"
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         if: steps.meta.outputs.should_release == 'true'
         with:
           go-version: "1.23"
@@ -184,7 +168,7 @@ jobs:
           build_windows arm64
           ls -lh dist/cli
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: steps.meta.outputs.should_release == 'true'
         with:
           name: cli-bundles
@@ -196,9 +180,9 @@ jobs:
     needs: build-cli
     if: needs.build-cli.outputs.should_release == 'true'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.build-cli.outputs.tag }}
+          ref: ${{ github.sha }}
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -262,7 +246,7 @@ jobs:
             "dist/desktop/Hive-Desktop-${VER}-macos-arm64.dmg"
           ls -lh dist/desktop
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: desktop-macos-arm64
           path: dist/desktop/*
@@ -274,7 +258,7 @@ jobs:
     if: needs.build-cli.outputs.should_release == 'true'
     steps:
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist/artifacts
 
@@ -296,6 +280,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.build-cli.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: Hive ${{ needs.build-cli.outputs.tag }}
           generate_release_notes: true
           files: dist/release/*

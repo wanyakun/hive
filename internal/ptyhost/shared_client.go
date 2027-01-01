@@ -18,7 +18,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/charmbracelet/x/term"
@@ -98,17 +97,6 @@ func SharedHostSocketPath(hiveHome string) string {
 // SharedRegistryPath returns `<hive_home>/pty-registry.json`.
 func SharedRegistryPath(hiveHome string) string {
 	return filepath.Join(hiveHome, "pty-registry.json")
-}
-
-func isProcessAlive(pid uint32) bool {
-	if pid == 0 {
-		return false
-	}
-	if runtime.GOOS == "windows" {
-		return true
-	}
-	err := syscall.Kill(int(pid), 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 func writeRegistryAtomicLocked(hiveHome string, entries []SharedPtyRegistryEntry) {
@@ -830,7 +818,7 @@ func EnsureSharedHostRunning(hiveHome string) (string, error) {
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureDetachedHostCmd(cmd)
 	if err := cmd.Start(); err != nil {
 		return "", err
 	}
