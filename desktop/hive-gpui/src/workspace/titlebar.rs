@@ -212,9 +212,12 @@ impl WorkspaceApp {
                                     _ => UiIcon::FileCode,
                                 },
                                 TabKind::Diff { .. } => UiIcon::GitBranch,
-                                TabKind::Web { is_pdf, .. } => {
+                                TabKind::Web { url, is_pdf, .. } => {
                                     if *is_pdf {
                                         UiIcon::FileText
+                                    } else if crate::webview_host::media_kind_for_url(url).is_some()
+                                    {
+                                        UiIcon::Play
                                     } else {
                                         UiIcon::Globe
                                     }

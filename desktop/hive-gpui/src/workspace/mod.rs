@@ -8728,9 +8728,12 @@ impl WorkspaceApp {
                     }
                     SavedTabDescriptor::Web { title, url, is_pdf } => {
                         let p = self.palette;
-                        let u = url.clone();
-                        let url_input =
-                            cx.new(|cx| TextField::new("输入网址...", p, cx).with_initial_value(u));
+                        let display_url = crate::webview_host::local_media_path_from_url(&url)
+                            .map(|(path, _, _)| path.to_string_lossy().to_string())
+                            .unwrap_or_else(|| url.clone());
+                        let url_input = cx.new(|cx| {
+                            TextField::new("输入网址...", p, cx).with_initial_value(display_url)
+                        });
                         set.tabs.push(WorkspaceTab {
                             id,
                             title,
@@ -10488,14 +10491,44 @@ impl WorkspaceApp {
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
 
-        // `.pdf` files open cleanly in an on-demand wry Child WebView PDF Tab!
-        if ext == "pdf" {
+        // `.pdf` and audio/video media files open cleanly in an on-demand Child WebView tab!
+        if ext == "pdf" || crate::webview_host::media_kind_for_ext(&ext).is_some() {
+            let is_pdf = ext == "pdf";
             let url = file_path_to_url(&safe_abs);
-            let title = safe_abs
-                .file_name()
-                .map(|s| format!("PDF: {}", s.to_string_lossy()))
-                .unwrap_or_else(|| "PDF 预览".to_string());
-            self.open_web_tab(url, Some(title), true, cx);
+            let key = self.active_tab_key();
+            if let Some(set) = self.session_tabs.get_mut(&key) {
+                if let Some(pos) = set.tabs.iter().position(|t| {
+                    matches!(&t.kind, TabKind::Web { url: u, .. } if u == &url)
+                }) {
+                    let tid = set.tabs[pos].id;
+                    if set.secondary_tab_ids.contains(&tid) || set.split_right_tab_id == Some(tid) {
+                        set.secondary_tab_ids.insert(tid);
+                        set.split_right_tab_id = Some(tid);
+                        set.focused_pane_is_secondary = true;
+                    } else {
+                        set.primary_active_tab_id = Some(tid);
+                        set.focused_pane_is_secondary = false;
+                    }
+                    set.active_index = pos;
+                    set.rebalance_pane_groups();
+                    self.new_tab_target_secondary = false;
+                    self.pending_focus_active_pane = true;
+                    cx.notify();
+                    return;
+                }
+            }
+            let title = if is_pdf {
+                safe_abs
+                    .file_name()
+                    .map(|s| format!("PDF: {}", s.to_string_lossy()))
+                    .unwrap_or_else(|| "PDF 预览".to_string())
+            } else {
+                safe_abs
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "媒体播放".to_string())
+            };
+            self.open_web_tab(url, Some(title), is_pdf, cx);
             return;
         }
 
@@ -10832,8 +10865,10 @@ impl WorkspaceApp {
                 .unwrap_or_else(|| "网页浏览".to_string())
         });
         let p = self.palette;
-        let u_clone = url.clone();
-        let url_input = cx.new(|cx| TextField::new("输入网址...", p, cx).with_initial_value(u_clone));
+        let display_url = crate::webview_host::local_media_path_from_url(&url)
+            .map(|(p, _, _)| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| url.clone());
+        let url_input = cx.new(|cx| TextField::new("输入网址...", p, cx).with_initial_value(display_url));
         let tab_id = self.alloc_tab_id();
 
         cx.subscribe(&url_input, move |this, _, ev: &TextFieldEvent, cx| {
@@ -10854,7 +10889,8 @@ impl WorkspaceApp {
                         }
                     }
                 }
-                this.webview_host.borrow_mut().navigate(&normalized);
+                let is_dark = this.palette.is_dark;
+                this.webview_host.borrow_mut().navigate(&normalized, is_dark);
                 this.save_prefs();
                 cx.notify();
             }

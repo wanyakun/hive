@@ -5246,6 +5246,19 @@ impl WorkspaceApp {
             || self.history_filter_dropdown_open;
         let last_err = host_rc.borrow().last_error().map(|s| s.to_string());
 
+        let media_kind = crate::webview_host::media_kind_for_url(url);
+        let is_local_media = crate::webview_host::local_media_path_from_url(url).is_some();
+        let toolbar_badge: Option<&'static str> = if is_pdf {
+            Some("PDF")
+        } else {
+            match media_kind {
+                Some(crate::webview_host::MediaKind::Video) => Some("视频"),
+                Some(crate::webview_host::MediaKind::Audio) => Some("音频"),
+                None => None,
+            }
+        };
+        let is_dark = p.is_dark;
+
         let toolbar = div()
             .flex()
             .items_center()
@@ -5255,48 +5268,56 @@ impl WorkspaceApp {
             .bg(p.bg_sidebar)
             .border_b_1()
             .border_color(p.border)
-            .child(nav_btn(
-                SharedString::from(format!("web-back-{pane_tag}")),
-                "←",
-                "后退",
-                p,
-                cx.listener(|app, _, _, _| {
-                    app.webview_host.borrow().go_back();
-                }),
-            ))
-            .child(nav_btn(
-                SharedString::from(format!("web-fwd-{pane_tag}")),
-                "→",
-                "前进",
-                p,
-                cx.listener(|app, _, _, _| {
-                    app.webview_host.borrow().go_forward();
-                }),
-            ))
+            .when(!is_local_media, |this| {
+                this.child(nav_btn(
+                    SharedString::from(format!("web-back-{pane_tag}")),
+                    "←",
+                    "后退",
+                    p,
+                    cx.listener(|app, _, _, _| {
+                        app.webview_host.borrow().go_back();
+                    }),
+                ))
+                .child(nav_btn(
+                    SharedString::from(format!("web-fwd-{pane_tag}")),
+                    "→",
+                    "前进",
+                    p,
+                    cx.listener(|app, _, _, _| {
+                        app.webview_host.borrow().go_forward();
+                    }),
+                ))
+            })
             .child(nav_btn(
                 SharedString::from(format!("web-reload-{pane_tag}")),
                 "↻",
-                "刷新网页",
+                if is_local_media { "重新加载" } else { "刷新网页" },
                 p,
                 cx.listener(|app, _, _, _| {
                     app.webview_host.borrow().reload();
                 }),
             ))
-            .child(
-                div()
-                    .px_1p5()
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(p.accent_bg)
-                    .text_color(p.accent)
-                    .text_size(crate::theme::ui_px(10.0))
-                    .child(if is_pdf { "PDF" } else { "wry WebView" }),
-            )
+            .when_some(toolbar_badge, |this, badge| {
+                this.child(
+                    div()
+                        .px_1p5()
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(p.accent_bg)
+                        .text_color(p.accent)
+                        .text_size(crate::theme::ui_px(10.0))
+                        .child(badge),
+                )
+            })
             .child(div().flex_1().min_w_0().child(url_input))
             .child(nav_btn(
                 SharedString::from(format!("web-ext-{pane_tag}")),
                 "↗ 外部打开",
-                "使用系统默认浏览器打开当前链接",
+                if is_local_media {
+                    "使用系统默认播放器打开"
+                } else {
+                    "使用系统默认浏览器打开当前链接"
+                },
                 p,
                 cx.listener(move |_, _, _, _| {
                     open_external_url(&url_ext);
@@ -5314,6 +5335,7 @@ impl WorkspaceApp {
                         has_any_web,
                         Some(&url_sync),
                         overlay_active,
+                        is_dark,
                         Some(bounds),
                     );
                 }

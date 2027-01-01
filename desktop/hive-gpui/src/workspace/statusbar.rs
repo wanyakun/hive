@@ -71,11 +71,15 @@ impl WorkspaceApp {
             }) => "Shell".to_string(),
             Some(TabKind::FilePreview { rel_path, .. }) => format!("File · {rel_path}"),
             Some(TabKind::Diff { rel_path, .. }) => format!("Diff · {rel_path}"),
-            Some(TabKind::Web { is_pdf, .. }) => {
+            Some(TabKind::Web { url, is_pdf, .. }) => {
                 if *is_pdf {
                     "PDF".to_string()
                 } else {
-                    "Web".to_string()
+                    match crate::webview_host::media_kind_for_url(url) {
+                        Some(crate::webview_host::MediaKind::Video) => "Video".to_string(),
+                        Some(crate::webview_host::MediaKind::Audio) => "Audio".to_string(),
+                        None => "Web".to_string(),
+                    }
                 }
             }
             None => self
