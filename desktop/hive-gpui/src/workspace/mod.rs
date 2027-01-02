@@ -7751,6 +7751,10 @@ impl WorkspaceApp {
             .find(|b| b.native_session_id.trim() == entry.session_id.trim())
             .cloned();
 
+        let mut locked_binding_session: Option<String> = None;
+        let mut locked_binding_dir: Option<String> = None;
+        let mut locked_binding_tab_uid: Option<String> = None;
+
         if let Some(ref b) = global_binding {
             if b.owner_kind == "member"
                 && !b.hive_session_id.trim().is_empty()
@@ -7781,7 +7785,6 @@ impl WorkspaceApp {
             }
             if b.owner_kind == "standalone_tab"
                 && !b.hive_session_id.trim().is_empty()
-                && b.hive_session_id != self.active_session_id
                 && self.sessions.iter().any(|s| s.id == b.hive_session_id)
             {
                 let target_sid = b.hive_session_id.clone();
@@ -7791,7 +7794,21 @@ impl WorkspaceApp {
                     .find(|s| s.id == target_sid)
                     .map(|s| s.name.clone())
                     .unwrap_or_else(|| target_sid.clone());
-                self.select_session(target_sid.clone(), cx);
+                locked_binding_session = Some(target_sid.clone());
+                let auth_dir = if !b.work_dir.trim().is_empty() {
+                    b.work_dir.trim().to_string()
+                } else {
+                    b.repo_root.trim().to_string()
+                };
+                if !auth_dir.is_empty() {
+                    locked_binding_dir = Some(auth_dir);
+                }
+                if !b.owner_id.trim().is_empty() {
+                    locked_binding_tab_uid = Some(b.owner_id.trim().to_string());
+                }
+                if target_sid != self.active_session_id {
+                    self.select_session(target_sid.clone(), cx);
+                }
                 if let Some(pos) = self.session_tabs.get(&target_sid).and_then(|set| {
                     set.tabs.iter().position(|t| match &t.kind {
                         TabKind::Shell {
@@ -7829,8 +7846,10 @@ impl WorkspaceApp {
             }
         }
 
-        // Level 2: Align active Hive Session with the history entry's project folder if one exists
-        if !entry.workspace.trim().is_empty() {
+        // Level 2: Align active Hive Session with the history entry's project folder ONLY when no
+        // authoritative SQLite `agent_session_bindings` session lock is present (prevents stale
+        // first-turn `history.jsonl` workspace from pulling a migrated chat back to the old project).
+        if locked_binding_session.is_none() && !entry.workspace.trim().is_empty() {
             let cur_repo = self
                 .active_session()
                 .map(|s| s.repo_root.clone())
@@ -7860,8 +7879,13 @@ impl WorkspaceApp {
             self.ensure_target_hive_session_for_agent(None, cx);
         }
 
-        let target_dir = if !entry.workspace.trim().is_empty() && Path::new(&entry.workspace).is_dir()
-        {
+        let target_dir = if let Some(ref bdir) = locked_binding_dir {
+            if Path::new(bdir).is_dir() {
+                bdir.clone()
+            } else {
+                self.current_work_dir()
+            }
+        } else if !entry.workspace.trim().is_empty() && Path::new(&entry.workspace).is_dir() {
             entry.workspace.clone()
         } else {
             self.current_work_dir()
@@ -8004,7 +8028,12 @@ impl WorkspaceApp {
                         .or_default()
                         .insert(entry.session_id.clone());
                     if let Some(tid) = bound_tab_id {
-                        let tab_uid = self.ensure_tab_uid(tid);
+                        let tab_uid = if let Some(existing_uid) = locked_binding_tab_uid {
+                            self.tab_uids.insert(tid, existing_uid.clone());
+                            existing_uid
+                        } else {
+                            self.ensure_tab_uid(tid)
+                        };
                         let daemon = self.daemon.clone();
                         let drv = entry.driver.clone();
                         let nid = entry.session_id.clone();
@@ -8964,6 +8993,25 @@ impl WorkspaceApp {
                         pty_id,
                         tab_uid,
                     } => {
+                        // Self-heal stale ui-prefs.json: if SQLite `agent_session_bindings`
+                        // authoritatively assigns this native conversation to a DIFFERENT active
+                        // Hive Session, skip restoring it here so cross-project leaks auto-clean.
+                        if let Some(nid) = native_session_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let owned_elsewhere = self.global_agent_bindings.iter().any(|b| {
+                                b.native_session_id.trim() == nid
+                                    && !b.hive_session_id.trim().is_empty()
+                                    && b.hive_session_id != sid
+                                    && self.sessions.iter().any(|s| s.id == b.hive_session_id)
+                            });
+                            if owned_elsewhere {
+                                needs_persist_after_restore = true;
+                                continue;
+                            }
+                        }
                         if let Some(uid) = tab_uid
                             .as_deref()
                             .map(str::trim)

@@ -542,6 +542,17 @@ pub fn apply_global_bindings_to_history(
             if !b.repo_root.trim().is_empty() {
                 e.binding_repo_root = Some(b.repo_root.clone());
             }
+            // Authoritative SQLite binding overrides stale first-turn workspace recorded in CLI history.jsonl
+            // so migrated conversations appear under their true Hive Project and Session.
+            let auth_dir = if !b.work_dir.trim().is_empty() {
+                b.work_dir.trim()
+            } else {
+                b.repo_root.trim()
+            };
+            if !auth_dir.is_empty() {
+                e.workspace = auth_dir.to_string();
+                e.project_name = extract_project_name(auth_dir);
+            }
         }
     }
 }
