@@ -148,10 +148,10 @@ impl Default for HiveConfigForm {
         Self {
             driver: "agy".to_string(),
             model: String::new(),
-            max_turn_footprint_mb: 6144,
-            max_total_turns_footprint_mb: 10240,
-            max_system_swap_mb: 12288,
-            min_free_disk_gb: 8,
+            max_turn_footprint_mb: 0,
+            max_total_turns_footprint_mb: 0,
+            max_system_swap_mb: 0,
+            min_free_disk_gb: 0,
             idle_terminal_sleep_mins: 0,
         }
     }
@@ -2478,17 +2478,25 @@ impl WorkspaceApp {
             .child(
                 settings_card(
                     "宿主兜底资源熔断阈值（[limits]）",
-                    "保护本机不被无头 Agent 子孙进程拖入 Swap 风暴或写满系统盘。",
+                    "默认全为 0（不限 / 已关闭）；低内存环境可按需调高阈值以防无头子进程占满内存或系统盘。",
                     p,
                 )
                 .child(threshold_row(
                     "thr-turn-fp",
                     "单 Turn 物理足迹上限 (max_turn_footprint_mb)",
-                    format!("{} MiB ({:.1} GiB)", form.max_turn_footprint_mb, form.max_turn_footprint_mb as f32 / 1024.0),
+                    if form.max_turn_footprint_mb == 0 {
+                        "不限 (0 / 已关闭)".to_string()
+                    } else {
+                        format!(
+                            "{} MiB ({:.1} GiB)",
+                            form.max_turn_footprint_mb,
+                            form.max_turn_footprint_mb as f32 / 1024.0
+                        )
+                    },
                     p,
                     cx.listener(|_, _, _, cx| {
                         let v = &mut cx.default_global::<SettingsLocalState>().form.max_turn_footprint_mb;
-                        *v = v.saturating_sub(1024).max(1024);
+                        *v = v.saturating_sub(1024);
                         cx.notify();
                     }),
                     cx.listener(|_, _, _, cx| {
@@ -2500,15 +2508,19 @@ impl WorkspaceApp {
                 .child(threshold_row(
                     "thr-total-fp",
                     "全机并发 Turn 汇总上限 (max_total_turns_footprint_mb)",
-                    format!(
-                        "{} MiB ({:.1} GiB)",
-                        form.max_total_turns_footprint_mb,
-                        form.max_total_turns_footprint_mb as f32 / 1024.0
-                    ),
+                    if form.max_total_turns_footprint_mb == 0 {
+                        "不限 (0 / 已关闭)".to_string()
+                    } else {
+                        format!(
+                            "{} MiB ({:.1} GiB)",
+                            form.max_total_turns_footprint_mb,
+                            form.max_total_turns_footprint_mb as f32 / 1024.0
+                        )
+                    },
                     p,
                     cx.listener(|_, _, _, cx| {
                         let v = &mut cx.default_global::<SettingsLocalState>().form.max_total_turns_footprint_mb;
-                        *v = v.saturating_sub(1024).max(2048);
+                        *v = v.saturating_sub(1024);
                         cx.notify();
                     }),
                     cx.listener(|_, _, _, cx| {
@@ -2520,15 +2532,19 @@ impl WorkspaceApp {
                 .child(threshold_row(
                     "thr-swap",
                     "全机 Swap 压力熔断阈值 (max_system_swap_mb)",
-                    format!(
-                        "{} MiB ({:.1} GiB)",
-                        form.max_system_swap_mb,
-                        form.max_system_swap_mb as f32 / 1024.0
-                    ),
+                    if form.max_system_swap_mb == 0 {
+                        "不限 (0 / 已关闭)".to_string()
+                    } else {
+                        format!(
+                            "{} MiB ({:.1} GiB)",
+                            form.max_system_swap_mb,
+                            form.max_system_swap_mb as f32 / 1024.0
+                        )
+                    },
                     p,
                     cx.listener(|_, _, _, cx| {
                         let v = &mut cx.default_global::<SettingsLocalState>().form.max_system_swap_mb;
-                        *v = v.saturating_sub(1024).max(2048);
+                        *v = v.saturating_sub(1024);
                         cx.notify();
                     }),
                     cx.listener(|_, _, _, cx| {
@@ -2540,11 +2556,15 @@ impl WorkspaceApp {
                 .child(threshold_row(
                     "thr-disk",
                     "系统盘最低安全余量 (min_free_disk_gb)",
-                    format!("{} GiB", form.min_free_disk_gb),
+                    if form.min_free_disk_gb == 0 {
+                        "不限 (0 / 已关闭)".to_string()
+                    } else {
+                        format!("{} GiB", form.min_free_disk_gb)
+                    },
                     p,
                     cx.listener(|_, _, _, cx| {
                         let v = &mut cx.default_global::<SettingsLocalState>().form.min_free_disk_gb;
-                        *v = v.saturating_sub(2).max(2);
+                        *v = v.saturating_sub(2);
                         cx.notify();
                     }),
                     cx.listener(|_, _, _, cx| {
@@ -3764,9 +3784,9 @@ protected_paths = ["src", "tests"]
         assert_eq!(parsed.model, "gpt-5.4");
         assert_eq!(parsed.max_turn_footprint_mb, 4096);
         assert_eq!(parsed.min_free_disk_gb, 10);
-        // Unspecified fields keep safe defaults
-        assert_eq!(parsed.max_total_turns_footprint_mb, 10240);
-        assert_eq!(parsed.max_system_swap_mb, 12288);
+        // Unspecified fields default to 0 (disabled / unlimited)
+        assert_eq!(parsed.max_total_turns_footprint_mb, 0);
+        assert_eq!(parsed.max_system_swap_mb, 0);
 
         let mut updated_form = parsed;
         updated_form.driver = "agy".into();

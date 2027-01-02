@@ -14,10 +14,10 @@ func TestLimitsDefaultsLegacyAliasAndSaveRoundTrip(t *testing.T) {
 	cfg := DefaultConfig()
 	if cfg.Limits.MaxTotalMembers != 0 ||
 		cfg.Limits.MaxConcurrentTurns != 0 ||
-		cfg.Limits.MaxTurnFootprintMB != 6144 ||
-		cfg.Limits.MaxTotalTurnsFootprintMB != 10240 ||
-		cfg.Limits.MaxSystemSwapMB != 12288 ||
-		cfg.Limits.MinFreeDiskGB != 8 ||
+		cfg.Limits.MaxTurnFootprintMB != 0 ||
+		cfg.Limits.MaxTotalTurnsFootprintMB != 0 ||
+		cfg.Limits.MaxSystemSwapMB != 0 ||
+		cfg.Limits.MinFreeDiskGB != 0 ||
 		cfg.Limits.IdleTerminalSleepMins != 30 {
 		t.Fatalf("unexpected default limits: %+v", cfg.Limits)
 	}

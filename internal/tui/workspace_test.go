@@ -1067,16 +1067,16 @@ func TestM4TerminalStatusBarSettingsModalAndPersistence(t *testing.T) {
 
 	// Switch theme right once -> hive-light
 	m.Update(tea.KeyMsg{Type: tea.KeyRight})
-	// Row 1 (MaxTurnFootprintMB): decrease 512 -> 5632
-	m.Update(tea.KeyMsg{Type: tea.KeyDown})
-	m.Update(tea.KeyMsg{Type: tea.KeyLeft})
-	// Row 2 (MaxTotalTurnsFootprintMB): increase 512 -> 10752
+	// Row 1 (MaxTurnFootprintMB, default 0): increase 512 -> 512
 	m.Update(tea.KeyMsg{Type: tea.KeyDown})
 	m.Update(tea.KeyMsg{Type: tea.KeyRight})
-	// Row 3 (MaxSystemSwapMB): decrease 1024 -> 11264
+	// Row 2 (MaxTotalTurnsFootprintMB, default 0): increase 512 -> 512
 	m.Update(tea.KeyMsg{Type: tea.KeyDown})
-	m.Update(tea.KeyMsg{Type: tea.KeyLeft})
-	// Row 4 (MinFreeDiskGB): increase 1 -> 9
+	m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	// Row 3 (MaxSystemSwapMB, default 0): increase 1024 -> 1024
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	// Row 4 (MinFreeDiskGB, default 0): increase 1 -> 1
 	m.Update(tea.KeyMsg{Type: tea.KeyDown})
 	m.Update(tea.KeyMsg{Type: tea.KeyRight})
 	// Row 5 (IdleTerminalSleepMins): decrease 5 -> 25
@@ -1104,10 +1104,10 @@ func TestM4TerminalStatusBarSettingsModalAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadRepoConfig after settings save: %v", err)
 	}
-	if reloadedCfg.Limits.MaxTurnFootprintMB != 5632 ||
-		reloadedCfg.Limits.MaxTotalTurnsFootprintMB != 10752 ||
-		reloadedCfg.Limits.MaxSystemSwapMB != 11264 ||
-		reloadedCfg.Limits.MinFreeDiskGB != 9 ||
+	if reloadedCfg.Limits.MaxTurnFootprintMB != 512 ||
+		reloadedCfg.Limits.MaxTotalTurnsFootprintMB != 512 ||
+		reloadedCfg.Limits.MaxSystemSwapMB != 1024 ||
+		reloadedCfg.Limits.MinFreeDiskGB != 1 ||
 		reloadedCfg.Limits.IdleTerminalSleepMins != 25 {
 		t.Fatalf("unexpected persisted limits: %+v", reloadedCfg.Limits)
 	}

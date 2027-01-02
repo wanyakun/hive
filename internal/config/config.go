@@ -203,12 +203,12 @@ func DefaultConfig() *Config {
 			TurnTimeoutMins:          45,
 			DefaultDynamicTTL:        "2h",
 			StallAlertMins:           10,
-			MaxTurnFootprintMB:       6144,  // 6 GiB 单 Turn 后代树物理足迹熔断上限
-			MaxTurnRSSMB:             6144,  // 兼容旧字段镜像
-			MaxTotalTurnsFootprintMB: 10240, // 10 GiB 全机活跃无头 Turn 汇总物理足迹上限
-			MaxSystemSwapMB:          12288, // 12 GiB 全机 Swap 压力熔断上限
-			MinFreeDiskGB:            8,     // 8 GiB 系统盘最低安全余量
-			IdleTerminalSleepMins:    30,    // 30 分钟空闲交互终端自动休眠
+			MaxTurnFootprintMB:       0,  // 0 = 默认关闭，按需配置单 Turn 后代树物理足迹上限（MiB）
+			MaxTurnRSSMB:             0,  // 兼容旧字段镜像
+			MaxTotalTurnsFootprintMB: 0,  // 0 = 默认关闭，按需配置全机活跃无头 Turn 汇总物理足迹上限（MiB）
+			MaxSystemSwapMB:          0,  // 0 = 默认关闭，按需配置全机 Swap 压力熔断上限（MiB）
+			MinFreeDiskGB:            0,  // 0 = 默认关闭，按需配置系统盘最低安全余量（GiB）
+			IdleTerminalSleepMins:    30, // 30 分钟空闲交互终端自动休眠
 		},
 		Gates: GatesConfig{
 			EnforceLockHandoff:     true,
@@ -988,10 +988,10 @@ max_concurrent_turns = 0               # 单个 Hive Session 最大同时 workin
 turn_timeout_mins = 45                 # 单轮无头 Turn 超时熔断时间
 default_dynamic_ttl = "2h"             # @coord 动态 spawn Worker 的默认回收 TTL
 stall_alert_mins = 10                  # L0 看门狗：未响应 @mention 超过该时长告警 @coord
-max_turn_footprint_mb = 6144           # L0 单 Turn 熔断：单轮后代树物理内存足迹上限（默认 6 GiB，兼容旧字段 max_turn_rss_mb）
-max_total_turns_footprint_mb = 10240   # L0 全局汇总熔断：全机活跃无头 Turn 汇总物理足迹上限（默认 10 GiB）
-max_system_swap_mb = 12288             # L0 Swap 压力熔断：全机 Swap 用量上限（默认 12 GiB）
-min_free_disk_gb = 8                   # L0 磁盘防 Swap 熔断：系统盘最低剩余空间（默认 8 GiB）
+max_turn_footprint_mb = 0              # L0 单 Turn 熔断：单轮后代树物理内存足迹上限（0=默认关闭，按需开启）
+max_total_turns_footprint_mb = 0       # L0 全局汇总熔断：全机活跃无头 Turn 汇总物理足迹上限（0=默认关闭，按需开启）
+max_system_swap_mb = 0                 # L0 Swap 压力熔断：全机 Swap 用量上限（0=默认关闭，按需开启）
+min_free_disk_gb = 0                   # L0 磁盘防 Swap 熔断：系统盘最低剩余空间（0=默认关闭，按需开启）
 idle_terminal_sleep_mins = 30          # 交互终端空闲自动休眠时长（默认 30 分钟，0=关闭）
 
 [gates]

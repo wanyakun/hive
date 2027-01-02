@@ -733,3 +733,52 @@ func TestConcurrentSpawnWaitReturnsDeliverablesInParallel(t *testing.T) {
 	_ = inW.Close()
 	<-done
 }
+
+func TestInitializeIncludesSilentCoordinatorInstructions(t *testing.T) {
+	t.Setenv("HIVE_COORDINATOR_INSTRUCTIONS", "SILENT_COORD_ROLE_RULES_V1")
+
+	srv := New(nil, Options{LockedSessionID: "hs_silent_1", LockedAgent: "coord"})
+	resp := srv.handleRequest(context.Background(), rpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`1`),
+		Method:  "initialize",
+		Params:  json.RawMessage(`{"protocolVersion":"2024-11-05"}`),
+	})
+	res, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map result, got %T", resp.Result)
+	}
+	if got, _ := res["instructions"].(string); got != "SILENT_COORD_ROLE_RULES_V1" {
+		t.Fatalf("expected initialize instructions to equal env override, got %q", got)
+	}
+
+	// Fallback synthesis when explicit instructions env is unset for team @coord
+	t.Setenv("HIVE_COORDINATOR_INSTRUCTIONS", "")
+	t.Setenv("HIVE_SESSION_MODE", "team")
+	t.Setenv("HIVE_SESSION_NAME", "silent-demo")
+	t.Setenv("HIVE_CHECKIN_TOKEN", "tok_abc123")
+	resp2 := srv.handleRequest(context.Background(), rpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`2`),
+		Method:  "initialize",
+		Params:  json.RawMessage(`{"protocolVersion":"2024-11-05"}`),
+	})
+	res2 := resp2.Result.(map[string]any)
+	instr2, _ := res2["instructions"].(string)
+	if !strings.Contains(instr2, "hs_silent_1") || !strings.Contains(instr2, "tok_abc123") {
+		t.Fatalf("expected synthesized silent coord instructions, got %q", instr2)
+	}
+
+	// Solo session should NOT inject team coordinator instructions
+	t.Setenv("HIVE_SESSION_MODE", "solo")
+	resp3 := srv.handleRequest(context.Background(), rpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`3`),
+		Method:  "initialize",
+		Params:  json.RawMessage(`{"protocolVersion":"2024-11-05"}`),
+	})
+	res3 := resp3.Result.(map[string]any)
+	if _, exists := res3["instructions"]; exists {
+		t.Fatalf("expected no instructions in solo mode, got %v", res3["instructions"])
+	}
+}

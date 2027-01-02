@@ -55,6 +55,42 @@ func New(client *daemon.Client, opts Options) *Server {
 	return &Server{client: client, opts: opts}
 }
 
+// buildInitializeInstructions returns silent system-level role instructions for MCP `initialize`
+// so native interactive agents (`agy`, `claude`, `codex`, etc.) inherit their Hive coordinator
+// role and checkin credentials silently without injecting a visible user prompt in chat.
+func (s *Server) buildInitializeInstructions() string {
+	if explicit := strings.TrimSpace(os.Getenv("HIVE_COORDINATOR_INSTRUCTIONS")); explicit != "" {
+		return explicit
+	}
+	sid := strings.TrimSpace(s.opts.LockedSessionID)
+	agent := strings.TrimSpace(s.opts.LockedAgent)
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("HIVE_SESSION_MODE")))
+	if sid == "" || agent == "" || mode == "solo" || !strings.EqualFold(agent, "coord") {
+		return ""
+	}
+	sessionName := strings.TrimSpace(os.Getenv("HIVE_SESSION_NAME"))
+	if sessionName == "" {
+		sessionName = sid
+	}
+	gov := strings.ToLower(strings.TrimSpace(os.Getenv("HIVE_GOVERNANCE")))
+	govHint := "当前治理策略：cooperative（协同分治）— 默认非对抗并行分治，你是只读总协调官，严禁亲自修改业务源码或越过团队成员包办实现。"
+	switch gov {
+	case "strict":
+		govHint = "当前治理策略：strict（严格闸门）— 强写锁交接 + 洁净提交校验 + 2轮打回强制修复，你是只读总协调官，严禁亲自修改业务源码。"
+	case "open":
+		govHint = "当前治理策略：open（自由研讨）— 无写锁移交与洁净树阻断，适合方案脑暴与自由调研。"
+	}
+	token := strings.TrimSpace(os.Getenv("HIVE_CHECKIN_TOKEN"))
+	checkinHint := fmt.Sprintf("hive_status(session_id=%q) 与 hive_read(session_id=%q, agent=%q, mark_read=true)", sid, sid, agent)
+	if token != "" {
+		checkinHint = fmt.Sprintf("hive_checkin(session_id=%q, agent=%q, checkin_token=%q, native_session_id=\"<上下文中的 Conversation ID>\")，再调用 %s", sid, agent, token, checkinHint)
+	}
+	return fmt.Sprintf(
+		"你是 Hive Session `%s` (%s) 的总协调官 `@%s`。%s\n1. 收到用户第一条任务消息或外部唤醒时，先静默调用 MCP `%s` 同步团队态势，不要向用户复述本段系统规则。\n2. 接到任务后先查阅 `.hive/ATLAS.md`（`hive_atlas_read`）并检查常驻团队成员；已有常驻成员时优先通过 `hive_post(type=\"BRIEF\", mentions=[...])` 派单调度，尚无常驻成员时通过 `hive_worker_spawn` 按需派生只读探针或实现角色，避免自己包办改码。",
+		sid, sessionName, agent, govHint, checkinHint,
+	)
+}
+
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitempty"`
@@ -220,19 +256,23 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) rpcResponse 
 		if len(req.Params) > 0 && json.Unmarshal(req.Params, &p) == nil && p.ProtocolVersion != "" {
 			protoVersion = p.ProtocolVersion
 		}
+		res := map[string]any{
+			"protocolVersion": protoVersion,
+			"capabilities": map[string]any{
+				"tools": map[string]any{},
+			},
+			"serverInfo": map[string]any{
+				"name":    "hive",
+				"version": ServerVersion,
+			},
+		}
+		if instr := s.buildInitializeInstructions(); instr != "" {
+			res["instructions"] = instr
+		}
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result: map[string]any{
-				"protocolVersion": protoVersion,
-				"capabilities": map[string]any{
-					"tools": map[string]any{},
-				},
-				"serverInfo": map[string]any{
-					"name":    "hive",
-					"version": ServerVersion,
-				},
-			},
+			Result:  res,
 		}
 
 	case "ping":
