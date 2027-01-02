@@ -6837,6 +6837,7 @@ impl WorkspaceApp {
                 match TerminalSession::spawn_shell_hosted(
                     Some(self.daemon.hive_home()),
                     &work_dir,
+                    Some(&self.prefs),
                     100,
                     30,
                 ) {
@@ -8640,6 +8641,7 @@ impl WorkspaceApp {
                                             &sess_meta,
                                             &mem,
                                             &team_members,
+                                            &self.prefs,
                                             100,
                                             30,
                                         )
@@ -8820,6 +8822,7 @@ impl WorkspaceApp {
                                 TerminalSession::spawn_shell_hosted(
                                     Some(self.daemon.hive_home()),
                                     &work_dir,
+                                    Some(&self.prefs),
                                     100,
                                     30,
                                 )
@@ -9119,6 +9122,7 @@ impl WorkspaceApp {
             &st.session,
             &member,
             &st.members,
+            &self.prefs,
             100,
             30,
         ) {
@@ -9249,6 +9253,7 @@ impl WorkspaceApp {
                                 &fresh_st.session,
                                 &fresh_member,
                                 &fresh_st.members,
+                                &app.prefs,
                                 100,
                                 30,
                             ) {
@@ -9741,6 +9746,7 @@ impl WorkspaceApp {
         match TerminalSession::spawn_shell_hosted(
             Some(self.daemon.hive_home()),
             &work_dir,
+            Some(&self.prefs),
             100,
             30,
         ) {

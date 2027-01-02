@@ -1486,6 +1486,7 @@ impl TerminalSession {
     pub fn spawn_shell_hosted(
         hive_home: Option<&Path>,
         work_dir: &str,
+        prefs: Option<&DesktopPrefs>,
         cols: usize,
         rows: usize,
     ) -> Result<Arc<Self>> {
@@ -1494,12 +1495,20 @@ impl TerminalSession {
             .filter(|s| !s.trim().is_empty() && Path::new(s).exists())
             .unwrap_or_else(|| "/bin/zsh".to_string());
         let argv = vec![shell, "-l".to_string()];
+        let env_pairs = if let Some(p) = prefs
+            && p.network_proxy.inject_into_terminals
+        {
+            let resolved = crate::network_proxy::resolve_network_proxy(&p.network_proxy, false);
+            crate::network_proxy::build_layered_env_pairs(&resolved, &[], &[])
+        } else {
+            Vec::new()
+        };
         Self::spawn_raw_with_host(
             hive_home,
             "Shell".to_string(),
             work_dir,
             &argv,
-            &[],
+            &env_pairs,
             cols,
             rows,
             false,
@@ -1510,21 +1519,23 @@ impl TerminalSession {
 
     #[allow(dead_code)]
     pub fn spawn_shell(work_dir: &str, cols: usize, rows: usize) -> Result<Arc<Self>> {
-        Self::spawn_shell_hosted(None, work_dir, cols, rows)
+        Self::spawn_shell_hosted(None, work_dir, None, cols, rows)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_agent_cli(
         daemon: &DaemonClient,
         session: &Session,
         member: &Member,
         team_members: &[Member],
+        prefs: &DesktopPrefs,
         cols: usize,
         rows: usize,
     ) -> Result<Arc<Self>> {
         let work_dir = member.effective_work_dir(&session.repo_root);
         let argv = build_agent_argv(session, member, team_members)?;
         let extra_dirs = session.effective_extra_dirs(&work_dir);
-        let mut env_pairs = vec![
+        let mut runtime_env = vec![
             (
                 "HIVE_HOME".to_string(),
                 daemon.hive_home().to_string_lossy().to_string(),
@@ -1557,8 +1568,22 @@ impl TerminalSession {
             ),
         ];
         if !extra_dirs.is_empty() {
-            env_pairs.push(("HIVE_EXTRA_DIRS".to_string(), extra_dirs.join(":")));
+            runtime_env.push(("HIVE_EXTRA_DIRS".to_string(), extra_dirs.join(":")));
         }
+
+        let driver_key = member.driver.trim().to_ascii_lowercase();
+        let agent_env_pairs = prefs
+            .agent_configs
+            .get(&driver_key)
+            .map(|cfg| crate::agent_catalog::parse_env_pairs(&cfg.env_vars))
+            .unwrap_or_default();
+        let resolved_proxy =
+            crate::network_proxy::resolve_network_proxy(&prefs.network_proxy, false);
+        let env_pairs = crate::network_proxy::build_layered_env_pairs(
+            &resolved_proxy,
+            &agent_env_pairs,
+            &runtime_env,
+        );
         // Always attach the live co-pilot `worker.terminal_bridge` (including Team @coord):
         // hived's `dispatchLeadWake` skips terminal injection whenever @coord is blocking on
         // `board.wait` (Channel 1), and seamlessly delivers @human board instructions and
@@ -1606,7 +1631,7 @@ impl TerminalSession {
         let home_dir = std::env::var("HOME")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let (argv, mut env_pairs) = build_standalone_agent_argv_and_env(
+        let (argv, agent_env_pairs) = build_standalone_agent_argv_and_env(
             driver_id,
             resume_session_id,
             work_dir,
@@ -1615,16 +1640,23 @@ impl TerminalSession {
             &home_dir,
         )
         .map_err(|e| anyhow!(e))?;
-        env_pairs.push((
+        let mut runtime_env = vec![(
             "HIVE_HOME".to_string(),
             daemon.hive_home().to_string_lossy().to_string(),
-        ));
+        )];
         if !session_id.trim().is_empty() {
-            env_pairs.push(("HIVE_SESSION_ID".to_string(), session_id.to_string()));
+            runtime_env.push(("HIVE_SESSION_ID".to_string(), session_id.to_string()));
         }
         if !extra_dirs.is_empty() {
-            env_pairs.push(("HIVE_EXTRA_DIRS".to_string(), extra_dirs.join(":")));
+            runtime_env.push(("HIVE_EXTRA_DIRS".to_string(), extra_dirs.join(":")));
         }
+        let resolved_proxy =
+            crate::network_proxy::resolve_network_proxy(&prefs.network_proxy, false);
+        let env_pairs = crate::network_proxy::build_layered_env_pairs(
+            &resolved_proxy,
+            &agent_env_pairs,
+            &runtime_env,
+        );
         let shared_meta = if !session_id.trim().is_empty() {
             let slot_seed = resume_session_id
                 .map(str::trim)
@@ -2045,7 +2077,11 @@ impl TerminalSession {
 
         for (k, v) in extra_env {
             if !k.trim().is_empty() {
-                cmd.env(k, v);
+                if v.is_empty() && crate::network_proxy::is_proxy_env_key(k) {
+                    cmd.env_remove(k);
+                } else {
+                    cmd.env(k, v);
+                }
             }
         }
 

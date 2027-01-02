@@ -1143,6 +1143,8 @@ pub enum SettingsCategory {
     Appearance,
     Terminal,
     Agents,
+    NetworkProxy,
+    PrivacyPermissions,
     Notifications,
     RemotePeers,
     #[allow(dead_code)]

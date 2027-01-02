@@ -7,6 +7,8 @@ mod fs_browser;
 mod icons;
 mod llm_quota;
 mod models;
+mod network_proxy;
+mod os_permissions;
 mod syntax_ext;
 mod terminal;
 mod text_input;

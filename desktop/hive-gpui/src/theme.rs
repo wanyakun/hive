@@ -817,6 +817,8 @@ pub struct DesktopPrefs {
     pub markdown_content_width: MarkdownContentWidth,
     #[serde(default = "default_true")]
     pub editor_word_wrap: bool,
+    #[serde(default)]
+    pub network_proxy: crate::network_proxy::NetworkProxyPrefs,
 }
 
 fn default_true() -> bool {
@@ -938,6 +940,7 @@ impl Default for DesktopPrefs {
             suppress_notifications_when_focused: true,
             markdown_content_width: MarkdownContentWidth::Fluid,
             editor_word_wrap: true,
+            network_proxy: crate::network_proxy::NetworkProxyPrefs::default(),
         }
     }
 }

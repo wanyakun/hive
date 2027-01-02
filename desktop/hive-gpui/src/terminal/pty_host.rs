@@ -1165,7 +1165,11 @@ fn spawn_hosted_entry(
 
     for (k, v) in extra_env {
         if !k.trim().is_empty() {
-            cmd.env(k, v);
+            if v.is_empty() && crate::network_proxy::is_proxy_env_key(k) {
+                cmd.env_remove(k);
+            } else {
+                cmd.env(k, v);
+            }
         }
     }
 
@@ -1670,6 +1674,82 @@ pub fn ping_pty_host(hive_home: &Path) -> Result<usize> {
     } else {
         Err(anyhow!("pty-host ping failed: {}", resp.error))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtyHostAttributionHealth {
+    NotRunning,
+    Healthy { pid: u32 },
+    StaleBinary { pid: u32, reason: String },
+}
+
+/// Inspects whether the currently running out-of-process `hive-pty-host` matches the active
+/// `Hive.app` executable. On macOS, a long-lived `hive-pty-host` spawned by an older replaced
+/// `Hive.app` can lose TCC permission attribution (Microphone / FDA / Accessibility / Automation).
+pub fn check_pty_host_attribution_health(hive_home: &Path) -> PtyHostAttributionHealth {
+    let pid_file = pid_path(hive_home);
+    let pid = std::fs::read_to_string(&pid_file)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    if pid == 0 || !is_pid_alive(pid) {
+        return PtyHostAttributionHealth::NotRunning;
+    }
+
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return PtyHostAttributionHealth::Healthy { pid };
+    };
+    let host_bin = host_binary_path(hive_home);
+    let cur_meta = std::fs::metadata(&cur_exe).ok();
+    let host_meta = std::fs::metadata(&host_bin).ok();
+    let pid_meta = std::fs::metadata(&pid_file).ok();
+
+    if let (Some(c), Some(h)) = (&cur_meta, &host_meta) {
+        if c.len() != h.len() {
+            return PtyHostAttributionHealth::StaleBinary {
+                pid,
+                reason: "二进制体积与当前 Hive 不一致".to_string(),
+            };
+        }
+    }
+    if let (Some(c), Some(p)) = (&cur_meta, &pid_meta)
+        && let (Ok(c_mtime), Ok(p_mtime)) = (c.modified(), p.modified())
+        && c_mtime > p_mtime + Duration::from_secs(2)
+    {
+        return PtyHostAttributionHealth::StaleBinary {
+            pid,
+            reason: "启动早于当前 Hive.app 构建时间".to_string(),
+        };
+    }
+
+    PtyHostAttributionHealth::Healthy { pid }
+}
+
+/// Stops the currently running `hive-pty-host` (closing its live PTYs) and relaunches a fresh
+/// instance attributed to the active `Hive.app` executable.
+pub fn restart_pty_host(hive_home: &Path) -> Result<()> {
+    let pid_file = pid_path(hive_home);
+    let pid = std::fs::read_to_string(&pid_file)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    if pid > 0 && is_pid_alive(pid) {
+        #[cfg(unix)]
+        unsafe {
+            const SIGTERM: i32 = 15;
+            let _ = kill(pid as i32, SIGTERM);
+        }
+        for _ in 0..30 {
+            if !is_pid_alive(pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let _ = std::fs::remove_file(socket_path(hive_home));
+    let _ = std::fs::remove_file(&pid_file);
+    ensure_pty_host_running(hive_home)?;
+    Ok(())
 }
 
 /// Ensures `hive-pty-host` is running from an isolated binary copy under `~/.hive/bin/hive-pty-host`

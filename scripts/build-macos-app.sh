@@ -95,6 +95,16 @@ cat > "${OUT_APP}/Contents/Info.plist" <<PLIST
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Hive 需要麦克风权限以支持 agy Voice 语音对话及终端内语音/录音工具。</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Hive 需要音频采集权限以支持终端语音与音频录制工具。</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Hive 需要本地网络权限，以允许终端和智能体访问局域网开发服务与真机调试设备。</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Hive 需要自动化权限，以允许终端和智能体运行控制本地应用的 AppleScript/自动化脚本。</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Hive 需要摄像头权限，以支持本地 WebView 调试或终端视频采集工具。</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsArbitraryLoads</key>

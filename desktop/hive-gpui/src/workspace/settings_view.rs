@@ -21,6 +21,8 @@ use crate::workspace::{ModalState, TITLEBAR_HEIGHT, WorkspaceApp, send_macos_not
 mod settings_notify_peers;
 #[path = "settings_mcp_hub.rs"]
 mod settings_mcp_hub;
+#[path = "settings_network_privacy.rs"]
+mod settings_network_privacy;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredAgentCli {
@@ -228,6 +230,18 @@ impl WorkspaceApp {
                 "智能体 驱动 模型 权限 通知 内存 swap 磁盘 熔断 agy codex claude gemini opencode acp grok path config.toml",
             ),
             (
+                SettingsCategory::NetworkProxy,
+                UiIcon::Globe,
+                "网络代理",
+                "网络 代理 proxy http https socks no_proxy clash mihomo surge system voice 直连 系统代理",
+            ),
+            (
+                SettingsCategory::PrivacyPermissions,
+                UiIcon::Lock,
+                "隐私与权限",
+                "隐私 权限 麦克风 通知 本地网络 完全磁盘访问 辅助功能 录屏 自动化 摄像头 microphone privacy permissions tcc macos windows linux",
+            ),
+            (
                 SettingsCategory::Notifications,
                 UiIcon::Bell,
                 "通知与拍板桥",
@@ -336,6 +350,12 @@ impl WorkspaceApp {
             SettingsCategory::Terminal => self.render_settings_terminal(cx).into_any_element(),
             SettingsCategory::Agents => {
                 self.render_settings_agents(&config_path, cx).into_any_element()
+            }
+            SettingsCategory::NetworkProxy => {
+                self.render_settings_network_proxy(cx).into_any_element()
+            }
+            SettingsCategory::PrivacyPermissions => {
+                self.render_settings_privacy_permissions(cx).into_any_element()
             }
             SettingsCategory::Notifications => {
                 self.render_settings_notifications(cx).into_any_element()

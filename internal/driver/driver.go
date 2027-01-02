@@ -103,19 +103,10 @@ func buildIsolatedEnv(req TurnRequest) []string {
 		overrides["HIVE_EXTRA_DIRS"] = strings.Join(req.ExtraDirs, string(os.PathListSeparator))
 	}
 
-	out := make([]string, 0, len(env)+len(overrides))
-	for _, kv := range env {
-		if idx := strings.IndexByte(kv, '='); idx > 0 {
-			if _, replace := overrides[kv[:idx]]; replace {
-				continue
-			}
-		}
-		out = append(out, kv)
-	}
-	for k, v := range overrides {
-		out = append(out, k+"="+v)
-	}
-	return out
+	proxyPrefs, agentEnv := sysproc.LoadHiveProxyAndAgentEnv(req.HiveHome, req.Member.Driver)
+	sysProxy := sysproc.DetectSystemProxy()
+	proxyEnv := sysproc.ResolveProxyEnv(proxyPrefs, env, sysProxy)
+	return sysproc.ApplyProxyAndAgentEnv(env, proxyEnv, agentEnv, overrides)
 }
 
 func truncateSummary(s string, maxRunes int) string {

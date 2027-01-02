@@ -1072,7 +1072,7 @@ fn split_cli_args(raw: &str) -> Vec<String> {
     out
 }
 
-fn parse_env_pairs(raw: &str) -> Vec<(String, String)> {
+pub fn parse_env_pairs(raw: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for line in raw.lines() {
         let t = line.trim();
