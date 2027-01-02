@@ -1,6 +1,6 @@
 [package]
 name = "hive-gpui"
-version = "0.3.0"
+version = "0.3.2"
 edition = "2024"
 description = "Native GPU-accelerated Hive Desktop workbench powered by GPUI, alacritty_terminal, syntect, image, and on-demand wry child WebView"
 

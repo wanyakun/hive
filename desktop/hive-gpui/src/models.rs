@@ -1101,6 +1101,10 @@ pub struct SavedSessionTabs {
     pub tabs: Vec<SavedTabDescriptor>,
     #[serde(default)]
     pub active_index: usize,
+    #[serde(default)]
+    pub active_member_name: String,
+    #[serde(default)]
+    pub plan_focused: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

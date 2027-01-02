@@ -2227,22 +2227,22 @@ func (s *Server) handleSpawnWorker(ctx context.Context, p SpawnWorkerParams) (*S
 	}
 
 	// Hard guardrail: bind TTL (shorter 20m default for ephemeral burst workers).
+	var ttlExpPtr *int64
 	ttlStr := strings.TrimSpace(p.TTL)
-	if ttlStr == "" {
-		if lifecycle == "ephemeral" {
-			ttlStr = "20m"
-		} else {
-			ttlStr = cfg.Limits.DefaultDynamicTTL
+	if ttlStr != "" {
+		ttlDur, err := time.ParseDuration(ttlStr)
+		if err != nil || ttlDur <= 0 {
+			return nil, fmt.Errorf("无效的 TTL 参数 %q", ttlStr)
 		}
+		v := time.Now().Unix() + int64(ttlDur.Seconds())
+		ttlExpPtr = &v
+	} else if lifecycle == "ephemeral" {
+		// Only ephemeral workers carry a default auto-reap TTL; persistent members stay alive
+		// across Hive.app restarts until explicitly retired by @coord or @human.
+		ttlDur := 20 * time.Minute
+		v := time.Now().Unix() + int64(ttlDur.Seconds())
+		ttlExpPtr = &v
 	}
-	if ttlStr == "" {
-		ttlStr = "2h"
-	}
-	ttlDur, err := time.ParseDuration(ttlStr)
-	if err != nil || ttlDur <= 0 {
-		return nil, fmt.Errorf("无效的 TTL 参数 %q", ttlStr)
-	}
-	ttlExp := time.Now().Unix() + int64(ttlDur.Seconds())
 
 	createdBy := "coord"
 	if actor == "human" {
@@ -2260,7 +2260,7 @@ func (s *Server) handleSpawnWorker(ctx context.Context, p SpawnWorkerParams) (*S
 		WorkspaceMode:   ws,
 		CreatedBy:       createdBy,
 		MaxTotalMembers: cfg.Limits.MaxTotalMembers,
-		TTLExpiresAt:    &ttlExp,
+		TTLExpiresAt:    ttlExpPtr,
 		PrimaryRepo:     p.PrimaryRepo,
 		RemotePeer:      p.RemotePeer,
 		Lifecycle:       lifecycle,

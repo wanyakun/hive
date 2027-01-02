@@ -763,6 +763,8 @@ pub struct DesktopPrefs {
     pub session_tabs: BTreeMap<String, SavedSessionTabs>,
     #[serde(default)]
     pub last_session_id: String,
+    #[serde(default)]
+    pub last_selected_project_root: String,
     #[serde(default = "default_terminal_font_size")]
     pub terminal_font_size: f32,
     #[serde(default = "default_terminal_font_family")]
@@ -913,6 +915,7 @@ impl Default for DesktopPrefs {
             quick_commands: QuickCommand::defaults(),
             session_tabs: BTreeMap::new(),
             last_session_id: String::new(),
+            last_selected_project_root: String::new(),
             terminal_font_size: default_terminal_font_size(),
             terminal_font_family: default_terminal_font_family(),
             terminal_font_weight: default_terminal_font_weight(),
@@ -1142,6 +1145,8 @@ mod tests {
                     },
                 ],
                 active_index: 1,
+                active_member_name: "coord".into(),
+                plan_focused: false,
             },
         );
         prefs.session_tabs.insert(
@@ -1153,6 +1158,8 @@ mod tests {
                     is_pdf: false,
                 }],
                 active_index: 0,
+                active_member_name: String::new(),
+                plan_focused: true,
             },
         );
         prefs.save(tmp.path());
@@ -1160,8 +1167,11 @@ mod tests {
         let loaded = DesktopPrefs::load(tmp.path());
         assert_eq!(loaded.session_tabs.len(), 2);
         assert_eq!(loaded.session_tabs["hs_alpha"].active_index, 1);
+        assert_eq!(loaded.session_tabs["hs_alpha"].active_member_name, "coord");
+        assert!(!loaded.session_tabs["hs_alpha"].plan_focused);
         assert_eq!(loaded.session_tabs["hs_alpha"].tabs.len(), 2);
         assert_eq!(loaded.session_tabs["hs_beta"].tabs.len(), 1);
+        assert!(loaded.session_tabs["hs_beta"].plan_focused);
     }
 
     #[test]

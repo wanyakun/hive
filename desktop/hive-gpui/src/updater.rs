@@ -6,6 +6,13 @@ use std::process::{Command, Stdio};
 
 const DEFAULT_UPDATE_REPO: &str = "wanyakun/hive";
 
+/// Returns the effective desktop application version compiled into this binary.
+/// Release builds receive exact `HIVE_APP_VERSION` (e.g. `0.3.2`), while local dev builds
+/// automatically stay strictly newer than the latest git release tag (e.g. `0.3.2-dev`).
+pub fn current_app_version() -> &'static str {
+    option_env!("HIVE_EFFECTIVE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 #[derive(Debug, Clone)]
 pub struct AvailableUpdate {
     pub version: String,
@@ -349,6 +356,9 @@ mod tests {
         assert!(is_newer_version("0.3.0", "1.0.0"));
         assert!(!is_newer_version("0.3.0", "v0.3.0"));
         assert!(!is_newer_version("0.3.1", "v0.3.0"));
+        assert!(!is_newer_version("0.3.2-dev", "v0.3.1"));
+        assert!(!is_newer_version("0.3.2-dev", "v0.3.2"));
+        assert!(is_newer_version("0.3.2-dev", "v0.3.3"));
         assert!(!is_newer_version("0.3.0", "invalid"));
     }
 

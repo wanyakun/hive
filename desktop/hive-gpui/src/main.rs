@@ -295,7 +295,7 @@ fn register_keybindings_and_menus(cx: &mut App, daemon: DaemonClient) {
             app.set_toast(
                 format!(
                     "Hive Desktop v{} · 原生协作工作台（HIVE_HOME: {}）",
-                    env!("CARGO_PKG_VERSION"),
+                    crate::updater::current_app_version(),
                     app.daemon.hive_home().display()
                 ),
                 false,
@@ -1020,7 +1020,19 @@ fn main() {
                 configure_window_srgb_colorspace(window);
                 register_window_with_macos_windows_menu(window);
             }
-            cx.new(|cx| WorkspaceApp::new(daemon_clone, initial_session, initial_member, window, cx))
+            let view = cx.new(|cx| {
+                WorkspaceApp::new(daemon_clone, initial_session, initial_member, window, cx)
+            });
+            let view_for_close = view.clone();
+            window.on_window_should_close(cx, move |_window, cx| {
+                view_for_close.update(cx, |app, cx| {
+                    app.reconcile_live_agent_tab_identities(cx);
+                    app.persist_live_tab_snapshots(cx);
+                    app.save_prefs();
+                });
+                true
+            });
+            view
         })
         .detach_and_log_err(cx);
 

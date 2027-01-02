@@ -266,8 +266,10 @@ func (s *Server) watchdogSession(ctx context.Context, sess store.Session, nowUni
 			workingCount++
 		}
 
-		// Check TTL expiration for dynamic members (never auto-reap coord, working, killed, or members with live open terminals).
-		if m.Role != "coordinator" && m.TTLExpiresAt != nil && *m.TTLExpiresAt <= nowUnix &&
+		// Check TTL expiration for ephemeral/explicit-TTL members (never auto-reap coord,
+		// persistent members without explicit expiry, working, killed, or members with live open terminals).
+		if m.Role != "coordinator" && m.Lifecycle != "persistent" &&
+			m.TTLExpiresAt != nil && *m.TTLExpiresAt <= nowUnix &&
 			m.State != "working" && m.State != "killed" && s.termBridge.Count(sess.ID, m.Name) == 0 {
 			s.reapExpiredMember(ctx, sess, m, nowUnix)
 		}

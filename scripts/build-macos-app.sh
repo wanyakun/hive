@@ -20,7 +20,32 @@ if [[ ! -f "${GPUI_DIR}/Cargo.toml" ]]; then
   exit 1
 fi
 
-echo "==> 编译原生 Rust GPUI 桌面端 (hive-gpui release)..."
+resolve_default_app_version() {
+  local exact_tag latest_tag stripped major minor patch
+  exact_tag="$(git -C "${ROOT_DIR}" describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)"
+  if [[ -n "${exact_tag}" ]]; then
+    echo "${exact_tag#v}"
+    return
+  fi
+  latest_tag="$(git -C "${ROOT_DIR}" tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname 2>/dev/null | head -n 1 || true)"
+  if [[ -n "${latest_tag}" ]]; then
+    stripped="${latest_tag#v}"
+    IFS='.' read -r major minor patch <<< "${stripped}"
+    major="${major:-0}"
+    minor="${minor:-3}"
+    patch="${patch:-0}"
+    echo "${major}.${minor}.$((patch + 1))"
+    return
+  fi
+  echo "0.3.2"
+}
+
+APP_VERSION="${HIVE_APP_VERSION:-$(resolve_default_app_version)}"
+APP_VERSION="${APP_VERSION#v}"
+export HIVE_APP_VERSION="${APP_VERSION}"
+APP_BUILD="${HIVE_APP_BUILD:-5}"
+
+echo "==> 编译原生 Rust GPUI 桌面端 (hive-gpui release, v${APP_VERSION})..."
 cargo build --release --manifest-path "${GPUI_DIR}/Cargo.toml"
 
 BIN_PATH="${GPUI_DIR}/target/release/hive-desktop"
@@ -56,9 +81,7 @@ if [[ -d "${FONTS_SRC_DIR}" ]]; then
   fi
 fi
 
-APP_VERSION="${HIVE_APP_VERSION:-0.3.0}"
-APP_VERSION="${APP_VERSION#v}"
-APP_BUILD="${HIVE_APP_BUILD:-5}"
+# APP_VERSION / APP_BUILD already resolved before cargo build so binary & Info.plist match.
 
 cat > "${OUT_APP}/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
