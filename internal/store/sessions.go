@@ -123,11 +123,12 @@ func (s *Store) CreateSession(ctx context.Context, in CreateSessionInput) (*Crea
 		return nil, fmt.Errorf("check duplicate session name: %w", dupErr)
 	}
 
+	projectID := ProjectIDForRoot(in.RepoRoot)
 	if _, err := tx.ExecContext(
 		ctx,
-		`INSERT INTO hive_sessions (id, name, repo_root, mode, governance, sub_repos_json, phase, verdict, plan_json, status, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, 'IN_PROGRESS', '{}', 'active', ?, ?)`,
-		sid, name, in.RepoRoot, mode, governance, subReposJSON, phase, nowUnix, nowUnix,
+		`INSERT INTO hive_sessions (id, project_id, name, repo_root, mode, governance, sub_repos_json, phase, verdict, plan_json, status, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'IN_PROGRESS', '{}', 'active', ?, ?)`,
+		sid, projectID, name, in.RepoRoot, mode, governance, subReposJSON, phase, nowUnix, nowUnix,
 	); err != nil {
 		return nil, fmt.Errorf("insert hive_session %q: %w", name, err)
 	}
@@ -271,6 +272,7 @@ func (s *Store) CreateSession(ctx context.Context, in CreateSessionInput) (*Crea
 
 	sess := Session{
 		ID:           sid,
+		ProjectID:    projectID,
 		Name:         name,
 		RepoRoot:     in.RepoRoot,
 		Mode:         mode,
@@ -306,7 +308,7 @@ func (s *Store) CreateSession(ctx context.Context, in CreateSessionInput) (*Crea
 func (s *Store) ListSessions(ctx context.Context, repoRoot string, includeAll bool) ([]Session, error) {
 	query := `
 SELECT
-    hs.id, hs.name, hs.repo_root, COALESCE(hs.mode, 'team'), COALESCE(hs.governance, ''), COALESCE(hs.sub_repos_json, '[]'),
+    hs.id, COALESCE(hs.project_id, ''), hs.name, hs.repo_root, COALESCE(hs.mode, 'team'), COALESCE(hs.governance, ''), COALESCE(hs.sub_repos_json, '[]'),
     hs.phase, hs.verdict, hs.plan_json, hs.status, hs.created_at, hs.updated_at,
     COALESCE((SELECT MAX(seq) FROM board_posts bp WHERE bp.session_id = hs.id), 0) AS latest_seq,
     COALESCE((SELECT COUNT(*) FROM members m WHERE m.session_id = hs.id AND m.state NOT IN ('killed', 'retired')), 0) AS member_count,
@@ -335,12 +337,15 @@ LEFT JOIN write_leases wl ON wl.session_id = hs.id AND wl.repo_root = hs.repo_ro
 		var usesMain int
 		var subReposRaw string
 		if err := rows.Scan(
-			&sess.ID, &sess.Name, &sess.RepoRoot, &sess.Mode, &sess.Governance, &subReposRaw,
+			&sess.ID, &sess.ProjectID, &sess.Name, &sess.RepoRoot, &sess.Mode, &sess.Governance, &subReposRaw,
 			&sess.Phase, &sess.Verdict,
 			&sess.PlanJSON, &sess.Status, &sess.CreatedAt, &sess.UpdatedAt,
 			&sess.LatestSeq, &sess.MemberCount, &sess.WorkingCount, &sess.LockOwner, &usesMain,
 		); err != nil {
 			return nil, fmt.Errorf("scan session: %w", err)
+		}
+		if sess.ProjectID == "" {
+			sess.ProjectID = ProjectIDForRoot(sess.RepoRoot)
 		}
 		if strings.TrimSpace(subReposRaw) != "" && subReposRaw != "[]" {
 			_ = json.Unmarshal([]byte(subReposRaw), &sess.SubRepos)
@@ -358,7 +363,7 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (*Session, err
 	var subReposRaw string
 	err := s.db.QueryRowContext(ctx, `
 SELECT
-    hs.id, hs.name, hs.repo_root, COALESCE(hs.mode, 'team'), COALESCE(hs.governance, ''), COALESCE(hs.sub_repos_json, '[]'),
+    hs.id, COALESCE(hs.project_id, ''), hs.name, hs.repo_root, COALESCE(hs.mode, 'team'), COALESCE(hs.governance, ''), COALESCE(hs.sub_repos_json, '[]'),
     hs.phase, hs.verdict, hs.plan_json, hs.status, hs.created_at, hs.updated_at,
     COALESCE((SELECT MAX(seq) FROM board_posts bp WHERE bp.session_id = hs.id), 0),
     COALESCE((SELECT COUNT(*) FROM members m WHERE m.session_id = hs.id AND m.state NOT IN ('killed', 'retired')), 0),
@@ -368,7 +373,7 @@ SELECT
 FROM hive_sessions hs
 LEFT JOIN write_leases wl ON wl.session_id = hs.id AND wl.repo_root = hs.repo_root
 WHERE hs.id = ?`, sessionID).Scan(
-		&sess.ID, &sess.Name, &sess.RepoRoot, &sess.Mode, &sess.Governance, &subReposRaw,
+		&sess.ID, &sess.ProjectID, &sess.Name, &sess.RepoRoot, &sess.Mode, &sess.Governance, &subReposRaw,
 		&sess.Phase, &sess.Verdict,
 		&sess.PlanJSON, &sess.Status, &sess.CreatedAt, &sess.UpdatedAt,
 		&sess.LatestSeq, &sess.MemberCount, &sess.WorkingCount, &sess.LockOwner, &usesMain,
@@ -378,6 +383,9 @@ WHERE hs.id = ?`, sessionID).Scan(
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get session %q: %w", sessionID, err)
+	}
+	if sess.ProjectID == "" {
+		sess.ProjectID = ProjectIDForRoot(sess.RepoRoot)
 	}
 	if strings.TrimSpace(subReposRaw) != "" && subReposRaw != "[]" {
 		_ = json.Unmarshal([]byte(subReposRaw), &sess.SubRepos)
@@ -711,7 +719,16 @@ func (s *Store) ArchiveSession(ctx context.Context, sessionID string) error {
 // DeleteSession permanently deletes a Hive Session and cascades strictly to its own members,
 // board_posts, write_leases, turns, and turn_events.
 func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM hive_sessions WHERE id = ?`, sessionID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM agent_session_bindings WHERE hive_session_id = ?`, sessionID); err != nil {
+		return fmt.Errorf("delete session bindings %s: %w", sessionID, err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM hive_sessions WHERE id = ?`, sessionID)
 	if err != nil {
 		return fmt.Errorf("delete session %s: %w", sessionID, err)
 	}
@@ -719,7 +736,7 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
 	if n == 0 {
 		return ErrSessionNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
 // GetSessionStatus returns full status snapshot (session, primary lease, all sub-repo leases, members, last 5 posts).

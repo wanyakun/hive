@@ -901,7 +901,7 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 			return errResp(req.ID, err)
 		}
 		var ttl *int64
-		if p.TTLSeconds > 0 {
+		if strings.EqualFold(strings.TrimSpace(p.Lifecycle), "ephemeral") && p.TTLSeconds > 0 {
 			exp := time.Now().Unix() + p.TTLSeconds
 			ttl = &exp
 		}
@@ -1433,6 +1433,68 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 		}
 		return okResp(req.ID, m)
 
+	case "agent_session.claim":
+		var p ClaimAgentSessionParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return badParams(req.ID, err)
+		}
+		b, err := s.store.ClaimAgentSessionBinding(ctx, store.ClaimAgentSessionInput{
+			Driver:          p.Driver,
+			NativeSessionID: p.NativeSessionID,
+			ProjectID:       p.ProjectID,
+			RepoRoot:        p.RepoRoot,
+			HiveSessionID:   p.HiveSessionID,
+			OwnerKind:       p.OwnerKind,
+			OwnerID:         p.OwnerID,
+			WorkDir:         p.WorkDir,
+		})
+		if err != nil {
+			return errResp(req.ID, err)
+		}
+		return okResp(req.ID, b)
+
+	case "agent_session.release":
+		var p ReleaseAgentSessionParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return badParams(req.ID, err)
+		}
+		key := strings.TrimSpace(p.AgentSessionKey)
+		if key == "" {
+			key = strings.TrimSpace(p.NativeSessionID)
+		}
+		if err := s.store.ReleaseAgentSessionBinding(ctx, key, p.HiveSessionID, p.OwnerKind, p.OwnerID); err != nil {
+			return errResp(req.ID, err)
+		}
+		return okResp(req.ID, map[string]any{"released": key})
+
+	case "agent_session.lookup":
+		var p LookupAgentSessionParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return badParams(req.ID, err)
+		}
+		key := strings.TrimSpace(p.AgentSessionKey)
+		if key == "" {
+			key = strings.TrimSpace(p.NativeSessionID)
+		}
+		b, err := s.store.LookupAgentSessionBinding(ctx, p.Driver, key)
+		if err != nil {
+			return errResp(req.ID, err)
+		}
+		return okResp(req.ID, b)
+
+	case "agent_session.list":
+		var p ListAgentSessionBindingsParams
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return badParams(req.ID, err)
+			}
+		}
+		list, err := s.store.ListAgentSessionBindings(ctx, p.HiveSessionID, p.ProjectID)
+		if err != nil {
+			return errResp(req.ID, err)
+		}
+		return okResp(req.ID, list)
+
 	case "session.plan_update":
 		var p PlanUpdateParams
 		if err := json.Unmarshal(req.Params, &p); err != nil {
@@ -1956,6 +2018,8 @@ func errResp(id string, err error) RPCResponse {
 		code = "TRIGGER_NOT_FOUND"
 	case errors.Is(err, store.ErrInvalidCheckin):
 		code = "INVALID_CHECKIN"
+	case errors.Is(err, store.ErrSessionBindingConflict):
+		code = "SESSION_BINDING_CONFLICT"
 	case errors.Is(err, worktree.ErrDirtyWorktree), errors.Is(err, worktree.ErrUnmergedCommits):
 		code = "WORKTREE_NOT_CLEAN"
 	}
@@ -2226,22 +2290,27 @@ func (s *Server) handleSpawnWorker(ctx context.Context, p SpawnWorkerParams) (*S
 		}
 	}
 
-	// Hard guardrail: bind TTL (shorter 20m default for ephemeral burst workers).
+	// Hard guardrail: TTL applies strictly to ephemeral burst workers.
+	// Persistent members never expire automatically (even if an LLM passes a ttl hint)
+	// and remain alive across Hive.app restarts until explicitly retired by @coord or @human.
 	var ttlExpPtr *int64
-	ttlStr := strings.TrimSpace(p.TTL)
-	if ttlStr != "" {
-		ttlDur, err := time.ParseDuration(ttlStr)
-		if err != nil || ttlDur <= 0 {
-			return nil, fmt.Errorf("无效的 TTL 参数 %q", ttlStr)
+	ttlLabel := "none"
+	if lifecycle == "ephemeral" {
+		ttlStr := strings.TrimSpace(p.TTL)
+		if ttlStr != "" {
+			ttlDur, err := time.ParseDuration(ttlStr)
+			if err != nil || ttlDur <= 0 {
+				return nil, fmt.Errorf("无效的 TTL 参数 %q", ttlStr)
+			}
+			v := time.Now().Unix() + int64(ttlDur.Seconds())
+			ttlExpPtr = &v
+			ttlLabel = ttlStr
+		} else {
+			ttlDur := 20 * time.Minute
+			v := time.Now().Unix() + int64(ttlDur.Seconds())
+			ttlExpPtr = &v
+			ttlLabel = "20m"
 		}
-		v := time.Now().Unix() + int64(ttlDur.Seconds())
-		ttlExpPtr = &v
-	} else if lifecycle == "ephemeral" {
-		// Only ephemeral workers carry a default auto-reap TTL; persistent members stay alive
-		// across Hive.app restarts until explicitly retired by @coord or @human.
-		ttlDur := 20 * time.Minute
-		v := time.Now().Unix() + int64(ttlDur.Seconds())
-		ttlExpPtr = &v
 	}
 
 	createdBy := "coord"
@@ -2312,7 +2381,7 @@ func (s *Server) handleSpawnWorker(ctx context.Context, p SpawnWorkerParams) (*S
 		SessionID:  p.SessionID,
 		Kind:       "member",
 		TS:         time.Now().Unix(),
-		Summary:    fmt.Sprintf("spawned @%s (%s/%s, %s/%s, ttl=%s)", m.Name, m.Role, m.Driver, m.WorkspaceMode, m.Lifecycle, ttlStr),
+		Summary:    fmt.Sprintf("spawned @%s (%s/%s, %s/%s, ttl=%s)", m.Name, m.Role, m.Driver, m.WorkspaceMode, m.Lifecycle, ttlLabel),
 		MemberName: m.Name,
 		Member:     m,
 	})

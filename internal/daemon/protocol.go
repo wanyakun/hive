@@ -238,6 +238,36 @@ type LookupNativeParams struct {
 	NativeSessionID string `json:"native_session_id"`
 }
 
+type ClaimAgentSessionParams struct {
+	Driver          string `json:"driver"`
+	NativeSessionID string `json:"native_session_id"`
+	ProjectID       string `json:"project_id,omitempty"`
+	RepoRoot        string `json:"repo_root,omitempty"`
+	HiveSessionID   string `json:"hive_session_id,omitempty"`
+	OwnerKind       string `json:"owner_kind"` // "member" | "standalone_tab"
+	OwnerID         string `json:"owner_id"`
+	WorkDir         string `json:"work_dir,omitempty"`
+}
+
+type ReleaseAgentSessionParams struct {
+	AgentSessionKey string `json:"agent_session_key,omitempty"`
+	NativeSessionID string `json:"native_session_id,omitempty"`
+	HiveSessionID   string `json:"hive_session_id,omitempty"`
+	OwnerKind       string `json:"owner_kind,omitempty"`
+	OwnerID         string `json:"owner_id,omitempty"`
+}
+
+type LookupAgentSessionParams struct {
+	Driver          string `json:"driver,omitempty"`
+	AgentSessionKey string `json:"agent_session_key,omitempty"`
+	NativeSessionID string `json:"native_session_id,omitempty"`
+}
+
+type ListAgentSessionBindingsParams struct {
+	HiveSessionID string `json:"hive_session_id,omitempty"`
+	ProjectID     string `json:"project_id,omitempty"`
+}
+
 type PlanUpdateParams struct {
 	SessionID string             `json:"session_id"`
 	Actor     string             `json:"actor"`

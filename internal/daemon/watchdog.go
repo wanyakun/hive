@@ -266,9 +266,9 @@ func (s *Server) watchdogSession(ctx context.Context, sess store.Session, nowUni
 			workingCount++
 		}
 
-		// Check TTL expiration for ephemeral/explicit-TTL members (never auto-reap coord,
-		// persistent members without explicit expiry, working, killed, or members with live open terminals).
-		if m.Role != "coordinator" && m.Lifecycle != "persistent" &&
+		// Check TTL expiration strictly for ephemeral burst workers (never auto-reap coord,
+		// persistent members, working, killed, or members with live open terminals).
+		if m.Role != "coordinator" && m.IsEphemeral() &&
 			m.TTLExpiresAt != nil && *m.TTLExpiresAt <= nowUnix &&
 			m.State != "working" && m.State != "killed" && s.termBridge.Count(sess.ID, m.Name) == 0 {
 			s.reapExpiredMember(ctx, sess, m, nowUnix)
@@ -446,6 +446,10 @@ func (s *Server) tripMemberResourceBreaker(
 }
 
 func (s *Server) reapExpiredMember(ctx context.Context, sess store.Session, m store.Member, nowUnix int64) {
+	// Defense-in-depth invariant: persistent workers and coordinators are NEVER reaped by TTL.
+	if m.Role == "coordinator" || !m.IsEphemeral() {
+		return
+	}
 	if m.WorktreePath != "" && worktree.IsManagedWorktreePath(s.paths.Root, m.WorktreePath) {
 		dirty, unmerged, err := worktree.InspectStatus(sess.RepoRoot, m.WorktreePath, m.BranchName)
 		if err == nil && (dirty || unmerged > 0) {

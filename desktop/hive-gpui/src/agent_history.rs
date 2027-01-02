@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::agent_catalog::detect_agent_account;
+use crate::models::{AgentSessionBinding, canonical_agent_session_key};
 
 const MAX_HISTORY_READ_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_HISTORY_ENTRIES: usize = 300;
@@ -113,10 +114,11 @@ impl HistoryGroupBy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentHistoryEntry {
     pub driver: String,
     pub session_id: String,
+    pub agent_session_key: String,
     pub title: String,
     pub workspace: String,
     pub project_name: String,
@@ -125,6 +127,10 @@ pub struct AgentHistoryEntry {
     pub turn_count: usize,
     pub hive_session_id: Option<String>,
     pub hive_member_name: Option<String>,
+    pub owner_kind: Option<String>,
+    pub owner_id: Option<String>,
+    pub binding_project_id: Option<String>,
+    pub binding_repo_root: Option<String>,
 }
 
 fn normalize_unix_ts(raw: i64) -> i64 {
@@ -263,6 +269,7 @@ fn upsert_history(
         })
         .or_insert_with(|| AgentHistoryEntry {
             driver: driver.to_string(),
+            agent_session_key: canonical_agent_session_key(driver, &sid),
             session_id: sid,
             title: clean_title,
             project_name: extract_project_name(&clean_ws),
@@ -272,6 +279,10 @@ fn upsert_history(
             turn_count: 1,
             hive_session_id: None,
             hive_member_name: None,
+            owner_kind: None,
+            owner_id: None,
+            binding_project_id: None,
+            binding_repo_root: None,
         });
 }
 
@@ -465,9 +476,14 @@ pub fn scan_agent_history_local(
     let mut items: Vec<AgentHistoryEntry> = map
         .into_values()
         .map(|mut e| {
+            if e.agent_session_key.is_empty() {
+                e.agent_session_key = canonical_agent_session_key(&e.driver, &e.session_id);
+            }
             if let Some((hs_id, m_name)) = hive_binding.get(&e.session_id) {
                 e.hive_session_id = Some(hs_id.clone());
                 e.hive_member_name = Some(m_name.clone());
+                e.owner_kind = Some("member".to_string());
+                e.owner_id = Some(m_name.clone());
             }
             if e.title.is_empty() {
                 e.title = format!("会话 {}", &e.session_id[..e.session_id.len().min(12)]);
@@ -485,6 +501,49 @@ pub fn scan_agent_history_local(
         items.truncate(MAX_HISTORY_ENTRIES);
     }
     items
+}
+
+/// Enriches scanned local history entries with authoritative global SQLite bindings
+/// (`agent_session_bindings`), covering BOTH Hive team members and standalone Agent tabs
+/// across every Project and Hive Session (active, archived, or retired).
+pub fn apply_global_bindings_to_history(
+    entries: &mut [AgentHistoryEntry],
+    bindings: &[AgentSessionBinding],
+) {
+    if bindings.is_empty() {
+        return;
+    }
+    let mut by_key: HashMap<&str, &AgentSessionBinding> = HashMap::new();
+    let mut by_native: HashMap<&str, &AgentSessionBinding> = HashMap::new();
+    for b in bindings {
+        if !b.agent_session_key.trim().is_empty() {
+            by_key.insert(b.agent_session_key.trim(), b);
+        }
+        if !b.native_session_id.trim().is_empty() {
+            by_native.insert(b.native_session_id.trim(), b);
+        }
+    }
+    for e in entries.iter_mut() {
+        let matched = by_key
+            .get(e.agent_session_key.as_str())
+            .or_else(|| by_native.get(e.session_id.trim()));
+        if let Some(b) = matched {
+            if !b.hive_session_id.trim().is_empty() {
+                e.hive_session_id = Some(b.hive_session_id.clone());
+            }
+            e.owner_kind = Some(b.owner_kind.clone());
+            e.owner_id = Some(b.owner_id.clone());
+            if b.owner_kind == "member" && !b.owner_id.trim().is_empty() {
+                e.hive_member_name = Some(b.owner_id.clone());
+            }
+            if !b.project_id.trim().is_empty() {
+                e.binding_project_id = Some(b.project_id.clone());
+            }
+            if !b.repo_root.trim().is_empty() {
+                e.binding_repo_root = Some(b.repo_root.clone());
+            }
+        }
+    }
 }
 
 /// Returns true strictly when `entry_ws` equals `root_dir` or is a subdirectory inside `root_dir`.
@@ -1200,8 +1259,7 @@ mod tests {
                 first_ts: 1766600000,
                 last_ts: 1766600500,
                 turn_count: 2,
-                hive_session_id: None,
-                hive_member_name: None,
+                ..Default::default()
             },
             AgentHistoryEntry {
                 driver: "agy".into(),
@@ -1212,8 +1270,7 @@ mod tests {
                 first_ts: 1766700020,
                 last_ts: 1766700300,
                 turn_count: 3,
-                hive_session_id: None,
-                hive_member_name: None,
+                ..Default::default()
             },
             AgentHistoryEntry {
                 driver: "agy".into(),
@@ -1224,8 +1281,7 @@ mod tests {
                 first_ts: 1766700050,
                 last_ts: 1766700400,
                 turn_count: 1,
-                hive_session_id: None,
-                hive_member_name: None,
+                ..Default::default()
             },
         ];
         let unbound_drvs: HashSet<String> = ["agy".to_string()].into_iter().collect();

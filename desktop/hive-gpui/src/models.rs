@@ -319,6 +319,8 @@ pub struct Session {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub repo_root: String,
@@ -450,6 +452,8 @@ pub struct Member {
     pub model: String,
     #[serde(default)]
     pub native_session_id: String,
+    #[serde(default)]
+    pub agent_session_key: String,
     #[serde(default)]
     pub checkin_token: String,
     #[serde(default)]
@@ -1058,6 +1062,72 @@ impl QuickCommand {
     }
 }
 
+/// Globally unique ownership binding for a native CLI conversation (`as_<driver>_<raw_id>`),
+/// synchronized with daemon SQLite table `agent_session_bindings`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentSessionBinding {
+    #[serde(default)]
+    pub agent_session_key: String,
+    #[serde(default)]
+    pub driver: String,
+    #[serde(default)]
+    pub native_session_id: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub repo_root: String,
+    #[serde(default)]
+    pub hive_session_id: String,
+    #[serde(default)]
+    pub owner_kind: String, // "member" | "standalone_tab"
+    #[serde(default)]
+    pub owner_id: String,   // member name or "ht_<8hex>"
+    #[serde(default)]
+    pub work_dir: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// Normalizes a driver name to its canonical L3 Agent Session key segment.
+pub fn normalize_agent_driver_key(driver: &str) -> &'static str {
+    match driver.trim().to_ascii_lowercase().as_str() {
+        "antigravity" | "agy" => "agy",
+        "claude" | "claude-code" | "claudecode" => "claude",
+        "codex" => "codex",
+        "gemini" | "gemini-cli" => "gemini",
+        "opencode" => "opencode",
+        "acp" => "acp",
+        _ => "agent",
+    }
+}
+
+/// Formats the canonical L3 Agent Session ID (`as_<driver>_<raw_native_id>`).
+pub fn canonical_agent_session_key(driver: &str, native_session_id: &str) -> String {
+    let raw = native_session_id.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw.starts_with("as_") {
+        return raw.to_string();
+    }
+    format!("as_{}_{}", normalize_agent_driver_key(driver), raw)
+}
+
+/// Generates a stable unique tab owner ID (`ht_<8hex>`) for standalone Agent tabs.
+pub fn generate_tab_uid() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mixed = nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seq.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    format!("ht_{:08x}", (mixed ^ (mixed >> 32)) as u32)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedTabDescriptor {
@@ -1079,6 +1149,8 @@ pub enum SavedTabDescriptor {
         native_session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pty_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_uid: Option<String>,
     },
     File {
         root_dir: String,

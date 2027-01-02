@@ -1628,6 +1628,7 @@ impl WorkspaceApp {
                             agent_driver: Some(drv),
                             native_session_id,
                             pty_id,
+                            ..
                         } => {
                             let slot_seed = native_session_id
                                 .as_deref()

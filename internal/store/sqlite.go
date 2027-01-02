@@ -13,6 +13,7 @@ import (
 const schemaDDL = `
 CREATE TABLE IF NOT EXISTS hive_sessions (
     id             TEXT PRIMARY KEY,
+    project_id     TEXT NOT NULL DEFAULT '',
     name           TEXT NOT NULL,
     repo_root      TEXT NOT NULL,
     mode           TEXT NOT NULL DEFAULT 'team',
@@ -151,6 +152,23 @@ CREATE TABLE IF NOT EXISTS turn_events (
     created_at   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_session_member ON turn_events(session_id, member_name, id DESC);
+
+CREATE TABLE IF NOT EXISTS agent_session_bindings (
+    agent_session_key TEXT PRIMARY KEY,
+    driver            TEXT NOT NULL,
+    native_session_id TEXT NOT NULL,
+    project_id        TEXT NOT NULL DEFAULT '',
+    repo_root         TEXT NOT NULL DEFAULT '',
+    hive_session_id   TEXT NOT NULL DEFAULT '',
+    owner_kind        TEXT NOT NULL CHECK (owner_kind IN ('member', 'standalone_tab')),
+    owner_id          TEXT NOT NULL,
+    work_dir          TEXT NOT NULL DEFAULT '',
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_asb_native_id ON agent_session_bindings(native_session_id);
+CREATE INDEX IF NOT EXISTS idx_asb_session_owner ON agent_session_bindings(hive_session_id, owner_kind, owner_id);
+CREATE INDEX IF NOT EXISTS idx_asb_project ON agent_session_bindings(project_id);
 `
 
 // Store wraps SQLite WAL persistence for all Hive Sessions.
@@ -201,10 +219,21 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate board_posts schema: %w", err)
 	}
-	// Idempotent migration: add mode and sub_repos_json columns to hive_sessions.
+	// Idempotent migration: add mode, sub_repos_json, governance, and project_id columns to hive_sessions.
 	if err := migrateSessionsModeAndSubRepos(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate sessions mode and sub_repos: %w", err)
+	}
+	// Idempotent migration: clear any legacy ttl_expires_at on persistent members & coordinators so
+	// persistent workers can never be auto-reaped by ttl_expired.
+	if _, err := db.Exec(`UPDATE members SET ttl_expires_at = NULL WHERE LOWER(COALESCE(NULLIF(lifecycle, ''), 'persistent')) != 'ephemeral' OR role = 'coordinator';`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate clear persistent member TTLs: %w", err)
+	}
+	// Idempotent migration: backfill agent_session_bindings from all existing bound members.
+	if err := migrateBackfillAgentSessionBindings(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate backfill agent_session_bindings: %w", err)
 	}
 	// Idempotent migration: clear legacy invalid hardcoded model ID so CLI default model is inherited.
 	_, _ = db.Exec(`UPDATE members SET model = '' WHERE model = 'gemini-neon-high';`)
@@ -258,6 +287,99 @@ func migrateSessionsModeAndSubRepos(db *sql.DB) error {
 		if _, err := db.Exec(`ALTER TABLE hive_sessions ADD COLUMN governance TEXT NOT NULL DEFAULT '';`); err != nil {
 			return err
 		}
+	}
+	if _, ok := cols["project_id"]; !ok {
+		if _, err := db.Exec(`ALTER TABLE hive_sessions ADD COLUMN project_id TEXT NOT NULL DEFAULT '';`); err != nil {
+			return err
+		}
+	}
+	// Backfill deterministic project_id (prj_<12hex>) for any existing hive_sessions rows.
+	rows, err := db.Query(`SELECT id, repo_root FROM hive_sessions WHERE COALESCE(project_id, '') = ''`)
+	if err != nil {
+		return err
+	}
+	type sessRoot struct {
+		id       string
+		repoRoot string
+	}
+	var toBackfill []sessRoot
+	for rows.Next() {
+		var r sessRoot
+		if err := rows.Scan(&r.id, &r.repoRoot); err != nil {
+			rows.Close()
+			return err
+		}
+		toBackfill = append(toBackfill, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, r := range toBackfill {
+		pid := ProjectIDForRoot(r.repoRoot)
+		if pid != "" {
+			if _, err := db.Exec(`UPDATE hive_sessions SET project_id = ? WHERE id = ?`, pid, r.id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func migrateBackfillAgentSessionBindings(db *sql.DB) error {
+	rows, err := db.Query(`
+SELECT m.session_id, m.name, m.driver, COALESCE(m.native_session_id, ''),
+       COALESCE(m.worktree_path, ''), m.created_at, m.last_heartbeat_at,
+       COALESCE(s.project_id, ''), COALESCE(s.repo_root, '')
+FROM members m
+JOIN hive_sessions s ON s.id = m.session_id
+WHERE m.native_session_id IS NOT NULL AND TRIM(m.native_session_id) != ''`)
+	if err != nil {
+		return err
+	}
+	type rowData struct {
+		sid, name, driver, nativeID, worktreePath, projectID, repoRoot string
+		createdAt, heartbeatAt                                         int64
+	}
+	var list []rowData
+	for rows.Next() {
+		var r rowData
+		if err := rows.Scan(&r.sid, &r.name, &r.driver, &r.nativeID, &r.worktreePath, &r.createdAt, &r.heartbeatAt, &r.projectID, &r.repoRoot); err != nil {
+			rows.Close()
+			return err
+		}
+		list = append(list, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, r := range list {
+		rawID := StripAgentSessionKeyPrefix(r.driver, r.nativeID)
+		if ValidateNativeSessionID(rawID) != nil {
+			continue
+		}
+		key := AgentSessionKey(r.driver, rawID)
+		pid := strings.TrimSpace(r.projectID)
+		if pid == "" {
+			pid = ProjectIDForRoot(r.repoRoot)
+		}
+		wd := strings.TrimSpace(r.worktreePath)
+		if wd == "" {
+			wd = r.repoRoot
+		}
+		upd := r.heartbeatAt
+		if upd <= 0 {
+			upd = r.createdAt
+		}
+		_, _ = db.Exec(`
+INSERT OR IGNORE INTO agent_session_bindings (
+    agent_session_key, driver, native_session_id, project_id, repo_root,
+    hive_session_id, owner_kind, owner_id, work_dir, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, 'member', ?, ?, ?, ?)`,
+			key, NormalizeAgentDriver(r.driver), rawID, pid, normalizeRepoPath(r.repoRoot),
+			r.sid, r.name, normalizeRepoPath(wd), r.createdAt, upd,
+		)
 	}
 	return nil
 }

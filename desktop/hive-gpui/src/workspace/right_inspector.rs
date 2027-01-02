@@ -6828,17 +6828,52 @@ impl WorkspaceApp {
                                                         .flex_shrink_0()
                                                         .child(display_drv.clone()),
                                                 )
-                                                .when_some(entry.hive_member_name.clone(), |this, m| {
-                                                    this.child(
-                                                        div()
-                                                            .px_1()
-                                                            .rounded(px(3.0))
-                                                            .bg(p.accent_bg)
-                                                            .text_color(p.accent)
-                                                            .flex_shrink_0()
-                                                            .child(format!("@{m}")),
-                                                    )
-                                                })
+                                                .when_some(
+                                                    {
+                                                        let sess_label = entry
+                                                            .hive_session_id
+                                                            .as_deref()
+                                                            .filter(|sid| {
+                                                                *sid != self.active_session_id
+                                                            })
+                                                            .and_then(|sid| {
+                                                                self.sessions
+                                                                    .iter()
+                                                                    .find(|s| s.id == sid)
+                                                                    .map(|s| s.name.clone())
+                                                            });
+                                                        if let Some(m) =
+                                                            entry.hive_member_name.clone()
+                                                        {
+                                                            Some(match sess_label {
+                                                                Some(sn) => format!("{sn}/@{m}"),
+                                                                None => format!("@{m}"),
+                                                            })
+                                                        } else if entry.owner_kind.as_deref()
+                                                            == Some("standalone_tab")
+                                                        {
+                                                            Some(match sess_label {
+                                                                Some(sn) => {
+                                                                    format!("{sn} · 独立标签")
+                                                                }
+                                                                None => "已绑标签".to_string(),
+                                                            })
+                                                        } else {
+                                                            None
+                                                        }
+                                                    },
+                                                    |this, badge_lbl| {
+                                                        this.child(
+                                                            div()
+                                                                .px_1()
+                                                                .rounded(px(3.0))
+                                                                .bg(p.accent_bg)
+                                                                .text_color(p.accent)
+                                                                .flex_shrink_0()
+                                                                .child(badge_lbl),
+                                                        )
+                                                    },
+                                                )
                                                 .child(
                                                     div()
                                                         .truncate()
@@ -6893,8 +6928,18 @@ impl WorkspaceApp {
                             &self.prefs,
                             &home_dir,
                         );
+                        let is_bound_to_other_tab = entry.owner_kind.as_deref()
+                            == Some("standalone_tab")
+                            && entry
+                                .hive_session_id
+                                .as_deref()
+                                .is_some_and(|sid| !sid.is_empty() && sid != self.active_session_id);
+                        let is_exclusively_bound =
+                            entry.hive_member_name.is_some() || is_bound_to_other_tab;
                         let primary_btn_label = if let Some(m) = &entry.hive_member_name {
-                            format!("唤醒 @{m}")
+                            format!("跳转并唤醒 @{m}")
+                        } else if is_bound_to_other_tab {
+                            "跳转至归属会话".to_string()
                         } else {
                             "在当前会话中恢复".to_string()
                         };
@@ -6950,46 +6995,48 @@ impl WorkspaceApp {
                                                 .child(ui_icon(UiIcon::Play, 11.0, p.bg_canvas))
                                                 .child(primary_btn_label),
                                         )
-                                        .child(
-                                            div()
-                                                .id(("ah-resume-new", idx))
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .px_2()
-                                                .py(px(4.5))
-                                                .rounded(px(6.0))
-                                                .bg(p.bg_elevated)
-                                                .border_1()
-                                                .border_color(p.border_strong)
-                                                .text_size(crate::theme::ui_px(11.0))
-                                                .text_color(p.text_primary)
-                                                .cursor(CursorStyle::PointingHand)
-                                                .tooltip(ui_tooltip(
-                                                    "在新标签页中恢复此会话",
-                                                    "",
-                                                    p,
-                                                ))
-                                                .hover(move |s| s.bg(p.bg_hover))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |app, _, window, cx| {
-                                                        app.resume_agent_history_entry(
-                                                            entry_resume_new.clone(),
-                                                            true,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )
-                                                .child(ui_icon(
-                                                    UiIcon::MessageSquare,
-                                                    11.0,
-                                                    p.text_secondary,
-                                                ))
-                                                .child("在新标签页中恢复"),
-                                        )
+                                        .when(!is_exclusively_bound, |this| {
+                                            this.child(
+                                                div()
+                                                    .id(("ah-resume-new", idx))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .px_2()
+                                                    .py(px(4.5))
+                                                    .rounded(px(6.0))
+                                                    .bg(p.bg_elevated)
+                                                    .border_1()
+                                                    .border_color(p.border_strong)
+                                                    .text_size(crate::theme::ui_px(11.0))
+                                                    .text_color(p.text_primary)
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .tooltip(ui_tooltip(
+                                                        "在新标签页中恢复此会话",
+                                                        "",
+                                                        p,
+                                                    ))
+                                                    .hover(move |s| s.bg(p.bg_hover))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |app, _, window, cx| {
+                                                            app.resume_agent_history_entry(
+                                                                entry_resume_new.clone(),
+                                                                true,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child(ui_icon(
+                                                        UiIcon::MessageSquare,
+                                                        11.0,
+                                                        p.text_secondary,
+                                                    ))
+                                                    .child("在新标签页中恢复"),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .id(("ah-star-btn", idx))

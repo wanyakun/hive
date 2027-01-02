@@ -13,7 +13,7 @@ use std::time::Duration;
 use std::os::unix::net::UnixStream;
 
 use crate::models::{
-    AtlasDocDto, BoardPost, CreateSessionResult, CreateWorktreeProjectInput,
+    AgentSessionBinding, AtlasDocDto, BoardPost, CreateSessionResult, CreateWorktreeProjectInput,
     CreateWorktreeProjectResult,
     DecisionOption, GitCommitSummary, GitContext, GitFileStatus, McpInspectResultDto,
     McpManagedServerDto, McpOverviewDto, McpSharedProcessStatusDto, McpSyncResultDto,
@@ -1306,6 +1306,68 @@ impl DaemonClient {
                 "agent": agent,
                 "checkin_token": checkin_token,
                 "native_session_id": native_session_id
+            })),
+        )?;
+        Ok(())
+    }
+
+    /// Lists all globally tracked native Agent Session bindings (`agent_session_bindings`).
+    pub fn list_agent_session_bindings(
+        &self,
+        hive_session_id: &str,
+        project_id: &str,
+    ) -> Result<Vec<AgentSessionBinding>> {
+        let res: Option<Vec<AgentSessionBinding>> = self.call(
+            "agent_session.list",
+            Some(json!({
+                "hive_session_id": hive_session_id,
+                "project_id": project_id,
+            })),
+        )?;
+        Ok(res.unwrap_or_default())
+    }
+
+    /// Atomically claims global ownership of a native CLI conversation (`as_<driver>_<id>`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_agent_session(
+        &self,
+        driver: &str,
+        native_session_id: &str,
+        hive_session_id: &str,
+        owner_kind: &str,
+        owner_id: &str,
+        repo_root: &str,
+        work_dir: &str,
+    ) -> Result<AgentSessionBinding> {
+        self.call(
+            "agent_session.claim",
+            Some(json!({
+                "driver": driver,
+                "native_session_id": native_session_id,
+                "hive_session_id": hive_session_id,
+                "owner_kind": owner_kind,
+                "owner_id": owner_id,
+                "repo_root": repo_root,
+                "work_dir": work_dir,
+            })),
+        )
+    }
+
+    /// Releases a previously claimed standalone tab binding when that tab is explicitly closed.
+    pub fn release_agent_session(
+        &self,
+        key_or_native_id: &str,
+        hive_session_id: &str,
+        owner_kind: &str,
+        owner_id: &str,
+    ) -> Result<()> {
+        let _: Value = self.call(
+            "agent_session.release",
+            Some(json!({
+                "native_session_id": key_or_native_id,
+                "hive_session_id": hive_session_id,
+                "owner_kind": owner_kind,
+                "owner_id": owner_id,
             })),
         )?;
         Ok(())

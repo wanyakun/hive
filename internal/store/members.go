@@ -182,6 +182,12 @@ func (s *Store) AddMember(ctx context.Context, in AddMemberInput) (*Member, erro
 	if lifecycle == "" {
 		lifecycle = "persistent"
 	}
+	// Hard domain invariant: ONLY ephemeral burst workers carry an auto-reap TTL.
+	// Persistent workers and coordinators never expire automatically.
+	var effectiveTTL *int64
+	if lifecycle == "ephemeral" && in.Role != "coordinator" {
+		effectiveTTL = in.TTLExpiresAt
+	}
 	scopePath := strings.TrimSpace(in.ScopePath)
 	if in.WorkspaceMode == "scoped_dir" && scopePath == "" {
 		scopePath = filepath.ToSlash(filepath.Join(".hive", "workspaces", in.SessionID, in.Name))
@@ -211,7 +217,7 @@ func (s *Store) AddMember(ctx context.Context, in AddMemberInput) (*Member, erro
 		State:           "waiting",
 		LastReadSeq:     lastReadSeq,
 		CreatedBy:       in.CreatedBy,
-		TTLExpiresAt:    in.TTLExpiresAt,
+		TTLExpiresAt:    effectiveTTL,
 		LastHeartbeatAt: nowUnix,
 		CreatedAt:       nowUnix,
 		PrimaryRepo:     primaryRepo,
@@ -382,11 +388,27 @@ ORDER BY CASE role WHEN 'coordinator' THEN 0 WHEN 'worker' THEN 1 WHEN 'verifier
 // SetMemberState transitions a member's state (e.g. pause -> hibernated, resume -> waiting).
 func (s *Store) SetMemberState(ctx context.Context, sessionID, name, state, reason string) (*Member, error) {
 	nowUnix := time.Now().Unix()
-	res, err := s.db.ExecContext(
-		ctx,
-		`UPDATE members SET state = ?, state_reason = ?, last_heartbeat_at = ? WHERE session_id = ? AND name = ?`,
-		state, reason, nowUnix, sessionID, name,
+	var (
+		res sql.Result
+		err error
 	)
+	if state == "waiting" {
+		// Restoring a non-ephemeral member to waiting also clears any legacy stale TTL.
+		res, err = s.db.ExecContext(
+			ctx,
+			`UPDATE members
+			 SET state = ?, state_reason = ?, last_heartbeat_at = ?,
+			     ttl_expires_at = CASE WHEN LOWER(COALESCE(NULLIF(lifecycle, ''), 'persistent')) != 'ephemeral' OR role = 'coordinator' THEN NULL ELSE ttl_expires_at END
+			 WHERE session_id = ? AND name = ?`,
+			state, reason, nowUnix, sessionID, name,
+		)
+	} else {
+		res, err = s.db.ExecContext(
+			ctx,
+			`UPDATE members SET state = ?, state_reason = ?, last_heartbeat_at = ? WHERE session_id = ? AND name = ?`,
+			state, reason, nowUnix, sessionID, name,
+		)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -546,6 +568,14 @@ FROM members WHERE session_id = ? AND name = ?`, sessionID, oldName)
 	); err != nil {
 		return nil, fmt.Errorf("rename member @%s -> @%s: %w", oldName, newName, err)
 	}
+	// Follow global agent_session_bindings ownership seamlessly.
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE agent_session_bindings SET owner_id = ?, updated_at = ? WHERE hive_session_id = ? AND owner_kind = 'member' AND owner_id = ?`,
+		newName, nowUnix, sessionID, oldName,
+	); err != nil {
+		return nil, err
+	}
 
 	// 2. Follow write lease ownership seamlessly.
 	if _, err := tx.ExecContext(
@@ -696,6 +726,13 @@ func (s *Store) RemoveMember(ctx context.Context, sessionID, name string) error 
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrMemberNotFound
 	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM agent_session_bindings WHERE hive_session_id = ? AND owner_kind = 'member' AND owner_id = ?`,
+		sessionID, name,
+	); err != nil {
+		return err
+	}
 
 	// If deleted member owned the write lock, clear owner_member.
 	if _, err := tx.ExecContext(
@@ -723,7 +760,8 @@ func (s *Store) RemoveMember(ctx context.Context, sessionID, name string) error 
 	return tx.Commit()
 }
 
-// CheckinNativeSession verifies checkin_token (if set) and establishes 1:1 native_session_id binding.
+// CheckinNativeSession verifies checkin_token (if set) and establishes 1:1 native_session_id binding
+// atomically in both `members` and global `agent_session_bindings`.
 func (s *Store) CheckinNativeSession(ctx context.Context, sessionID, agentName, token, nativeSessionID string) error {
 	m, err := s.GetMember(ctx, sessionID, agentName)
 	if err != nil {
@@ -732,30 +770,66 @@ func (s *Store) CheckinNativeSession(ctx context.Context, sessionID, agentName, 
 	if m.CheckinToken != "" && token != "" && m.CheckinToken != token {
 		return fmt.Errorf("%w: checkin token mismatch", ErrInvalidCheckin)
 	}
-	var native any
-	if strings.TrimSpace(nativeSessionID) != "" {
-		native = strings.TrimSpace(nativeSessionID)
+	nowUnix := time.Now().Unix()
+	rawID := StripAgentSessionKeyPrefix(m.Driver, nativeSessionID)
+	if rawID != "" {
+		if err := ValidateNativeSessionID(rawID); err != nil {
+			return err
+		}
 	}
-	_, err = s.db.ExecContext(
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if rawID != "" {
+		var repoRoot, projectID string
+		_ = tx.QueryRowContext(ctx, `SELECT repo_root, COALESCE(project_id, '') FROM hive_sessions WHERE id = ?`, sessionID).Scan(&repoRoot, &projectID)
+		wd := m.WorktreePath
+		if wd == "" {
+			wd = repoRoot
+		}
+		if _, err := claimAgentSessionBindingTx(ctx, tx, ClaimAgentSessionInput{
+			Driver:          m.Driver,
+			NativeSessionID: rawID,
+			ProjectID:       projectID,
+			RepoRoot:        repoRoot,
+			HiveSessionID:   sessionID,
+			OwnerKind:       "member",
+			OwnerID:         m.Name,
+			WorkDir:         wd,
+		}, nowUnix); err != nil {
+			return err
+		}
+	}
+
+	var native any
+	if rawID != "" {
+		native = rawID
+	}
+	if _, err := tx.ExecContext(
 		ctx,
 		`UPDATE members SET native_session_id = COALESCE(?, native_session_id), checkin_token = '', last_heartbeat_at = ? WHERE session_id = ? AND name = ?`,
-		native, time.Now().Unix(), sessionID, agentName,
-	)
-	if err != nil {
+		native, nowUnix, sessionID, agentName,
+	); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidCheckin, err)
 	}
-	return nil
+	return tx.Commit()
 }
 
-// LookupByNativeSession resolves (session_id, member) uniquely from a native agy/codex session ID.
+// LookupByNativeSession resolves (session_id, member) uniquely from a native agy/codex session ID
+// (also accepts canonical `as_<driver>_<id>` keys).
 func (s *Store) LookupByNativeSession(ctx context.Context, nativeSessionID string) (*Member, error) {
+	rawID := StripAgentSessionKeyPrefix("", nativeSessionID)
 	row := s.db.QueryRowContext(ctx, `
 SELECT session_id, name, role, driver, model, COALESCE(native_session_id, ''), checkin_token,
        workspace_mode, worktree_path, branch_name, state, state_reason,
        last_read_seq, active_turn_id, active_turn_pid, created_by, ttl_expires_at,
        last_heartbeat_at, created_at, COALESCE(primary_repo, ''), COALESCE(remote_peer, ''),
        COALESCE(lifecycle, 'persistent'), COALESCE(scope_path, '')
-FROM members WHERE native_session_id = ?`, nativeSessionID)
+FROM members WHERE native_session_id = ?`, rawID)
 	m, err := scanMember(row)
 	if err == sql.ErrNoRows {
 		return nil, ErrMemberNotFound
@@ -766,31 +840,58 @@ FROM members WHERE native_session_id = ?`, nativeSessionID)
 	return &m, nil
 }
 
-// BindNativeSessionID idempotently binds a discovered native agy/codex conversation/thread ID to a member.
+// BindNativeSessionID idempotently binds a discovered native agy/codex conversation/thread ID to a member
+// while enforcing global single-owner uniqueness across both team members and standalone tabs.
 func (s *Store) BindNativeSessionID(ctx context.Context, sessionID, memberName, nativeID string) error {
-	nativeID = strings.TrimSpace(nativeID)
-	if nativeID == "" {
-		return nil
-	}
 	m, err := s.GetMember(ctx, sessionID, memberName)
 	if err != nil {
 		return err
 	}
-	if m.NativeSessionID == nativeID {
+	rawID := StripAgentSessionKeyPrefix(m.Driver, nativeID)
+	if rawID == "" {
 		return nil
 	}
-	if m.NativeSessionID != "" && m.NativeSessionID != nativeID {
+	if err := ValidateNativeSessionID(rawID); err != nil {
+		return err
+	}
+	if m.NativeSessionID != "" && m.NativeSessionID != rawID {
 		return fmt.Errorf("%w: member @%s already bound to native session %s", ErrInvalidCheckin, memberName, m.NativeSessionID)
 	}
-	_, err = s.db.ExecContext(
-		ctx,
-		`UPDATE members SET native_session_id = ?, last_heartbeat_at = ? WHERE session_id = ? AND name = ?`,
-		nativeID, time.Now().Unix(), sessionID, memberName,
-	)
+	nowUnix := time.Now().Unix()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidCheckin, err)
+		return err
 	}
-	return nil
+	defer func() { _ = tx.Rollback() }()
+
+	var repoRoot, projectID string
+	_ = tx.QueryRowContext(ctx, `SELECT repo_root, COALESCE(project_id, '') FROM hive_sessions WHERE id = ?`, sessionID).Scan(&repoRoot, &projectID)
+	wd := m.WorktreePath
+	if wd == "" {
+		wd = repoRoot
+	}
+	if _, err := claimAgentSessionBindingTx(ctx, tx, ClaimAgentSessionInput{
+		Driver:          m.Driver,
+		NativeSessionID: rawID,
+		ProjectID:       projectID,
+		RepoRoot:        repoRoot,
+		HiveSessionID:   sessionID,
+		OwnerKind:       "member",
+		OwnerID:         m.Name,
+		WorkDir:         wd,
+	}, nowUnix); err != nil {
+		return err
+	}
+	if m.NativeSessionID != rawID {
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE members SET native_session_id = ?, last_heartbeat_at = ? WHERE session_id = ? AND name = ?`,
+			rawID, nowUnix, sessionID, memberName,
+		); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidCheckin, err)
+		}
+	}
+	return tx.Commit()
 }
 
 // AdoptMemberInput describes parameters for idempotently adopting/binding an external native CLI session.
@@ -812,12 +913,12 @@ type AdoptMemberInput struct {
 // If the member already exists (including @coord), updates its native_session_id, driver/model, state, and cursor in place.
 func (s *Store) UpsertAdoptedMember(ctx context.Context, in AdoptMemberInput) (*Member, error) {
 	in.Name = strings.TrimSpace(strings.TrimPrefix(in.Name, "@"))
-	in.NativeSessionID = strings.TrimSpace(in.NativeSessionID)
+	in.NativeSessionID = StripAgentSessionKeyPrefix(in.Driver, in.NativeSessionID)
 	if in.Name == "" {
 		return nil, fmt.Errorf("member name is required")
 	}
-	if in.NativeSessionID == "" {
-		return nil, fmt.Errorf("%w: native_session_id is required for adopt", ErrInvalidCheckin)
+	if err := ValidateNativeSessionID(in.NativeSessionID); err != nil {
+		return nil, err
 	}
 	if err := config.ValidateDriver(in.Driver); err != nil {
 		return nil, err
@@ -874,6 +975,34 @@ func (s *Store) UpsertAdoptedMember(ctx context.Context, in AdoptMemberInput) (*
 			if _, err := tx.ExecContext(ctx, `UPDATE write_leases SET uses_main_tree = 1, updated_at = ? WHERE session_id = ? AND repo_root = ?`, nowUnix, in.SessionID, repoRoot); err != nil {
 				return nil, err
 			}
+		}
+
+		var repoRoot, projectID string
+		_ = tx.QueryRowContext(ctx, `SELECT repo_root, COALESCE(project_id, '') FROM hive_sessions WHERE id = ?`, in.SessionID).Scan(&repoRoot, &projectID)
+		if existing.NativeSessionID != "" && existing.NativeSessionID != in.NativeSessionID {
+			if _, err := tx.ExecContext(
+				ctx,
+				`DELETE FROM agent_session_bindings WHERE hive_session_id = ? AND owner_kind = 'member' AND owner_id = ?`,
+				in.SessionID, in.Name,
+			); err != nil {
+				return nil, err
+			}
+		}
+		wd := existing.WorktreePath
+		if wd == "" {
+			wd = repoRoot
+		}
+		if _, err := claimAgentSessionBindingTx(ctx, tx, ClaimAgentSessionInput{
+			Driver:          in.Driver,
+			NativeSessionID: in.NativeSessionID,
+			ProjectID:       projectID,
+			RepoRoot:        repoRoot,
+			HiveSessionID:   in.SessionID,
+			OwnerKind:       "member",
+			OwnerID:         in.Name,
+			WorkDir:         wd,
+		}, nowUnix); err != nil {
+			return nil, err
 		}
 
 		if _, err := tx.ExecContext(
@@ -1081,6 +1210,9 @@ func scanMember(r rowScanner) (Member, error) {
 	if ttl.Valid {
 		v := ttl.Int64
 		m.TTLExpiresAt = &v
+	}
+	if strings.TrimSpace(m.NativeSessionID) != "" {
+		m.AgentSessionKey = AgentSessionKey(m.Driver, m.NativeSessionID)
 	}
 	return m, nil
 }

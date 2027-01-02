@@ -14,8 +14,9 @@ var (
 	ErrMemberExists     = errors.New("member already exists in hive session")
 	ErrLimitExceeded    = errors.New("hive session member limit exceeded")
 	ErrLockViolation    = errors.New("write lock policy violation")
-	ErrInvalidCheckin   = errors.New("invalid checkin token or native session binding")
-	ErrPermissionDenied = errors.New("permission denied")
+	ErrInvalidCheckin         = errors.New("invalid checkin token or native session binding")
+	ErrSessionBindingConflict = errors.New("agent session already bound to another owner")
+	ErrPermissionDenied       = errors.New("permission denied")
 	ErrPatchGateFailed  = errors.New("patch gate check failed")
 	ErrInvalidPlanDAG   = errors.New("invalid plan DAG")
 	ErrTriggerNotFound  = errors.New("session trigger not found")
@@ -77,6 +78,7 @@ type SubRepoSpec struct {
 
 type Session struct {
 	ID         string        `json:"id"`
+	ProjectID  string        `json:"project_id,omitempty"`
 	Name       string        `json:"name"`
 	RepoRoot   string        `json:"repo_root"`
 	Mode       string        `json:"mode,omitempty"`
@@ -167,6 +169,7 @@ type Member struct {
 	Driver          string `json:"driver"`
 	Model           string `json:"model"`
 	NativeSessionID string `json:"native_session_id,omitempty"`
+	AgentSessionKey string `json:"agent_session_key,omitempty"`
 	CheckinToken    string `json:"checkin_token,omitempty"`
 	WorkspaceMode   string `json:"workspace_mode"`
 	WorktreePath    string `json:"worktree_path,omitempty"`

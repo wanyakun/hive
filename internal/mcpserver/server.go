@@ -913,7 +913,7 @@ func toolDefinitions() []map[string]any {
 					"primary_repo": map[string]any{"type": "string", "description": "可选：多仓场景下该成员主攻子仓名称或路径"},
 					"peer":         map[string]any{"type": "string", "description": "可选：远端协作节点名称"},
 					"brief":             map[string]any{"type": "string"},
-					"ttl":               map[string]any{"type": "string", "description": "自动回收 TTL，如 20m / 2h"},
+					"ttl":               map[string]any{"type": "string", "description": "仅对 lifecycle=ephemeral 临时成员生效的自动回收 TTL（如 20m / 2h）；persistent 常驻成员永不过期并自动忽略此参数"},
 					"wait":              map[string]any{"type": "boolean", "description": "设为 true 时同步阻塞等待该临时 Worker 执行完毕并直接返回其 deliverables 汇报帖（适合 Plan Mode 或单轮并行扇出多个探针）"},
 					"wait_timeout_secs": map[string]any{"type": "integer", "description": "wait=true 时的最大等待秒数（默认 300，上限 1800）"},
 				},

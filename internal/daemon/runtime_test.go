@@ -249,7 +249,7 @@ func TestFaultInjectionGatesQuotaWatchdogAndSpawnGuardrails(t *testing.T) {
 		t.Fatalf("cleanup auto-downgraded: %v", err)
 	}
 
-	// Valid dynamic spawn with short TTL creates real worktree & BRIEF.
+	// Valid dynamic ephemeral spawn with short TTL creates real worktree & BRIEF.
 	var spawned SpawnWorkerResult
 	if err := cli.Call(ctx, "worker.spawn", SpawnWorkerParams{
 		SessionID:     sid,
@@ -258,6 +258,7 @@ func TestFaultInjectionGatesQuotaWatchdogAndSpawnGuardrails(t *testing.T) {
 		Role:          "verifier",
 		Driver:        "agy",
 		WorkspaceMode: "worktree",
+		Lifecycle:     "ephemeral",
 		Brief:         "audit module",
 		TTL:           "1s",
 	}, &spawned); err != nil {

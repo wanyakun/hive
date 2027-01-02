@@ -25,9 +25,9 @@ use gpui::{
 
 use crate::agent_catalog::{agent_display_name, discover_all_agents, drivers_match};
 use crate::agent_history::{
-    AgentHistoryEntry, HistoryGroupBy, HistoryScope, SessionDetailPreview, history_entry_key,
-    load_session_detail_preview, path_is_within_root, paths_refer_same_dir,
-    scan_agent_history_local,
+    AgentHistoryEntry, HistoryGroupBy, HistoryScope, SessionDetailPreview,
+    apply_global_bindings_to_history, history_entry_key, load_session_detail_preview,
+    path_is_within_root, paths_refer_same_dir, scan_agent_history_local,
 };
 use crate::code_editor::{CodeEditorEvent, CodeEditorView};
 use crate::daemon_client::{
@@ -40,14 +40,15 @@ use crate::fs_browser::{
 };
 use crate::llm_quota::{LlmQuotaSnapshot, fetch_all_llm_quotas};
 use crate::models::{
-    AtlasDocDto, BoardPost, CreateProjectTabMode, CreateWorktreeProjectInput, DecisionOption,
-    DiffLineComment,
+    AgentSessionBinding, AtlasDocDto, BoardPost, CreateProjectTabMode, CreateWorktreeProjectInput,
+    DecisionOption, DiffLineComment,
     DiffViewMode, GitContext, ListeningPort, Member, MemoryDocDto, NavRailMode, PeerDto,
     PlanThread, ProjectGroup, QuickCommand, RepoWorktreePlan, RoleSoulItemDto, SavedSessionTabs,
     SavedTabDescriptor, Session, SessionStatus, SettingsCategory, StreamEvent, SubRepoSpec,
     TeamTemplateDto, TriggerDto, TurnEvent, WorktreeBranchMode, WorktreeProgressEvent,
     WorktreeRepoRow, WriteLease, add_diff_line_comment, format_diff_review_markdown,
-    group_diff_comments_by_file, remove_diff_line_comment, sort_members_for_display,
+    generate_tab_uid, group_diff_comments_by_file, remove_diff_line_comment,
+    sort_members_for_display,
 };
 use crate::terminal::pty_host::{
     self, SharedPtyRegistryEntry, agent_logical_key, standalone_logical_key,
@@ -918,7 +919,11 @@ pub struct WorkspaceTab {
 }
 
 impl WorkspaceTab {
-    pub fn to_saved_descriptor(&self, pty_id: Option<String>) -> SavedTabDescriptor {
+    pub fn to_saved_descriptor(
+        &self,
+        pty_id: Option<String>,
+        tab_uid: Option<String>,
+    ) -> SavedTabDescriptor {
         match &self.kind {
             TabKind::AgentCli {
                 member_name,
@@ -942,6 +947,7 @@ impl WorkspaceTab {
                 agent_driver: agent_driver.clone(),
                 native_session_id: native_session_id.clone(),
                 pty_id,
+                tab_uid,
             },
             TabKind::FilePreview {
                 root_dir, rel_path, ..
@@ -1883,6 +1889,8 @@ pub struct WorkspaceApp {
     pub pending_auto_launch: Option<(String, String)>,
     pub pending_project_target_group_id: Option<String>,
     pub tab_pty_ids: HashMap<u64, String>,
+    pub tab_uids: HashMap<u64, String>,
+    pub global_agent_bindings: Vec<AgentSessionBinding>,
 
     // Lossless in-app updater (backed by hive-pty-host + stable code signing identity)
     pub available_update: Option<crate::updater::AvailableUpdate>,
@@ -2374,6 +2382,8 @@ impl WorkspaceApp {
             pending_auto_launch: None,
             pending_project_target_group_id: None,
             tab_pty_ids: HashMap::new(),
+            tab_uids: HashMap::new(),
+            global_agent_bindings: Vec::new(),
             available_update: None,
             update_busy: false,
             update_dismissed_tag: None,
@@ -2461,7 +2471,12 @@ impl WorkspaceApp {
                 tabs: tab_set
                     .tabs
                     .iter()
-                    .map(|t| t.to_saved_descriptor(self.tab_pty_ids.get(&t.id).cloned()))
+                    .map(|t| {
+                        t.to_saved_descriptor(
+                            self.tab_pty_ids.get(&t.id).cloned(),
+                            self.tab_uids.get(&t.id).cloned(),
+                        )
+                    })
                     .collect(),
                 active_index: tab_set.active_index,
                 active_member_name,
@@ -2984,6 +2999,9 @@ impl WorkspaceApp {
         self.daemon_online = self.daemon.ensure_running();
         if let Ok(list) = self.daemon.list_sessions() {
             self.sessions = list;
+        }
+        if let Ok(bindings) = self.daemon.list_agent_session_bindings("", "") {
+            self.global_agent_bindings = bindings;
         }
         self.sync_background_session_member_completions();
         // Pick active session if empty or deleted.
@@ -4542,6 +4560,7 @@ impl WorkspaceApp {
                         agent_driver: Some(drv),
                         native_session_id,
                         pty_id: Some(pid),
+                        ..
                     } => {
                         let clean_pid = pid.trim();
                         if clean_pid.is_empty() || known_pty_ids.contains(clean_pid) {
@@ -7055,11 +7074,14 @@ impl WorkspaceApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let (entries, fetched_members) = cx
+            let (entries, fetched_members, global_bindings) = cx
                 .background_executor()
                 .spawn(async move {
                     let mut all_members_map: HashMap<String, Vec<Member>> = HashMap::new();
                     let mut hive_members: Vec<(String, String, String)> = Vec::new();
+                    let global_bindings = daemon
+                        .list_agent_session_bindings("", "")
+                        .unwrap_or_default();
 
                     for sid in &session_ids {
                         if let Ok(mut st) = daemon.session_status(sid) {
@@ -7091,13 +7113,17 @@ impl WorkspaceApp {
                         }
                     }
 
-                    let entries = scan_agent_history_local(&home_dir, &hive_members);
-                    (entries, all_members_map)
+                    let mut entries = scan_agent_history_local(&home_dir, &hive_members);
+                    apply_global_bindings_to_history(&mut entries, &global_bindings);
+                    (entries, all_members_map, global_bindings)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 for (sid, members) in fetched_members {
                     app.cached_session_members.insert(sid, members);
+                }
+                if !global_bindings.is_empty() {
+                    app.global_agent_bindings = global_bindings;
                 }
                 app.agent_history = entries;
                 app.agent_history_loading = false;
@@ -7108,33 +7134,24 @@ impl WorkspaceApp {
         .detach();
     }
 
-    pub fn has_unbound_live_agent_tabs(&self, cx: &Context<Self>) -> bool {
-        self.session_tabs.values().any(|set| {
-            set.tabs.iter().any(|tab| match &tab.kind {
-                TabKind::Shell {
-                    agent_driver: Some(_),
-                    native_session_id: None,
-                    terminal,
-                    ..
-                } => terminal.read(cx).session().is_alive(),
-                TabKind::AgentCli {
-                    terminal: Some(tv),
-                    native_session_id: None,
-                    ..
-                } => tv.read(cx).session().is_alive(),
-                _ => false,
-            })
-        })
+    pub fn ensure_tab_uid(&mut self, tab_id: u64) -> String {
+        self.tab_uids
+            .entry(tab_id)
+            .or_insert_with(generate_tab_uid)
+            .clone()
     }
 
-    /// Automatically discovers and binds newly created native CLI conversation UUIDs to open
-    /// standalone Agent tabs and interactive AgentCli role tabs, mirroring persistent session
-    /// identity tracking so restarts always `--resume` the exact same conversation.
-    pub fn reconcile_live_agent_tab_identities(&mut self, cx: &mut Context<Self>) {
-        if self.agent_history.is_empty() {
-            return;
-        }
+    /// Aggregates every native CLI session ID already claimed anywhere across SQLite global bindings,
+    /// cached/active Hive members, open tabs, and persisted session tabs so unbound tabs can never
+    /// hijack an already-owned conversation across projects or sessions.
+    pub fn collect_all_bound_native_session_ids(&self) -> HashSet<String> {
         let mut bound_ids: HashSet<String> = HashSet::new();
+        for b in &self.global_agent_bindings {
+            let n = b.native_session_id.trim();
+            if !n.is_empty() {
+                bound_ids.insert(n.to_string());
+            }
+        }
         for members in self.cached_session_members.values() {
             for m in members {
                 let n = m.native_session_id.trim();
@@ -7168,9 +7185,58 @@ impl WorkspaceApp {
                 }
             }
         }
+        for saved in self.prefs.session_tabs.values() {
+            for desc in &saved.tabs {
+                match desc {
+                    SavedTabDescriptor::Agent {
+                        native_session_id: Some(id),
+                        ..
+                    }
+                    | SavedTabDescriptor::Shell {
+                        native_session_id: Some(id),
+                        ..
+                    } if !id.trim().is_empty() => {
+                        bound_ids.insert(id.trim().to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        bound_ids
+    }
+
+    pub fn has_unbound_live_agent_tabs(&self, cx: &Context<Self>) -> bool {
+        self.session_tabs.values().any(|set| {
+            set.tabs.iter().any(|tab| match &tab.kind {
+                TabKind::Shell {
+                    agent_driver: Some(_),
+                    native_session_id: None,
+                    terminal,
+                    ..
+                } => terminal.read(cx).session().is_alive(),
+                TabKind::AgentCli {
+                    terminal: Some(tv),
+                    native_session_id: None,
+                    ..
+                } => tv.read(cx).session().is_alive(),
+                _ => false,
+            })
+        })
+    }
+
+    /// Automatically discovers and binds newly created native CLI conversation UUIDs to open
+    /// standalone Agent tabs and interactive AgentCli role tabs, mirroring persistent session
+    /// identity tracking so restarts always `--resume` the exact same conversation.
+    pub fn reconcile_live_agent_tab_identities(&mut self, cx: &mut Context<Self>) {
+        if self.agent_history.is_empty() {
+            return;
+        }
+        let mut bound_ids = self.collect_all_bound_native_session_ids();
 
         let mut any_changed = false;
         let mut pending_checkins: Vec<(String, String, String, String)> = Vec::new();
+        let mut pending_tab_claims: Vec<(String, String, String, String, String, String)> =
+            Vec::new();
         let history = self.agent_history.clone();
 
         for (sid, set) in &mut self.session_tabs {
@@ -7212,11 +7278,24 @@ impl WorkspaceApp {
                         ) {
                             bound_ids.insert(matched.session_id.clone());
                             *native_session_id = Some(matched.session_id.clone());
+                            let tab_uid = self
+                                .tab_uids
+                                .entry(tab.id)
+                                .or_insert_with(generate_tab_uid)
+                                .clone();
                             if !sid.is_empty() && sid != "__default__" {
                                 self.session_resumed_native_ids
                                     .entry(sid.clone())
                                     .or_default()
                                     .insert(matched.session_id.clone());
+                                pending_tab_claims.push((
+                                    drv.clone(),
+                                    matched.session_id.clone(),
+                                    sid.clone(),
+                                    tab_uid,
+                                    sess_root.clone(),
+                                    work_dir.clone(),
+                                ));
                             }
                             any_changed = true;
                         }
@@ -7265,12 +7344,23 @@ impl WorkspaceApp {
         if any_changed {
             self.save_prefs();
         }
-        if !pending_checkins.is_empty() {
+        if !pending_checkins.is_empty() || !pending_tab_claims.is_empty() {
             let daemon = self.daemon.clone();
             cx.background_executor()
                 .spawn(async move {
                     for (sid, mname, token, native_id) in pending_checkins {
                         let _ = daemon.checkin_native_session(&sid, &mname, &token, &native_id);
+                    }
+                    for (drv, native_id, sid, tab_uid, repo_root, work_dir) in pending_tab_claims {
+                        let _ = daemon.claim_agent_session(
+                            &drv,
+                            &native_id,
+                            &sid,
+                            "standalone_tab",
+                            &tab_uid,
+                            &repo_root,
+                            &work_dir,
+                        );
                     }
                 })
                 .detach();
@@ -7651,18 +7741,91 @@ impl WorkspaceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Level 1: If bound to an existing Hive role in a Session and not forcing a brand-new tab,
-        // switch directly to that Session and wake/focus its native AgentCli tab in place!
-        if !force_new_tab {
-            if let (Some(hsid), Some(mname)) = (
-                entry.hive_session_id.clone(),
-                entry.hive_member_name.clone(),
-            ) {
-                if self.sessions.iter().any(|s| s.id == hsid) {
-                    self.open_or_launch_member_terminal(hsid, mname.clone(), window, cx);
-                    self.set_toast(format!("已切至并唤醒 Hive 角色 @{mname}"), false, cx);
+        // Level 0 (Authoritative Anti-Conflict Ownership Guard):
+        // Check global SQLite binding (`agent_session_bindings`) FIRST so a native conversation
+        // already bound to a Hive member or another Hive Session's standalone tab can NEVER be
+        // duplicated across projects or hijacked into a conflicting tab.
+        let global_binding = self
+            .global_agent_bindings
+            .iter()
+            .find(|b| b.native_session_id.trim() == entry.session_id.trim())
+            .cloned();
+
+        if let Some(ref b) = global_binding {
+            if b.owner_kind == "member"
+                && !b.hive_session_id.trim().is_empty()
+                && !b.owner_id.trim().is_empty()
+                && self.sessions.iter().any(|s| s.id == b.hive_session_id)
+            {
+                let sess_name = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == b.hive_session_id)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| b.hive_session_id.clone());
+                self.open_or_launch_member_terminal(
+                    b.hive_session_id.clone(),
+                    b.owner_id.clone(),
+                    window,
+                    cx,
+                );
+                self.set_toast(
+                    format!(
+                        "该智能体会话已归属 {sess_name} / @{}，已直接跳转防冲突重开",
+                        b.owner_id
+                    ),
+                    false,
+                    cx,
+                );
+                return;
+            }
+            if b.owner_kind == "standalone_tab"
+                && !b.hive_session_id.trim().is_empty()
+                && b.hive_session_id != self.active_session_id
+                && self.sessions.iter().any(|s| s.id == b.hive_session_id)
+            {
+                let target_sid = b.hive_session_id.clone();
+                let sess_name = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == target_sid)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| target_sid.clone());
+                self.select_session(target_sid.clone(), cx);
+                if let Some(pos) = self.session_tabs.get(&target_sid).and_then(|set| {
+                    set.tabs.iter().position(|t| match &t.kind {
+                        TabKind::Shell {
+                            native_session_id: Some(nsid),
+                            ..
+                        } => nsid.trim() == entry.session_id.trim(),
+                        _ => false,
+                    })
+                }) {
+                    self.activate_tab(pos, window, cx);
+                    self.set_toast(
+                        format!("该智能体会话已归属 {sess_name} 独立标签页，已直接跳转防重复打开"),
+                        false,
+                        cx,
+                    );
                     return;
                 }
+            }
+        }
+
+        // Level 1: If bound to an existing Hive role in a Session, always switch directly to that
+        // Session and wake/focus its native AgentCli tab in place to prevent duplicate conflicts.
+        if let (Some(hsid), Some(mname)) = (
+            entry.hive_session_id.clone(),
+            entry.hive_member_name.clone(),
+        ) {
+            if self.sessions.iter().any(|s| s.id == hsid) {
+                self.open_or_launch_member_terminal(hsid, mname.clone(), window, cx);
+                self.set_toast(
+                    format!("已切至并唤醒归属角色 @{mname}（防冲突重开）"),
+                    false,
+                    cx,
+                );
+                return;
             }
         }
 
@@ -7767,6 +7930,7 @@ impl WorkspaceApp {
 
                 // Level 4: If !force_new_tab and current active tab is a plain Shell window,
                 // replace its PTY in-place so zero redundant old shell tabs remain!
+                let mut bound_tab_id: Option<u64> = None;
                 let replaced_in_place = if !force_new_tab {
                     let mut did_replace = false;
                     let mut active_tid = None;
@@ -7795,6 +7959,7 @@ impl WorkspaceApp {
                         }
                     }
                     if let Some(tid) = active_tid {
+                        bound_tab_id = Some(tid);
                         self.hibernated_tabs.remove(&tid);
                         self.touch_tab_activity(tid);
                         if let Some(pid) = hosted_pty_id.clone() {
@@ -7810,6 +7975,7 @@ impl WorkspaceApp {
 
                 if !replaced_in_place {
                     let id = self.alloc_tab_id();
+                    bound_tab_id = Some(id);
                     self.touch_tab_activity(id);
                     if let Some(pid) = hosted_pty_id {
                         self.tab_pty_ids.insert(id, pid);
@@ -7819,7 +7985,7 @@ impl WorkspaceApp {
                         id,
                         title: tab_title,
                         kind: TabKind::Shell {
-                            work_dir: target_dir,
+                            work_dir: target_dir.clone(),
                             terminal: tv,
                             agent_driver: Some(entry.driver.clone()),
                             native_session_id: Some(entry.session_id.clone()),
@@ -7837,6 +8003,31 @@ impl WorkspaceApp {
                         .entry(self.active_session_id.clone())
                         .or_default()
                         .insert(entry.session_id.clone());
+                    if let Some(tid) = bound_tab_id {
+                        let tab_uid = self.ensure_tab_uid(tid);
+                        let daemon = self.daemon.clone();
+                        let drv = entry.driver.clone();
+                        let nid = entry.session_id.clone();
+                        let hsid = self.active_session_id.clone();
+                        let repo_root = self
+                            .active_session()
+                            .map(|s| s.repo_root.clone())
+                            .unwrap_or_default();
+                        let wd = target_dir;
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = daemon.claim_agent_session(
+                                    &drv,
+                                    &nid,
+                                    &hsid,
+                                    "standalone_tab",
+                                    &tab_uid,
+                                    &repo_root,
+                                    &wd,
+                                );
+                            })
+                            .detach();
+                    }
                 }
                 self.save_prefs();
                 self.set_toast(
@@ -8488,41 +8679,10 @@ impl WorkspaceApp {
                 .collect();
         let saved_opt = self.prefs.session_tabs.get(&sid).cloned();
 
-        // Collect all native_session_ids already bound across ALL sessions (not just `sid`) so
-        // multi-workspace conversations (e.g. a chat that touched both skj-hive & skj-polymarket)
-        // can never be cross-bound into the wrong Hive Session during fallback restoration.
-        let mut used_restore_ids: HashSet<String> = HashSet::new();
-        for other_saved in self.prefs.session_tabs.values() {
-            for d in &other_saved.tabs {
-                match d {
-                    SavedTabDescriptor::Agent {
-                        native_session_id: Some(nid),
-                        ..
-                    }
-                    | SavedTabDescriptor::Shell {
-                        native_session_id: Some(nid),
-                        ..
-                    } if !nid.trim().is_empty() => {
-                        used_restore_ids.insert(nid.trim().to_string());
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for members in self.cached_session_members.values() {
-            for m in members {
-                if !m.native_session_id.trim().is_empty() {
-                    used_restore_ids.insert(m.native_session_id.trim().to_string());
-                }
-            }
-        }
-        if let Some(st) = &self.session_status {
-            for m in &st.members {
-                if !m.native_session_id.trim().is_empty() {
-                    used_restore_ids.insert(m.native_session_id.trim().to_string());
-                }
-            }
-        }
+        // Collect all native_session_ids already bound globally across SQLite `agent_session_bindings`,
+        // cached/active members, open tabs, and persisted session tabs so multi-workspace conversations
+        // can NEVER be cross-bound into the wrong Hive Session during restoration.
+        let mut used_restore_ids = self.collect_all_bound_native_session_ids();
 
         let mut restored_active_member: Option<String> = None;
         let mut restored_plan_focused = false;
@@ -8802,7 +8962,18 @@ impl WorkspaceApp {
                         agent_driver,
                         native_session_id,
                         pty_id,
+                        tab_uid,
                     } => {
+                        if let Some(uid) = tab_uid
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.tab_uids.insert(id, uid.to_string());
+                        } else if agent_driver.is_some() {
+                            self.tab_uids.insert(id, generate_tab_uid());
+                            needs_persist_after_restore = true;
+                        }
                         let mut resolved_nid = native_session_id
                             .as_deref()
                             .map(str::trim)
@@ -9664,6 +9835,21 @@ impl WorkspaceApp {
                 .or_else(|| (saved_idx < set.tabs.len()).then_some(saved_idx));
             if let Some(idx) = target_idx {
                 let removed = set.tabs.remove(idx);
+                let removed_standalone_binding = match &removed.kind {
+                    TabKind::Shell {
+                        agent_driver: Some(_),
+                        native_session_id: Some(nid),
+                        ..
+                    } if !nid.trim().is_empty() => {
+                        self.tab_uids
+                            .remove(&removed.id)
+                            .map(|uid| (nid.trim().to_string(), uid))
+                    }
+                    _ => {
+                        self.tab_uids.remove(&removed.id);
+                        None
+                    }
+                };
                 match removed.kind {
                     TabKind::AgentCli {
                         terminal: Some(tv), ..
@@ -9672,6 +9858,20 @@ impl WorkspaceApp {
                         tv.read(cx).session().close();
                     }
                     _ => {}
+                }
+                if let Some((nid, uid)) = removed_standalone_binding {
+                    let daemon = self.daemon.clone();
+                    let sid_rel = session_id.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = daemon.release_agent_session(
+                                &nid,
+                                &sid_rel,
+                                "standalone_tab",
+                                &uid,
+                            );
+                        })
+                        .detach();
                 }
                 set.secondary_tab_ids.remove(&removed.id);
                 if set.split_right_tab_id == Some(removed.id) {
@@ -10501,6 +10701,21 @@ impl WorkspaceApp {
         if let Some(set) = self.session_tabs.get_mut(session_key) {
             if let Some(pos) = set.tabs.iter().position(|t| t.id == tab_id) {
                 let removed = set.tabs.remove(pos);
+                let removed_standalone_binding = match &removed.kind {
+                    TabKind::Shell {
+                        agent_driver: Some(_),
+                        native_session_id: Some(nid),
+                        ..
+                    } if !nid.trim().is_empty() => {
+                        self.tab_uids
+                            .remove(&removed.id)
+                            .map(|uid| (nid.trim().to_string(), uid))
+                    }
+                    _ => {
+                        self.tab_uids.remove(&removed.id);
+                        None
+                    }
+                };
                 if let Some(pty_id) = self.tab_pty_ids.remove(&removed.id) {
                     crate::terminal::pty_host::kill_hosted_pty(self.daemon.hive_home(), &pty_id);
                 }
@@ -10512,6 +10727,20 @@ impl WorkspaceApp {
                         tv.read(cx).session().close();
                     }
                     _ => {}
+                }
+                if let Some((nid, uid)) = removed_standalone_binding {
+                    let daemon = self.daemon.clone();
+                    let sid_rel = session_key.to_string();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = daemon.release_agent_session(
+                                &nid,
+                                &sid_rel,
+                                "standalone_tab",
+                                &uid,
+                            );
+                        })
+                        .detach();
                 }
                 set.rebalance_pane_groups();
                 self.pinned_tab_ids.remove(&removed.id);
@@ -16198,8 +16427,9 @@ pub fn should_hibernate_idle_tab(
 }
 
 /// Matches an unbound Agent CLI tab (live or restored from legacy prefs without `native_session_id`)
-/// to its native provider conversation record using normalized driver, workspace directory match,
-/// uniqueness against already-bound IDs, and either live timestamp proximity or historical fallback.
+/// to its native provider conversation record using normalized driver, strict workspace directory
+/// match, global uniqueness against already-bound IDs, and strict creation-time (`first_ts`)
+/// proximity for live tabs (never fuzzy `last_ts` claiming, which could hijack an active older chat).
 pub fn match_unbound_agent_tab_session_id(
     driver: &str,
     work_dir: &str,
@@ -16220,9 +16450,14 @@ pub fn match_unbound_agent_tab_session_id(
                 return false;
             }
             if !wd.is_empty() && !e.workspace.trim().is_empty() {
-                let same_dir = paths_refer_same_dir(&e.workspace, wd)
-                    || path_is_within_root(&e.workspace, wd);
-                if !same_dir {
+                // Live unbound tab binding requires EXACT directory match (`paths_refer_same_dir`)
+                // so a sub-repo or parent directory session can never leak across projects.
+                let dir_ok = if allow_historical_fallback {
+                    paths_refer_same_dir(&e.workspace, wd) || path_is_within_root(&e.workspace, wd)
+                } else {
+                    paths_refer_same_dir(&e.workspace, wd)
+                };
+                if !dir_ok {
                     return false;
                 }
             } else if !wd.is_empty() && e.workspace.trim().is_empty() {
@@ -16231,9 +16466,10 @@ pub fn match_unbound_agent_tab_session_id(
             if allow_historical_fallback {
                 true
             } else {
-                let f_ok = e.first_ts > 0 && e.first_ts >= started_at.saturating_sub(15);
-                let l_ok = e.last_ts > 0 && e.last_ts >= started_at.saturating_sub(5);
-                f_ok || l_ok
+                // Strictly require creation timestamp (`first_ts`) at or after tab launch!
+                // Never match by `last_ts`, which would let a newly opened tab hijack an older
+                // active conversation in the same directory.
+                e.first_ts > 0 && e.first_ts >= started_at.saturating_sub(15)
             }
         })
         .collect();
@@ -17472,8 +17708,7 @@ mod tests {
                 first_ts: 1005,
                 last_ts: 1020,
                 turn_count: 2,
-                hive_session_id: None,
-                hive_member_name: None,
+                ..Default::default()
             },
             AgentHistoryEntry {
                 driver: "agy".into(),
@@ -17484,8 +17719,29 @@ mod tests {
                 first_ts: 1002,
                 last_ts: 1050,
                 turn_count: 4,
-                hive_session_id: None,
-                hive_member_name: None,
+                ..Default::default()
+            },
+            AgentHistoryEntry {
+                driver: "agy".into(),
+                session_id: "conv-old-active-must-not-hijack".into(),
+                title: "days-old active chat".into(),
+                workspace: "/tmp/proj".into(),
+                project_name: "proj".into(),
+                first_ts: 100,
+                last_ts: 1006,
+                turn_count: 20,
+                ..Default::default()
+            },
+            AgentHistoryEntry {
+                driver: "agy".into(),
+                session_id: "conv-subdir-must-not-leak".into(),
+                title: "child dir chat".into(),
+                workspace: "/tmp/proj/sub".into(),
+                project_name: "sub".into(),
+                first_ts: 1001,
+                last_ts: 1008,
+                turn_count: 1,
+                ..Default::default()
             },
             AgentHistoryEntry {
                 driver: "agy".into(),
@@ -17496,8 +17752,7 @@ mod tests {
                 first_ts: 1004,
                 last_ts: 1010,
                 turn_count: 1,
-                hive_session_id: None,
-                hive_member_name: None,
+                ..Default::default()
             },
             AgentHistoryEntry {
                 driver: "agy".into(),
@@ -17508,15 +17763,15 @@ mod tests {
                 first_ts: 500,
                 last_ts: 800,
                 turn_count: 6,
-                hive_session_id: None,
-                hive_member_name: None,
+                ..Default::default()
             },
         ];
 
         let mut bound = HashSet::new();
         bound.insert("conv-already-bound".to_string());
 
-        // Live binding ignores other project, ignores already-bound, ignores old pre-launch session, binds fresh one.
+        // Live binding ignores other project, already-bound, days-old active chat (despite fresh last_ts!),
+        // and child subdirectory chat — binds ONLY the genuinely fresh conversation in exact work_dir.
         let live = match_unbound_agent_tab_session_id(
             "antigravity",
             "/tmp/proj",
@@ -17528,6 +17783,19 @@ mod tests {
         )
         .expect("should bind live session");
         assert_eq!(live.session_id, "conv-fresh-live");
+
+        // When no freshly-created conversation exists, live matching must return None (NEVER hijack old active chat).
+        bound.insert("conv-fresh-live".to_string());
+        let none_live = match_unbound_agent_tab_session_id(
+            "antigravity",
+            "/tmp/proj",
+            1000,
+            "Antigravity",
+            false,
+            &bound,
+            &history,
+        );
+        assert!(none_live.is_none(), "must never hijack days-old active chat via last_ts");
 
         // Restart fallback for legacy tab `"Antigravity · /resume"` prefers matching title hint!
         let legacy = match_unbound_agent_tab_session_id(
@@ -18213,6 +18481,7 @@ mod tests {
                 agent_driver: Some("claude".into()),
                 native_session_id: Some(" claude-uuid-77 ".into()),
                 pty_id: None,
+                tab_uid: None,
             },
             SavedTabDescriptor::Shell {
                 title: "Empty".into(),
@@ -18220,6 +18489,7 @@ mod tests {
                 agent_driver: Some("agy".into()),
                 native_session_id: Some("   ".into()),
                 pty_id: None,
+                tab_uid: None,
             },
         ];
         assert_eq!(
